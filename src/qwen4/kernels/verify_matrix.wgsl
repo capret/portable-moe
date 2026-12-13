@@ -8,15 +8,16 @@ const K = VERIFY_Ku;
 var<workgroup> input_tile: array<f16,16u*K>;
 var<workgroup> weight_tile: array<f16,32u*K>;
 var<workgroup> result_tile: array<f32,512>;
-var<workgroup> subgroup_count: u32;
 
 @compute @workgroup_size(64)
 fn verify_matrix(@builtin(workgroup_id) id:vec3u,
                  @builtin(local_invocation_index) lane:u32,
                  @builtin(subgroup_id) group:u32,
                  @builtin(num_subgroups) count:u32) {
-    if(lane==0u){subgroup_count=count;}
-    let groups=workgroupUniformLoad(&subgroup_count);
+    // Reuse a word outside the initial 16x16 zero tile. A separate u32
+    // can shift the cooperative matrix arrays off their required alignment.
+    if (lane==0u) { result_tile[256u]=f32(count); }
+    let groups=u32(workgroupUniformLoad(&result_tile[256u]));
     let head=op.y>=LOGITS;
     let offset=select(0u,u32(x[274u]),head);
     let rows=u32(x[273u])-offset;

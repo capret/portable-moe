@@ -2,6 +2,20 @@
 
 [Documentation](../README.md) / [Project](../../README.md)
 
+## Verify cooperative matrix support
+
+A compatible 16×16×16 shape only confirms that the driver advertises support. Check the numerical output on a new GPU or driver. The projection test uses synthetic inputs. The expert and routing tests read the Qwen4 checkpoint.
+
+```sh
+cargo test --release --locked --lib cooperative_projections -- --ignored --nocapture
+cargo test --release --locked --lib matrix_expert_parity -- --ignored --nocapture
+cargo test --release --locked --lib mixed_matrix_routing -- --ignored --nocapture
+```
+
+Run each command in a fresh process. A prior GPU initialization can exclude experimental features. If any check fails, use `--expert-kernel standard` and `--prefill-kernel f16`, or select `standard` for both on hardware without FP16. Omit `--overlap-transfers` with standard experts.
+
+The matrix shaders share the subgroup count through element 256 of the output tile. The initial 16×16 accumulator reads only elements 0 through 255. Using a separate scalar in workgroup memory caused incorrect matrix values in testing on the RTX 5090. The current layout keeps the workgroup arrays in whole tiles.
+
 ## Prompt projection kernels
 
 `portable-moe info` reports the adapter's FP16 support, the cooperative matrix shapes exposed through wgpu and compatibility with the experimental kernel. Use `--prefill-kernel` with `native` or `console --native`. The default is `standard`.

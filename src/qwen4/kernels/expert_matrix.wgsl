@@ -14,7 +14,6 @@ var<workgroup> matrix_up: array<f16,M_COLS*DEPTH>;
 var<workgroup> matrix_output: array<f32,M_ROWS*M_COLS>;
 var<workgroup> matrix_up_output: array<f32,M_ROWS*M_COLS>;
 var<workgroup> matrix_source: array<u32,M_ROWS>;
-var<workgroup> matrix_groups: u32;
 
 // Specialize the two projections at pipeline creation. All cooperative
 // operations must run in uniform control flow across the subgroup.
@@ -58,14 +57,16 @@ fn expert_tile(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index)
     if(op.x!=0u){base=u32(x[op.x+select(3u,2u,PAIRED)]);}
     let start=TILE_BASE+base+id.y*M_ROWS*3u;
     let slot=u32(x[start+1u])*SLOT_WORDS;
-    if (lane==0u) { matrix_groups=count; }
+    // Reuse a word outside the initial 16x16 zero tile. A separate u32
+    // can shift the cooperative matrix arrays off their required alignment.
+    if (lane==0u) { matrix_output[256u]=f32(count); }
     if (lane<M_ROWS) {
         // Padded jobs load a valid activation and never write output.
         let job=u32(max(0.0,x[start+lane*3u]));
         matrix_source[lane]=job/8u*STRIDE+select(HIDDEN+job%8u*512u,MIX,gate);
     }
     for (var i=lane; i<256u; i+=LANES) { matrix_output[i]=0.0; }
-    let groups=workgroupUniformLoad(&matrix_groups);
+    let groups=u32(workgroupUniformLoad(&matrix_output[256u]));
     var a0=coopLoadT<ExpertC>(&matrix_output[0],16u);
     var a1=a0;
     var b0=a0;

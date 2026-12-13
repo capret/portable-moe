@@ -13,7 +13,6 @@ fn store_operands(i:u32,a:TileVector,b:TileVector) {
 alias MatrixA = coop_mat16x16<f16,A>;
 alias MatrixB = coop_mat16x16<f16,B>;
 alias Acc = coop_mat16x16<f32,C>;
-var<workgroup> subgroup_count: u32;
 var<workgroup> product: array<f32,1024>;
 
 @compute @workgroup_size(64)
@@ -23,8 +22,10 @@ fn project_matrix(@builtin(workgroup_id) id:vec3u,
                   @builtin(num_subgroups) count:u32) {
     // Explicit uniform load lets the WGSL validator prove that every lane
     // executes the same sequence of cooperative operations.
-    if (lane==0u) { subgroup_count=count; }
-    let groups=workgroupUniformLoad(&subgroup_count);
+    // Reuse a word outside the initial 16x16 zero tile. A separate u32
+    // can shift the cooperative matrix arrays off their required alignment.
+    if (lane==0u) { product[256u]=f32(count); }
+    let groups=u32(workgroupUniformLoad(&product[256u]));
     // The first 256 elements are a zero tile until the final stores.
     for (var i=lane; i<256u; i+=64u) { product[i]=0.0; }
     workgroupBarrier();

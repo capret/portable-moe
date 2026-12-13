@@ -140,7 +140,18 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan; set MOE_TEST_MATRIX=1 to try the experimental kernel in a separate process"]
     fn projection_parity() -> Result<()> {
-        let matrix = std::env::var("MOE_TEST_MATRIX").as_deref() == Ok("1");
+        check_projections(std::env::var("MOE_TEST_MATRIX").as_deref() == Ok("1"))
+    }
+
+    // Always exercise the cooperative path here, even when the adapter also
+    // advertises support for ordinary FP16 shaders.
+    #[test]
+    #[ignore = "requires a fresh Vulkan process with 16x16x16 FP16 cooperative matrices"]
+    fn cooperative_projections() -> Result<()> {
+        check_projections(true)
+    }
+
+    fn check_projections(matrix: bool) -> Result<()> {
         let gpu = Gpu::open_for_prefill(matrix);
         let graph = DeviceGraph::new(gpu);
         let mut modes = vec![PrefillKernel::Tiled];
