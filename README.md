@@ -4,6 +4,8 @@ Run **Qwen4-35B-A3B Q2_K** locally in Rust on wgpu and Vulkan. The native engine
 
 [Documentation](docs/README.md) · [Model setup](docs/guides/native.md) · [Console](docs/guides/console.md) · [Benchmarks](docs/benchmarks/README.md) · [Development](docs/guides/development.md)
 
+See the [RTX 5090 comparison with llama.cpp and Basalt](docs/benchmarks/rtx-5090.md) for first-request timings and long-context accuracy, or the [RX 9070 XT results](docs/benchmarks/radeon/amd-tiered.md) for expert caching under a tighter memory budget.
+
 ## Quick start
 
 Install stable Rust, a native linker and a Vulkan driver. Windows builds use the MSVC toolchain. Run the synthetic check first to verify the adapter and compare the GPU output with the CPU reference.
@@ -44,7 +46,7 @@ cargo run --release --locked -- console --native --port 8744 --slots adaptive --
 | Check which kernels the adapter supports | [GPU features and profiling](docs/guides/kernels.md) |
 | Compare engines and reproduce results | [Benchmark reports and trial data](docs/benchmarks/README.md) |
 
-GPU memory requirements vary with context size, cache layout and optional kernels. Start with the default kernels. Select matrix acceleration only on a compatible adapter. The [Radeon measurements](docs/benchmarks/radeon/amd-adaptive.md) describe one machine.
+GPU memory requirements vary with context size, cache layout and optional kernels. Start with the default kernels. Select matrix acceleration only on a compatible adapter.
 
 ## Development
 

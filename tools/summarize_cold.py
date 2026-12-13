@@ -7,10 +7,10 @@ from pathlib import Path
 from bench_cold import CASES, LENGTHS, digest, messages
 
 LABELS = {
-    "native": "portable-moe · greedy",
-    "dflash": "portable-moe · DFlash 2",
+    "native": "portable-moe (greedy)",
+    "dflash": "portable-moe (DFlash 2)",
     "llama": "llama.cpp",
-    "basalt": "Basalt · NVFP4",
+    "basalt": "Basalt (NVFP4)",
 }
 HEADINGS = ["JSON", "Chat", "Prose", "25K", "50K", "100K", "200K"]
 
@@ -67,7 +67,7 @@ def tables(rows):
             cells = []
             for row in rows:
                 if row["engine"] == engine:
-                    mark = "" if row["check"] == "True" else " †"
+                    mark = "" if row["check"] == "True" else " (!)"
                     cells.append(f"{float(row[field]):,.{precision}f}{mark}")
             if cells:
                 print(f"| {label} | " + " | ".join(cells) + " |")
@@ -78,11 +78,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+", help="one or more metrics.csv files")
     parser.add_argument("--csv", type=Path, help="write the validated, combined rows")
+    parser.add_argument("--llama-from", type=Path,
+                        help="reuse only the llama.cpp rows of a separate matched GGUF run")
     args = parser.parse_args()
     rows = []
     for path in args.files:
         with path.open(encoding="utf8", newline="") as file:
             rows.extend(csv.DictReader(file))
+    if args.llama_from:
+        with args.llama_from.open(encoding="utf8", newline="") as file:
+            control = [row for row in csv.DictReader(file) if row["engine"] == "llama"]
+            if not control:
+                parser.error("no llama.cpp rows in --llama-from")
+            rows.extend(control)
     rows = validate(rows)
     if args.csv:
         with args.csv.open("x", encoding="utf8", newline="") as file:

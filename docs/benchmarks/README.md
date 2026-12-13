@@ -6,6 +6,10 @@
 
 [First-request benchmark](cold.md) covers structured output, conversation, prose and four retrieval lengths. It runs each engine in isolation and records first-token latency and generation speed.
 
+## GeForce RTX 5090 on Linux
+
+[Qwen4 on a single RTX 5090](rtx-5090.md) compares portable-moe greedy and DFlash 2 with llama.cpp using the same GGUF weights. A separate Basalt run uses its NVFP4 pack. The report includes all seven task checks, standard expert controls and repeats of the failed long-context lookups.
+
 ## Radeon RX 9070 XT on Windows
 
 Start with [tiered placement](radeon/amd-tiered.md), [adaptive VRAM](radeon/amd-adaptive.md) and [engine comparisons](radeon/amd-resident.md). The reports below cover different engine revisions and workloads. Read each report's test conditions before comparing speeds.

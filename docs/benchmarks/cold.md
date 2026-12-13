@@ -30,3 +30,13 @@ python tools/bench_cold.py --out artifacts/results/cold-basalt --engines basalt 
 ```
 
 The output directory contains `settings.json`, the messages, local logs, request reports and `metrics.csv`. Compare `messages_sha256` across all engines and `prompt_sha256` across both GGUF implementations. Native and llama.cpp output IDs are hashed separately from visible text. Basalt's stream supplies text and counts.
+
+## Validate and compare
+
+Run the [summary tool](../../tools/summarize_cold.py) on complete seven-case runs. It checks the message hashes, matching GGUF inputs, context and KV settings, token counts and timing formulas. It prints Markdown tables and marks failed task checks with `(!)`. Choose a new filename for the optional CSV export.
+
+```sh
+python tools/summarize_cold.py artifacts/results/cold/metrics.csv artifacts/results/cold-basalt/metrics.csv --csv artifacts/results/combined.csv
+```
+
+To compare a new native run against an existing control, pass the new metrics file and add `--llama-from artifacts/results/cold/metrics.csv`. This selects only the llama.cpp rows from the earlier run. Keep the machine, weights and server settings fixed. The [RTX 5090 report](rtx-5090.md#reproduce) gives the full command sequence.
