@@ -1,0 +1,13 @@
+/target/
+/artifacts/
+__pycache__/
+/web/node_modules/
+/web/dist/
+/web/.vite/
+.env
+.env.*
+!.env.example
+*.gguf
+*.safetensors
+*.pem
+*.key

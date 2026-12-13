@@ -1,0 +1,21 @@
+#![doc = include_str!("../README.md")]
+
+mod expert;
+pub mod gpu;
+mod quant;
+pub mod qwen4;
+
+pub use expert::Expert;
+pub use quant::Q4Matrix;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid tensor shape: {0}")]
+    Shape(&'static str),
+    #[error("weights must be finite")]
+    NonFiniteWeight,
+    #[error("GPU operation failed: {0}")]
+    Gpu(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
