@@ -2,6 +2,10 @@
 
 [Documentation](../README.md) · [Trial data](data/README.md) · [Comparison methodology](../guides/measurements.md)
 
+## Comparing fresh processes
+
+[First-request benchmark](cold.md) covers structured output, conversation, prose and four retrieval lengths. It runs each engine in isolation and records first-token latency and generation speed.
+
 ## Radeon RX 9070 XT on Windows
 
 Start with [tiered placement](radeon/amd-tiered.md), [adaptive VRAM](radeon/amd-adaptive.md) and [engine comparisons](radeon/amd-resident.md). The reports below cover different engine revisions and workloads. Read each report's test conditions before comparing speeds.

@@ -10,6 +10,24 @@ use portable_moe::{
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
 
+#[derive(serde::Deserialize)]
+struct Message {
+    role: String,
+    content: String,
+}
+
+fn read_messages(input: &[u8]) -> CliResult<Vec<Message>> {
+    let messages: Vec<Message> = serde_json::from_slice(input)?;
+    if messages.is_empty()
+        || messages
+            .iter()
+            .any(|m| !matches!(m.role.as_str(), "user" | "assistant" | "system"))
+    {
+        return Err("expected a nonempty array of user, assistant or system messages".into());
+    }
+    Ok(messages)
+}
+
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut dir = PathBuf::from(DEFAULT_DIR);
     let mut slots = SlotCount::default();
@@ -22,7 +40,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut context = ContextSize::default();
     let mut gpu_layers = 0;
     let mut cpu_layers = 0;
-    let mut prompt = "What is 17 + 25? Answer with just the number.".to_owned();
+    let mut prompt = None;
+    let mut messages_file = None;
     let mut tokens = 32;
     let mut draft = None;
     let mut draft_vocab = None;
@@ -56,7 +75,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
         }
         if flag == "-h" || flag == "--help" {
             println!(
-                "portable-moe native [--dir GGUF_DIR] [--prompt TEXT] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves GPU-planned Q4_K fills with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
+                "portable-moe native [--dir GGUF_DIR] [--prompt TEXT | --messages-file FILE.json] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves GPU-planned Q4_K fills with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
             );
             println!(
                 "  --draft-vocab full|reduced|guarded loads DFlash 2. Reduced scores 24K plus conversation tokens. Guarded switches back to full when coverage drops (default full)."
@@ -89,7 +108,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
             "--dir" => dir = value.into(),
-            "--prompt" => prompt = value,
+            "--prompt" => prompt = Some(value),
+            "--messages-file" => messages_file = Some(PathBuf::from(value)),
             "--prefill-batch" => batch = Some(value.parse()?),
             "--prefill-kernel" => kernel = value.parse()?,
             "--expert-kernel" => expert_kernel = value.parse()?,
@@ -113,6 +133,19 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             _ => return Err(format!("unknown native option {flag}").into()),
         }
     }
+    let include_ids = messages_file.is_some();
+    let input = match (messages_file, prompt) {
+        (Some(_), Some(_)) => return Err("choose --prompt or --messages-file".into()),
+        (Some(path), None) => read_messages(&std::fs::read(path)?)?,
+        (None, text) => vec![Message {
+            role: "user".into(),
+            content: text.unwrap_or_else(|| "What is 17 + 25? Answer with just the number.".into()),
+        }],
+    };
+    let messages: Vec<_> = input
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect();
     slots.validate(layout, reserve_mib)?;
     routing.validate(gpu_layers, slots.minimum())?;
     if overlap_transfers
@@ -168,12 +201,32 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     if let Some(n) = batch {
         engine.set_prefill_batch(n)?;
     }
-    let report = engine.generate(&[("user", &prompt)], tokens, draft, |_, _| true)?;
+    // Time visible tokens at the generation callback. Ignore prefill progress
+    // and EOS-only callbacks. Multiple verified tokens can arrive together.
+    let mut first_token_ms = None;
+    let mut last_token_ms = None;
+    let mut seen = 0;
+    let request = Instant::now();
+    let report = engine.generate(&messages, tokens, draft, |r, _| {
+        if r.tokens.len() > seen {
+            let elapsed = request.elapsed().as_secs_f64() * 1000.;
+            first_token_ms.get_or_insert(elapsed);
+            last_token_ms = Some(elapsed);
+            seen = r.tokens.len();
+        }
+        true
+    })?;
     let mut data = json!({"engine":"portable-moe/wgpu","adapter":Gpu::open().name(),
         "draft_head":engine.draft_head(),
         "model":"Qwen4-35B-A3B Q2_K","gpu_route_layers":loaded.cache_plan.gpu_route_layers,"cache_runtime":engine.cache_runtime(),"bank_ms":bank_ms,"slots_per_layer":slots,"draft":draft,
         "context_plan":engine.context_plan(),"cache_layout":layout,"cache_plan":loaded.cache_plan,"layer_capacities":engine.layer_stats().iter().map(|l| l.capacity).collect::<Vec<_>>(),
-        "prefill_batch":engine.prefill_batch(),"prefill_routing":routing,"overlap_transfers":overlap_transfers,"load_ms":load_ms,"prompt":prompt,"report":report});
+        "prefill_batch":engine.prefill_batch(),"prefill_routing":routing,"overlap_transfers":overlap_transfers,"load_ms":load_ms,"first_token_ms":first_token_ms,
+        "last_token_ms":last_token_ms,"report":report});
+    if include_ids {
+        data["prompt_ids"] = json!(engine.prompt_ids(&messages)?);
+    } else {
+        data["prompt"] = json!(input[0].content);
+    }
     println!("{}", serde_json::to_string_pretty(&data)?);
     if let Some(path) = output {
         data["layers"] = json!(engine.layer_stats());
@@ -184,4 +237,14 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
         serde_json::to_writer(file, &data)?;
     }
     Ok(())
+}
+
+#[test]
+fn benchmark_messages_preserve_history_and_reject_invalid_roles() {
+    let input = br#"[{"role":"assistant","content":"prior"},{"role":"user","content":"again"}]"#;
+    let messages = read_messages(input).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, "again");
+    assert!(read_messages(b"[]").is_err());
+    assert!(read_messages(br#"[{"role":"tool","content":"x"}]"#).is_err());
 }

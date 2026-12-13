@@ -16,6 +16,8 @@ cargo run --release --locked -- native --prompt "List the first eight prime numb
 
 The CLI prints a summary. `--output` saves the prompt, generated text, token IDs, timings and full per-layer routing report to a new file. Use `--dir` for a different directory containing the same three shards.
 
+For long prompts and multi-turn input, use `--messages-file messages.json` in place of `--prompt`. Supply a JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay. The timestamps `first_token_ms` and `last_token_ms` measure the first and last visible generation callbacks after load. A speculative block can deliver several tokens at once. [First-request benchmark](../benchmarks/cold.md)
+
 ## Optional DFlash 2 decoding
 
 The native engine can use a separate [RadixArk DFlash 2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) in `artifacts/qwen4-dflash2/`. See [download and validation](../benchmarks/radeon/amd-dflash.md) before enabling it. The Q2_K target checks every proposed token. [Auto mode](../benchmarks/radeon/amd-auto-draft.md) measures how long each committed token takes and switches between neural drafting and ordinary greedy decoding within a request.

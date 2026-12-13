@@ -275,6 +275,11 @@ impl Engine {
         self.graph.queue.submit([encoder.finish()]);
     }
 
+    /// Return the exact prompt IDs used for generation, including the Qwen4 template.
+    pub fn prompt_ids(&self, messages: &[(&str, &str)]) -> Result<Vec<u32>> {
+        self.tokenizer.chat(messages)
+    }
+
     /// Single-sequence greedy generation. Return false from progress to
     /// cancel at a batch boundary. Expert slots stay warm between requests.
     pub fn generate(
