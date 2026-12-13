@@ -21,7 +21,7 @@ Build `cargo build --release --locked` and obtain the [DFlash 2 checkpoint](rade
 python tools/bench_cold.py --out artifacts/results/cold --llama-server ../llama.cpp/build/bin/llama-server --device CUDA0
 ```
 
-For a shorter test, append `--cases structured conversation prose`. Use `--engines native llama` to skip DFlash. Select `--kernel standard` for hardware without cooperative matrix support. The default GPU configuration uses adaptive slot sizing, a tiered layout, an 11,080 MiB expert RAM limit and a maximum of 40 GPU-routed layers. Set `--host-mib` and `--slots` to adjust the budgets.
+For a shorter test, append `--cases structured conversation prose`. Use `--engines native llama` to skip DFlash. The default `--kernel f16` uses FP16 prompt projections with standard experts. Choose `--kernel standard` on adapters without FP16. Use `--kernel matrix` only after checking cooperative matrix parity on the selected adapter. By default each server uses a fresh loopback port. The default GPU configuration uses adaptive slot sizing, a tiered layout, an 11,080 MiB expert RAM limit and a maximum of 40 GPU-routed layers. Set `--host-mib` and `--slots` to adjust the budgets.
 
 With a separate Basalt installation, an environment containing its Python requirements and the matching pack, run the same cases again. The runner launches the server module in that installation and binds to loopback. `--basalt-engine` can select a specific native engine executable.
 

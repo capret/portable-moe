@@ -1,8 +1,12 @@
 """Tests for timing boundaries, identical prompts and basic workload checks."""
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from bench_cold import CASES, LENGTHS, basalt_response, check_answer, digest, messages, rates, read_events
+from bench_cold import CASES, LENGTHS, basalt_response, check_answer, digest, messages, rates, read_events, server_url
 
 
 class ColdBenchTests(unittest.TestCase):
@@ -39,6 +43,18 @@ class ColdBenchTests(unittest.TestCase):
             basalt_response([b'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}'], 0)
         with self.assertRaises(ValueError):
             basalt_response(events[:3], 2, lambda: 4)
+
+    def test_server_receives_resolved_loopback_port(self):
+        command = ["server", "--port", "0"]
+        with TemporaryDirectory() as folder, patch("bench_cold.subprocess.Popen") as start, \
+                patch("bench_cold.urlopen") as get:
+            start.return_value.poll.return_value = None
+            get.return_value.__enter__.return_value.read.return_value = b'{"status":"ok"}'
+            with server_url(command, SimpleNamespace(port=0, timeout=1), Path(folder) / "test") as url:
+                port = int(start.call_args.args[0][-1])
+                self.assertGreater(port, 0)
+                self.assertEqual(url, f"http://127.0.0.1:{port}")
+            start.return_value.terminate.assert_called_once()
 
     def test_messages_and_checks(self):
         self.assertEqual(len(messages("conversation")), 3)

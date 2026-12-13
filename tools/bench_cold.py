@@ -85,8 +85,10 @@ def run_native(args, ctx, engine, path, message_path):
                "--slots", args.slots, "--cache-layout", "tiered", "--cache-policy", "adaptive",
                "--gpu-route-layers", "40", "--expert-host-mib", str(args.host_mib),
                "--short-windows", "--kv-cache", args.kv]
+    if args.kernel in ("f16", "matrix"):
+        command += ["--prefill-kernel", "f16"]
     if args.kernel == "matrix":
-        command += ["--expert-kernel", "matrix", "--prefill-kernel", "f16", "--overlap-transfers"]
+        command += ["--expert-kernel", "matrix", "--overlap-transfers"]
     if engine == "dflash":
         command += ["--draft", "7", "--dflash", "--verify-window", "adaptive"]
     with path.with_suffix(".log").open("x", encoding="utf8") as log:
@@ -130,11 +132,14 @@ def read_events(stream, start, clock=time.perf_counter):
 
 @contextmanager
 def server_url(command, args, path, cwd=None):
-    # Avoid sending benchmark traffic to another service already on this port.
+    # Let the OS pick a fresh loopback port by default. A previous HTTP
+    # process may still have a connection in TIME_WAIT on Linux.
     address = ("127.0.0.1", args.port)
     with socket.socket() as probe:
         probe.bind(address)
-    url = f"http://127.0.0.1:{args.port}"
+        port = probe.getsockname()[1]
+    command[command.index("--port") + 1] = str(port)
+    url = f"http://127.0.0.1:{port}"
     with path.with_suffix(".log").open("x", encoding="utf8") as log:
         server = subprocess.Popen(command, stdout=log, stderr=log, cwd=cwd)
         try:
@@ -294,11 +299,11 @@ def main():
                         default=["native", "dflash", "llama"])
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     parser.add_argument("--device", help="llama.cpp device, e.g. CUDA0 or Vulkan0")
-    parser.add_argument("--port", type=int, default=8789)
+    parser.add_argument("--port", type=int, default=0, help="loopback port, default automatic")
     parser.add_argument("--limit", type=int, default=256)
     parser.add_argument("--slots", default="adaptive")
     parser.add_argument("--host-mib", type=int, default=11080)
-    parser.add_argument("--kernel", choices=("matrix", "standard"), default="matrix")
+    parser.add_argument("--kernel", choices=("matrix", "f16", "standard"), default="f16")
     parser.add_argument("--kv", choices=("f16", "int8"), default="int8")
     parser.add_argument("--timeout", type=int, default=3600)
     benchmark(parser.parse_args())
