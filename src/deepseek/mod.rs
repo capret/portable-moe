@@ -1,12 +1,12 @@
-//! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of local
-//! attention and the first ratio-two compressed attention layer.
+//! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
+//! layers and the first group sharing compressed KV and index selections.
 mod compression;
 mod device;
 mod engram;
 mod math;
+mod shared;
 mod weights;
 
-use crate::gpu::buffer::try_storage;
 use anyhow::{Context, Result, ensure};
 use device::{Device, Matrix};
 use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
@@ -23,9 +23,17 @@ const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
-struct Attention {
+// Only the source can publish positions. The compressor and its index
+// keys are dropped before entering the first read-only consumer.
+enum History<'a> {
+    Local,
+    Source(&'a mut shared::Cache, Box<compression::Compressor>),
+    Consumer(&'a shared::Cache),
+}
+
+struct Attention<'a> {
     rope: Rotary,
-    compression: Option<compression::Compressor>,
+    history: History<'a>,
     query_a: Matrix,
     query_b: Matrix,
     kv: Matrix,
@@ -34,23 +42,30 @@ struct Attention {
     input_norm: Vec<f32>,
     query_norm: Vec<f32>,
     kv_norm: Vec<f32>,
-    sink: wgpu::Buffer,
     window: wgpu::Buffer,
 }
 
-impl Attention {
-    fn load(dev: &Device, w: &Weights<'_>, tokens: usize) -> Result<Self> {
-        let compressed = w.layer == 2;
-        let bytes = if compressed {
-            compression::storage_bytes(tokens)
-        } else {
-            WINDOW * 512 * 4
+impl<'a> Attention<'a> {
+    fn load(
+        dev: &Device,
+        w: &Weights<'_>,
+        tokens: usize,
+        group: &'a mut Option<shared::Cache>,
+    ) -> Result<Self> {
+        let history = match w.layer {
+            0 | 1 => History::Local,
+            shared::SOURCE => History::Source(
+                group.insert(shared::Cache::new(dev, tokens)?),
+                Box::new(compression::Compressor::load(dev, w, tokens)?),
+            ),
+            3..=shared::LAST_CONSUMER => {
+                History::Consumer(group.as_ref().context("missing compressed source block")?)
+            }
+            _ => anyhow::bail!("unsupported DeepSeek layer {}", w.layer),
         };
         Ok(Self {
-            rope: Rotary::new(compressed),
-            compression: compressed
-                .then(|| compression::Compressor::load(dev, w, tokens))
-                .transpose()?,
+            rope: Rotary::new(!matches!(history, History::Local)),
+            history,
             query_a: w.packed(dev, "attn.wq_a", [1280, WIDTH], false)?,
             query_b: w.packed(dev, "attn.wq_b", [64 * 512, 1280], false)?,
             kv: w.packed(dev, "attn.wkv", [512, WIDTH], false)?,
@@ -59,14 +74,13 @@ impl Attention {
             input_norm: w.norm("attn_norm.weight", WIDTH)?,
             query_norm: w.norm("attn.q_norm.weight", 1280)?,
             kv_norm: w.norm("attn.kv_norm.weight", 512)?,
-            sink: w.vector(dev, "attn.attn_sink", 64)?,
-            window: try_storage(&dev.gpu.raw_device, "DeepSeek window", bytes)?,
+            window: dev.local_window(&w.floats("attn.attn_sink", 64)?)?,
         })
     }
 
     fn step(&mut self, dev: &Device, embedding: &[f32], pos: usize) -> Result<Vec<f32>> {
         let mut x = norm(embedding, &self.input_norm);
-        let unquantized = self.compression.as_ref().map(|_| x.clone());
+        let unquantized = matches!(self.history, History::Source(..)).then(|| x.clone());
         quantize(&mut x);
         let mut latent = norm(&project(dev, &self.query_a, &x)?, &self.query_norm);
         quantize(&mut latent);
@@ -80,17 +94,21 @@ impl Attention {
             ((pos % WINDOW) * 512 * 4) as u64,
             bytemuck::cast_slice(&kv),
         );
-        let extras = if let (Some(c), Some(raw)) = (&mut self.compression, unquantized) {
-            c.step(dev, &self.window, &self.rope, &raw, &latent)?
-        } else {
-            0
+        let selection = match &mut self.history {
+            History::Local => None,
+            History::Source(cache, c) => {
+                c.step(
+                    dev,
+                    cache,
+                    &self.rope,
+                    unquantized.as_deref().unwrap(),
+                    &latent,
+                )?;
+                Some(cache.selection(pos)?)
+            }
+            History::Consumer(cache) => Some(cache.selection(pos)?),
         };
-        let mut value = dev.attend(
-            &q,
-            &self.window,
-            &self.sink,
-            [(pos + 1).min(WINDOW), extras],
-        )?;
+        let mut value = dev.attend(&q, &self.window, (pos + 1).min(WINDOW), selection)?;
         self.rope.rotate::<512>(&mut value, pos, true);
         quantize(&mut value);
         // Eight groups each project 4096 values to 1024 channels.
@@ -193,6 +211,8 @@ pub struct Report {
     pub experts: Vec<[usize; 6]>,
     pub weights: Vec<[f32; 6]>,
     pub cache: CacheStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_attention: Option<shared::Report>,
     pub elapsed_ms: f64,
 }
 
@@ -208,8 +228,9 @@ pub struct Output {
     pub compression: Option<compression::Trace>,
 }
 
-/// Run up to three blocks over token IDs. All source files
-/// must stay immutable until this returns. Only one layer resides on GPU.
+/// Run through the first compressed group. All source files
+/// must stay immutable until this returns. One layer's weights reside on
+/// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
     root: &Path,
     tokens: &[u32],
@@ -217,8 +238,8 @@ pub fn run(
     layers: usize,
 ) -> Result<Vec<Output>> {
     ensure!(
-        (1..=3).contains(&layers),
-        "expected one to three DeepSeek blocks"
+        (1..=shared::LAST_CONSUMER + 1).contains(&layers),
+        "expected one to eight DeepSeek blocks"
     );
     ensure!(
         !tokens.is_empty() && tokens.len() <= MAX_REPLAY && tokens.iter().all(|&id| id < 129280),
@@ -226,9 +247,18 @@ pub fn run(
     );
     let dev = Device::new()?;
     let mut outputs = Vec::with_capacity(layers);
+    let mut group = None;
     for layer in 0..layers {
-        let next = run_block(&dev, root, tokens, cap_mib, layer, outputs.last())
-            .with_context(|| format!("DeepSeek block {layer}"))?;
+        let next = run_block(
+            &dev,
+            root,
+            tokens,
+            cap_mib,
+            layer,
+            outputs.last(),
+            &mut group,
+        )
+        .with_context(|| format!("DeepSeek block {layer}"))?;
         outputs.push(next);
     }
     Ok(outputs)
@@ -241,6 +271,7 @@ fn run_block(
     cap_mib: Option<u32>,
     layer: usize,
     previous: Option<&Output>,
+    group: &mut Option<shared::Cache>,
 ) -> Result<Output> {
     let source = Source::open_at(root, layer)
         .context("run tools/fetch_deepseek_block.py or supply original shards")?;
@@ -251,7 +282,8 @@ fn run_block(
         .transpose()?;
     let attn_mix = Mixing::load(dev, &w, "attn")?;
     let ffn_mix = Mixing::load(dev, &w, "ffn")?;
-    let mut attn = Attention::load(dev, &w, tokens.len())?;
+    let uploaded_before = group.as_ref().map_or(0, shared::Cache::uploaded_bytes);
+    let mut attn = Attention::load(dev, &w, tokens.len(), group)?;
     let ffn_norm = w.norm("ffn_norm.weight", WIDTH)?;
     let router = w.unscaled(dev, "ffn.gate.weight", [384, WIDTH], Dtype::BF16)?;
     let bias = w.vector(dev, "ffn.gate.bias", 384)?;
@@ -313,7 +345,13 @@ fn run_block(
         streams.push(final_streams);
         next_pre.push(f.pre);
     }
+    let (shared_attention, compression) = match attn.history {
+        History::Local => (None, None),
+        History::Source(cache, c) => (Some(cache.report(uploaded_before)?), Some(c.trace)),
+        History::Consumer(cache) => (Some(cache.report(uploaded_before)?), None),
+    };
     let report = Report {
+        shared_attention,
         model: weights::SOURCE,
         revision: weights::REVISION,
         adapter: dev.gpu.name().into(),
@@ -326,7 +364,7 @@ fn run_block(
     };
     Ok(Output {
         report,
-        compression: attn.compression.map(|c| c.trace),
+        compression,
         attention,
         next_pre,
         streams,
@@ -343,7 +381,7 @@ mod tests {
             (&[][..], 1),
             (&[129280][..], 2),
             (&REPLAY[..], 0),
-            (&REPLAY[..], 4),
+            (&REPLAY[..], 9),
         ] {
             assert!(run(Path::new(DEFAULT_DIR), tokens, None, layers).is_err());
         }
@@ -353,8 +391,9 @@ mod tests {
     #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
     fn deepseek_block_replay() -> Result<()> {
         let root = Path::new(DEFAULT_DIR);
-        let auto = run(root, &REPLAY, None, 3)?;
-        let limited = run(root, &REPLAY, Some(18), 3)?;
+        const BLOCKS: usize = shared::LAST_CONSUMER + 1;
+        let auto = run(root, &REPLAY, None, BLOCKS)?;
+        let limited = run(root, &REPLAY, Some(18), BLOCKS)?;
         let expected = [
             [
                 [250, 215, 104, 209, 236, 275],
@@ -380,14 +419,35 @@ mod tests {
         assert_eq!(trace.compressed.len(), 2);
         // An incomplete pair must stay invisible. Removing the final
         // token cannot change any earlier local or compressed result.
-        let short = run(root, &REPLAY[..3], None, 3)?;
+        let short = run(root, &REPLAY[..3], None, BLOCKS)?;
         let prefix = short[2].compression.as_ref().unwrap();
         assert_eq!(prefix.compressed, trace.compressed[..1]);
         assert_eq!(prefix.index_scores, trace.index_scores[..3]);
-        assert_eq!(short[2].streams, auto[2].streams[..3]);
-        for layer in 0..3 {
+        for (block, ids) in auto.iter().zip(expected) {
+            assert_eq!(block.report.experts, ids);
+        }
+        let mut uploaded = 0;
+        for layer in 0..BLOCKS {
             let (a, b) = (&auto[layer], &limited[layer]);
-            assert_eq!(a.report.experts, expected[layer]);
+            assert_eq!(short[layer].streams, a.streams[..3]);
+            assert_eq!(short[layer].attention, a.attention[..3]);
+            assert_eq!(a.report.shared_attention, b.report.shared_attention);
+            assert_eq!(a.compression.is_some(), layer == shared::SOURCE);
+            if layer < shared::SOURCE {
+                assert!(a.report.shared_attention.is_none());
+            } else {
+                let info = a.report.shared_attention.as_ref().unwrap();
+                assert_eq!(
+                    (info.source_layer, info.kv_rows, info.index_entries),
+                    (2, 2, 4)
+                );
+                let earlier = short[layer].report.shared_attention.as_ref().unwrap();
+                assert_eq!((earlier.kv_rows, earlier.index_entries), (1, 2));
+                if layer > shared::SOURCE {
+                    assert_eq!(info.uploaded_bytes, 0);
+                }
+                uploaded += info.uploaded_bytes;
+            }
             assert_eq!(a.report.experts, b.report.experts);
             assert_eq!(a.report.weights, b.report.weights);
             assert_eq!(a.compression, b.compression);
@@ -395,13 +455,50 @@ mod tests {
             assert_eq!(a.attention, b.attention);
             assert_eq!(a.streams, b.streams);
             assert_eq!(b.report.cache.capacity, 1);
-            assert_eq!(b.report.cache.evictions, 23);
+            assert_eq!(b.report.cache.evictions + 1, b.report.cache.loads);
+            assert_eq!(b.report.cache.hits + b.report.cache.loads, 24);
             assert_eq!(a.report.cache.hits + a.report.cache.loads, 24);
             assert_eq!(
                 a.report.cache.uploaded_bytes,
                 a.report.cache.loads as u64 * Expert::BYTES
             );
         }
+        assert_eq!(uploaded, 592);
+
+        // Control: discard all cached state before each consumer, then
+        // recompute the source from the original block 1 output. This
+        // isolates sharing from CPU/GPU rounding differences.
+        let dev = Device::new()?;
+        let mut rebuilt_bytes = 0;
+        for layer in shared::SOURCE + 1..BLOCKS {
+            let mut fresh = None;
+            let source = run_block(
+                &dev,
+                root,
+                &REPLAY,
+                None,
+                shared::SOURCE,
+                Some(&auto[shared::SOURCE - 1]),
+                &mut fresh,
+            )?;
+            rebuilt_bytes += source.report.shared_attention.unwrap().uploaded_bytes;
+            assert_eq!(source.compression, auto[shared::SOURCE].compression);
+            let control = run_block(
+                &dev,
+                root,
+                &REPLAY,
+                None,
+                layer,
+                Some(&auto[layer - 1]),
+                &mut fresh,
+            )?;
+            assert_eq!(control.report.experts, auto[layer].report.experts);
+            assert_eq!(control.report.weights, auto[layer].report.weights);
+            assert_eq!(control.attention, auto[layer].attention);
+            assert_eq!(control.next_pre, auto[layer].next_pre);
+            assert_eq!(control.streams, auto[layer].streams);
+        }
+        assert_eq!(rebuilt_bytes, 5 * uploaded);
         Ok(())
     }
 
@@ -420,17 +517,19 @@ mod tests {
         // full window, then replacement of the first position at wrap.
         let mut values = vec![1f32; WINDOW * 512];
         values[..512].fill(2.);
-        let kv = dev.upload("test kv", bytemuck::cast_slice(&values))?;
-        let sink = dev.upload("test sink", bytemuck::cast_slice(&[0f32; 64]))?;
+        let kv = dev.local_window(&[0.; 64])?;
+        dev.gpu
+            .queue
+            .write_buffer(&kv, 0, bytemuck::cast_slice(&values));
         let query = vec![0.; 64 * 512];
         for n in [1, 4, WINDOW] {
-            let output = dev.attend(&query, &kv, &sink, [n, 0])?;
+            let output = dev.attend(&query, &kv, n, None)?;
             assert!(output.iter().all(|v| *v == 1.));
         }
         dev.gpu
             .queue
             .write_buffer(&kv, 0, bytemuck::cast_slice(&[0f32; 512]));
-        let output = dev.attend(&query, &kv, &sink, [WINDOW, 0])?;
+        let output = dev.attend(&query, &kv, WINDOW, None)?;
         assert!(output.iter().all(|v| *v == bf(127. / 129.)));
         Ok(())
     }

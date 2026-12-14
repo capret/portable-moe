@@ -9,7 +9,7 @@ The native engine runs [Qwen4](guides/native.md#native-qwen4-generation) and [Qw
 | Goal | Guide |
 | --- | --- |
 | Check available models and planned architectures | [Native model coverage](guides/models.md) |
-| Verify DeepSeek-V4.1-Flash on real weights | [Three-block replay](guides/deepseek.md) |
+| Verify DeepSeek-V4.1-Flash on real weights | [Eight-block replay](guides/deepseek.md) |
 | Check the GPU with no model download | [Synthetic expert and Burn reference](guides/development.md#run) |
 | Generate text, load a conversation or enable DFlash 2 | [Native inference](guides/native.md) |
 | Chat locally and inspect requests | [Web console](guides/console.md) |

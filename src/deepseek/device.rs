@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use wgpu::*;
 
 const MAX_VALUES: usize = 64 * 512;
+const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
 
 pub struct Device {
     pub gpu: &'static Gpu,
@@ -227,25 +228,43 @@ impl Device {
         )
     }
 
+    // Pack the immutable sinks after the local ring, freeing one binding
+    // for shared history without increasing the storage binding count.
+    pub fn local_window(&self, sink: &[f32]) -> Result<Buffer> {
+        ensure!(sink.len() == 64, "expected one sink per attention head");
+        let buf = try_storage(
+            &self.gpu.raw_device,
+            "DeepSeek local KV and sinks",
+            SINK_OFFSET + 64 * 4,
+        )?;
+        self.gpu
+            .queue
+            .write_buffer(&buf, SINK_OFFSET as u64, bytemuck::cast_slice(sink));
+        Ok(buf)
+    }
+
     pub fn attend(
         &self,
         q: &[f32],
         kv: &Buffer,
-        sink: &Buffer,
-        counts: [usize; 2],
+        count: usize,
+        selection: Option<super::shared::Selection<'_>>,
     ) -> Result<Vec<f32>> {
-        let [count, compressed] = counts;
+        let (shared, compressed, offset) =
+            selection.map_or((&self.empty, 0, 0), |s| (s.buffer, s.count, s.offset_words));
         ensure!(
             q.len() == MAX_VALUES
                 && (1..=super::WINDOW).contains(&count)
-                && compressed <= super::compression::TOPK,
+                && compressed as usize <= super::compression::TOPK
+                && kv.size() as usize == SINK_OFFSET + 64 * 4
+                && (u64::from(offset) + u64::from(compressed)) * 4 <= shared.size(),
             "invalid attention window"
         );
         self.run(
             &self.window,
             q,
-            [kv, sink],
-            [count as u32, compressed as u32, 0, 0],
+            [kv, shared],
+            [count as u32, compressed, offset, 0],
             [64, MAX_VALUES],
         )
     }

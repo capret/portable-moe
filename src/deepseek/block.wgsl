@@ -85,19 +85,44 @@ fn score_index(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_ind
     if (head==0u) { out[group.x] = bf(partial[0]); }
 }
 
-// Same buffer as compression.rs. Local rows are followed by a list
-// of selected indices, then 72 words per packed latent. Each 16-value
-// block has an E4M3 scale. The last eight words store all 32 scales.
-const INDEX_BASE = 128u * 512u;
-const PACKED_BASE = INDEX_BASE + 512u;
-fn kv(row:u32, d:u32) -> f32 {
-    if (row < op.x) { return bitcast<f32>(weights[row*512u+d]); }
-    let id = weights[INDEX_BASE + (row-op.x)];
-    let start = PACKED_BASE + id*72u;
-    let bits = weights[start + d/8u] >> (4u*(d%8u));
+// weights holds the current layer's local ring and 64 sinks.
+// aux is shared across layers. Each packed row has 64 E2M1 words
+// and eight E4M3 scale words. op.z selects this token's index list.
+const SINK_BASE = 128u * 512u;
+// Four adjacent values come from one FP4 word and one E4M3 scale.
+fn kv4(row:u32, d:u32) -> vec4f {
+    if (row < op.x) {
+        let i = row*512u+d;
+        return bitcast<vec4f>(vec4u(weights[i],weights[i+1u],weights[i+2u],weights[i+3u]));
+    }
+    let id = aux[op.z + (row-op.x)];
+    let start = id*72u;
+    let bits = aux[start + d/8u] >> (4u*(d%8u));
     let block = d/16u;
-    let e = weights[start+64u+block/4u] >> (8u*(block%4u));
-    return fp4(bits) * fp8(e & 255u);
+    let e = aux[start+64u+block/4u] >> (8u*(block%4u));
+    return vec4f(fp4(bits),fp4(bits>>4u),fp4(bits>>8u),fp4(bits>>12u)) * fp8(e & 255u);
+}
+
+fn query4(i:u32) -> vec4f {
+    return vec4f(x[i],x[i+1u],x[i+2u],x[i+3u]);
+}
+
+// Bound the serial reduction to 32 products per component. A single
+// 512-term sum can move a score across a BF16 softmax rounding boundary.
+fn score_qk(base:u32, row:u32) -> f32 {
+    var a = vec4f(0.);
+    var b = vec4f(0.);
+    var c = vec4f(0.);
+    var d = vec4f(0.);
+    for (var i=0u; i<512u; i+=16u) {
+        a += query4(base+i) * kv4(row,i);
+        b += query4(base+i+4u) * kv4(row,i+4u);
+        c += query4(base+i+8u) * kv4(row,i+8u);
+        d += query4(base+i+12u) * kv4(row,i+12u);
+    }
+    let sums = (a+c) + (b+d);
+    let pair = sums.xy + sums.zw;
+    return pair.x + pair.y;
 }
 
 // Online softmax over 64-row tiles. Keep the running denominator in
@@ -115,11 +140,7 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
         let n = min(count-tile,64u);
         var score = -1.e30;
         if (lane<n) {
-            var dot_qk = 0.;
-            for (var i=0u; i<512u; i++) {
-                dot_qk += x[base+i] * kv(tile+lane,i);
-            }
-            score = dot_qk * inverseSqrt(512.);
+            score = score_qk(base, tile+lane) * inverseSqrt(512.);
         }
         partial[lane] = score;
         workgroupBarrier();
@@ -141,17 +162,14 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
         }
         denom = denom * rescale + partial[0];
         values *= rescale;
-        for (var k=0u; k<4u; k++) {
-            let d = lane + k*128u;
-            for (var j=0u; j<n; j++) {
-                values[k] += probs[j] * kv(tile+j,d);
-            }
+        for (var j=0u; j<n; j++) {
+            values += probs[j] * kv4(tile+j,lane*4u);
         }
         workgroupBarrier();
     }
-    denom += exp(bitcast<f32>(aux[group.x])-peak);
+    denom += exp(bitcast<f32>(weights[SINK_BASE+group.x])-peak);
     for (var k=0u; k<4u; k++) {
-        out[base+lane+k*128u] = bf(values[k]/denom);
+        out[base+lane*4u+k] = bf(values[k]/denom);
     }
 }
 

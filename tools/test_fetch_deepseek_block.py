@@ -9,9 +9,12 @@ import fetch_deepseek_block as fetch
 
 class DeepSeekFixtureTests(unittest.TestCase):
     def test_manifest_covers_each_routed_expert_and_table(self):
-        names = {"block-0.safetensors", "block-1.safetensors", "block-2.safetensors",
-                 "engram-1.safetensors", "engram-map.bin"}
+        names = {"engram-1.safetensors", "engram-map.bin"}
+        self.assertEqual(len(fetch.EXPERTS), 8)
         for layer, experts in enumerate(fetch.EXPERTS):
+            names.add(f"block-{layer}.safetensors")
+            self.assertEqual(list(experts), sorted(set(experts)))
+            self.assertTrue(all(0 <= i < 384 for i in experts))
             names.update(f"expert-{layer}-{i}.safetensors" for i in experts)
         hashes = Path(fetch.__file__).with_name("deepseek41.sha256").read_text()
         self.assertCountEqual(names, [line.split()[1] for line in hashes.splitlines()])

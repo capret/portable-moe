@@ -27,6 +27,11 @@ EXPERTS = (
     (104, 124, 152, 155, 198, 206, 209, 215, 231, 236, 242, 250, 254, 256, 275, 277, 340),
     (7, 36, 49, 73, 78, 80, 101, 105, 144, 194, 227, 310, 334, 348, 349, 355, 362, 369, 382),
     (44, 85, 90, 102, 202, 217, 218, 222, 228, 284, 313, 323, 348, 353, 365),
+    (54, 65, 100, 123, 141, 178, 200, 205, 222, 232, 247, 256, 270, 273, 282, 307, 330, 332, 343, 368, 378),
+    (16, 19, 44, 59, 67, 112, 127, 139, 178, 188, 193, 255, 287, 306, 317, 325, 343, 358),
+    (5, 37, 44, 51, 55, 83, 95, 98, 109, 150, 160, 169, 176, 211, 226, 237, 262, 304, 345),
+    (37, 58, 61, 75, 111, 130, 243, 257, 258, 259, 298, 318, 322, 323, 339, 359, 368),
+    (4, 6, 13, 30, 35, 51, 72, 81, 141, 171, 189, 211, 213, 250, 294, 304, 336, 357),
 )
 CHUNK = 8 << 20
 
@@ -203,7 +208,7 @@ def main():
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
     parser.add_argument("--base-only", action="store_true")
-    parser.add_argument("--layers", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--layers", type=int, choices=range(1, len(EXPERTS) + 1), default=len(EXPERTS))
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
     for layer in range(args.layers):

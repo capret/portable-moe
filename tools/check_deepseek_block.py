@@ -118,33 +118,50 @@ def compressed_kv(t, x, query):
     valid = np.arange(n) < ((np.arange(len(x))[:, None] + 1) // 2)
     ranks = np.argsort(-np.where(valid, scores, -np.inf), axis=1, kind="stable")
     selected = [np.sort(row[:min((i + 1) // 2, 512)]).tolist() for i, row in enumerate(ranks)]
-    mask = np.zeros_like(valid)
-    for i, indices in enumerate(selected):
-        mask[i, indices] = True
     compressed = fp4(rotate(latent[:, None, :], 1, True, 2)[:, 0], 16)
-    return compressed, mask, {"compressed": compressed, "indices": selected,
-                              "index_scores": [row[ok] for row, ok in zip(scores, valid)]}
+    return {"compressed": compressed, "indices": selected,
+            "index_scores": [row[ok] for row, ok in zip(scores, valid)]}
 
 
-def attention(t, x):
-    compressed = "attn.compressor.wkv.weight" in t
+def selected_mask(indices, n):
+    """Source positions are relative to the compressed table, never to the local window."""
+    mask = np.zeros((len(indices), n), dtype=bool)
+    for pos, row in enumerate(indices):
+        if (len(row) != min((pos + 1) // 2, 512) or row != sorted(set(row))
+                or any(i < 0 or i >= min((pos + 1) // 2, n) for i in row)):
+            raise ValueError(f"invalid compressed indices at token offset {pos}")
+        mask[pos, row] = True
+    return mask
+
+
+def attention(t, x, layer, shared):
+    compressed = layer >= 2
+    if ("attn.compressor.wkv.weight" in t) != (layer == 2):
+        raise ValueError(f"unexpected compressor ownership at block {layer}")
     qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
     q = rotate(linear(t, "attn.wq_b", qr).reshape(len(x), 64, 512), 1, compressed)
     kv = rms(linear(t, "attn.wkv", x), t["attn.kv_norm.weight"])
     kv = quant(rotate(kv[:, None, :], 1, compressed).reshape(len(x), 512))
     mask = np.tri(len(x), dtype=bool) & ~np.tri(len(x), k=-128, dtype=bool)
     details = {}
+    if layer == 2:
+        details = compressed_kv(t, x, qr)
+        shared = (details["compressed"], details["indices"])
     if compressed:
-        extra, allowed, details = compressed_kv(t, x, qr)
+        if shared is None:
+            raise ValueError("missing block 2 attention state")
+        extra, indices = shared
         kv = np.concatenate((kv, extra))
-        mask = np.concatenate((mask, allowed), axis=1)
-    scores = q @ kv.T / np.sqrt(np.float32(512))
+        mask = np.concatenate((mask, selected_mask(indices, len(extra))), axis=1)
+    # model.py passes head_dim**-0.5 to sparse_attn. kernel.py multiplies
+    # the FP32 scores by this scale before rounding softmax weights to BF16.
+    scores = (q @ kv.T) * np.float32(q.shape[-1] ** -0.5)
     scores = np.where(mask[:, None, :], scores, -np.inf)
     peak = scores.max(-1, keepdims=True)
     weights = np.exp(scores - peak)
     denom = weights.sum(-1, keepdims=True) + np.exp(t["attn.attn_sink"][:, None] - peak)
     out = rotate(bf((bf(weights) @ kv) / denom), -1, compressed).reshape(len(x), -1)
-    return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8)), details
+    return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8)), details, shared
 
 
 def expert(t, key, x, weight):
@@ -209,7 +226,8 @@ def reference(directory, only_routes, layer, previous):
             streams = engram(directory, streams)
         emb = bf((streams * previous["next_pre"][:, :, None]).sum(1))
     pre, post, comb = mixes(t, "hc_attn", streams)
-    attn, details = attention(t, rms(emb, t["attn_norm.weight"]))
+    shared = previous["shared"] if layer >= 3 else None
+    attn, details, shared = attention(t, rms(emb, t["attn_norm.weight"]), layer, shared)
     streams = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*attn[:, None, :])
     next_pre, post, comb = mixes(t, "hc_ffn", streams)
     x = rms(bf((streams * pre[:, :, None]).sum(1)), t["ffn_norm.weight"])
@@ -221,7 +239,7 @@ def reference(directory, only_routes, layer, previous):
     print("Top six per token", ids.tolist())
     print("Required experts", np.unique(ids).tolist())
     if only_routes:
-        return None
+        return {"experts": ids}
     y = np.zeros_like(x)
     for i in np.unique(ids):
         rows, cols = np.where(ids == i)
@@ -230,7 +248,7 @@ def reference(directory, only_routes, layer, previous):
     y += expert(t, "ffn.shared_experts", x, 1)
     out = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*bf(y)[:, None, :])
     return {"tokens": TOKENS, "experts": ids, "weights": weights,
-            "attention": attn, "next_pre": next_pre, "streams": out, **details}
+            "attention": attn, "next_pre": next_pre, "streams": out, "shared": shared, **details}
 
 
 def reference_gap(a, b):
@@ -266,23 +284,57 @@ def compare_references(directory, layers, pairwise):
             raise ValueError("the two CPU reference tolerances do not overlap")
 
 
+def replay_input(actual, layer):
+    # Isolated checks take the exact local inputs and common history
+    # used by the GPU. A chained run keeps the reference's own state.
+    prev = actual[layer - 1]
+    result = {"streams": np.asarray(prev["streams"], dtype=np.float32).reshape(len(TOKENS), 4, -1),
+              "next_pre": np.asarray(prev["next_pre"], dtype=np.float32)}
+    if layer >= 3:
+        src = actual[2]
+        result["shared"] = (np.asarray(src["compressed"], dtype=np.float32), src["indices"])
+    return result
+
+
+def check_shared_reports(actual):
+    rows = len(TOKENS) // 2
+    entries = sum(min(i // 2, 512) for i in range(1, len(TOKENS) + 1))
+    for layer, result in enumerate(actual):
+        if (result["layer"], result["model"], result["revision"]) != (layer, REPO, REVISION):
+            raise ValueError("checkpoint or layer mismatch")
+        np.testing.assert_array_equal(result["tokens"], TOKENS)
+        if layer < 2:
+            if "shared_attention" in result:
+                raise ValueError("local block received compressed rows")
+            continue
+        expected = {"source_layer": 2, "kv_rows": rows, "index_entries": entries,
+                    "uploaded_bytes": rows * 288 + entries * 4 if layer == 2 else 0}
+        if result.get("shared_attention") != expected:
+            raise ValueError(f"invalid shared attention report at block {layer}")
+        for field in ("compressed", "indices", "index_scores"):
+            if (field in result) != (layer == 2):
+                raise ValueError(f"unexpected {field} ownership at block {layer}")
+
+
 def main():
     global ACCUM, PAIRWISE_MIX
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
-    parser.add_argument("--layers", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--layers", type=int, choices=range(1, 9), default=8)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pairwise-fp32", action="store_true", help="use FP32 with pairwise mHC reduction")
     mode.add_argument("--fp32", action="store_true", help="use the original host BLAS FP32 dot products")
+    parser.add_argument("--from-block", type=int, default=0, choices=range(8),
+                        help="seed the reference once with the GPU inputs of this block")
     parser.add_argument("--isolate", action="store_true",
                         help="start each block from the preceding Rust output")
     parser.add_argument("--compare-references", action="store_true",
                         help="compare the chosen FP32 reference with FP64 without GPU output")
     args = parser.parse_args()
     if args.compare_references:
-        if args.output or args.isolate or args.routes_only or not (args.fp32 or args.pairwise_fp32):
+        if args.output or args.isolate or args.from_block or args.routes_only or not (args.fp32 or args.pairwise_fp32):
             parser.error("use --compare-references with --fp32 or --pairwise-fp32 only")
         compare_references(args.dir, args.layers, args.pairwise_fp32)
         return
@@ -290,26 +342,26 @@ def main():
     ACCUM = np.float32 if args.fp32 or PAIRWISE_MIX else np.float64
     print("Reference", ACCUM.__name__, "pairwise mHC" if PAIRWISE_MIX else "BLAS mHC",
           "isolated" if args.isolate else "chained")
-    if args.isolate and not args.output:
-        parser.error("--isolate needs --output")
+    if (args.from_block or args.isolate) and not args.output:
+        parser.error("--from-block and --isolate need --output")
+    if args.from_block >= args.layers:
+        parser.error("--from-block must be less than --layers")
     if not args.routes_only and not args.output:
         parser.error("provide --output from the Rust run or use --routes-only")
     actual = json.loads(args.output.read_text()) if args.output else None
     if actual is not None and len(actual) != args.layers:
         parser.error("layer count differs from Rust output")
+    if actual is not None:
+        check_shared_reports(actual)
     ref = None
-    for layer in range(args.layers):
+    for layer in range(args.from_block, args.layers):
         print("Layer", layer)
-        if args.isolate and layer:
-            prev = actual[layer - 1]
-            ref = {"streams": np.array(prev["streams"], dtype=np.float32).reshape(len(TOKENS), 4, -1),
-                   "next_pre": np.array(prev["next_pre"], dtype=np.float32)}
-        ref = reference(args.dir, args.routes_only and layer == args.layers - 1, layer, ref)
-        if actual is not None and ref is not None:
-            result = actual[layer]
-            if (result["layer"], result["model"], result["revision"]) != (layer, REPO, REVISION):
-                raise ValueError("checkpoint or layer mismatch")
-            compare(result, ref)
+        if layer and (args.isolate or layer == args.from_block):
+            ref = replay_input(actual, layer)
+        routes = args.routes_only and layer == args.layers - 1
+        ref = reference(args.dir, routes, layer, ref)
+        if actual is not None and not routes:
+            compare(actual[layer], ref)
 
 
 def compare(actual, ref):

@@ -11,6 +11,31 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(check is None, "requires the DeepSeek reference dependencies")
 class DeepSeekReferenceTests(unittest.TestCase):
+    def test_history_is_causal_and_relative_to_the_shared_rows(self):
+        mask = check.selected_mask([[], [0], [0], [0, 1]], 2)
+        check.np.testing.assert_array_equal(mask, [[0, 0], [1, 0], [1, 0], [1, 1]])
+        for row in ([1], [128], [], [0, 0]):
+            with self.assertRaises(ValueError):
+                check.selected_mask([[], row], 2)
+        with self.assertRaises(ValueError):
+            check.selected_mask([[], [0], [0], [1, 0]], 2)
+
+    def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
+        reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
+                        tokens=check.TOKENS) for i in range(8)]
+        for i in range(2, 8):
+            reports[i]["shared_attention"] = dict(source_layer=2, kv_rows=2, index_entries=4,
+                                                   uploaded_bytes=592 if i == 2 else 0)
+        reports[2].update(compressed=[], indices=[], index_scores=[])
+        check.check_shared_reports(reports)
+        reports[4]["shared_attention"]["uploaded_bytes"] = 592
+        with self.assertRaisesRegex(ValueError, "block 4"):
+            check.check_shared_reports(reports)
+        reports[4]["shared_attention"]["uploaded_bytes"] = 0
+        reports[7]["indices"] = []
+        with self.assertRaisesRegex(ValueError, "block 7"):
+            check.check_shared_reports(reports)
+
     def test_minimum_error_bounds(self):
         gap = check.reference_gap([[0], [1], [-1], [4]], [[0], [1], [1], [5]])
         check.np.testing.assert_allclose(gap, [0, 0, 1, 1 / 9])

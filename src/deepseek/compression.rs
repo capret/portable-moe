@@ -1,14 +1,14 @@
-//! Ratio-two compressed attention. The window buffer contains the 128
-//! local rows, TOPK position indices, then packed latents. See block.wgsl.
+//! Ratio-two compressor and indexer for the shared source layer.
 //! An index key is derived before rotating or quantizing its source latent.
 use super::{
-    WIDTH, WINDOW,
+    WIDTH,
     device::{Device, Matrix},
     math::{Rotary, bf, fp8, norm, project},
+    shared,
     weights::Weights,
 };
 use crate::gpu::buffer::try_storage;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use safetensors::Dtype;
 use serde::Serialize;
 
@@ -16,13 +16,7 @@ pub const TOPK: usize = 512;
 const HEAD: usize = 512;
 const INDEX_HEAD: usize = 128;
 const MAG: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
-const PACKED_BYTES: usize = HEAD / 2 + HEAD / 16;
-pub const INDEX_OFFSET: usize = WINDOW * HEAD * 4;
-pub const ROW_OFFSET: usize = INDEX_OFFSET + TOPK * 4;
-
-pub fn storage_bytes(tokens: usize) -> usize {
-    ROW_OFFSET + (tokens / 2) * PACKED_BYTES
-}
+pub const PACKED_BYTES: usize = HEAD / 2 + HEAD / 16;
 
 // Round to nearest, choosing the even E2M1 code at each boundary.
 fn fp4(v: f32) -> u8 {
@@ -167,17 +161,17 @@ impl Compressor {
     pub fn step(
         &mut self,
         dev: &Device,
-        window: &wgpu::Buffer,
+        cache: &mut shared::Cache,
         rope: &Rotary,
         x: &[f32],
         qr: &[f32],
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let pos = self.trace.indices.len();
         let current = PairInput {
             values: dev.project(&self.values, x)?,
             logits: dev.project(&self.gate, x)?,
         };
-        if let Some(first) = self.pending.take() {
+        let packed = if let Some(first) = self.pending.take() {
             let id = self.trace.compressed.len();
             let mut latent = norm(&first.pool(current), &self.norm);
             let mut key = norm(&project(dev, &self.key, &latent)?, &self.key_norm);
@@ -190,16 +184,12 @@ impl Compressor {
             );
             rope.rotate::<HEAD>(&mut latent, pos - 1, false);
             let packed = pack_latent(&mut latent);
-            let offset = ROW_OFFSET + id * PACKED_BYTES;
-            ensure!(
-                offset + PACKED_BYTES <= window.size() as usize,
-                "compressed cache exhausted"
-            );
-            dev.gpu.queue.write_buffer(window, offset as u64, &packed);
             self.trace.compressed.push(latent);
+            Some(packed)
         } else {
             self.pending = Some(current);
-        }
+            None
+        };
         let count = self.trace.compressed.len();
         let scores = if count > 0 {
             let mut q = project(dev, &self.query, qr)?;
@@ -211,21 +201,17 @@ impl Compressor {
             vec![]
         };
         let ids = select(&scores);
-        let n = ids.len();
-        if n != 0 {
-            dev.gpu
-                .queue
-                .write_buffer(window, INDEX_OFFSET as u64, bytemuck::cast_slice(&ids));
-        }
+        cache.publish(dev, pos, packed.as_ref(), &ids)?;
         self.trace.index_scores.push(scores);
         self.trace.indices.push(ids);
-        Ok(n)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deepseek::WINDOW;
 
     #[test]
     fn scales_and_nibbles_match_e4m3_and_e2m1() {
@@ -265,6 +251,44 @@ mod tests {
 
     #[test]
     #[ignore = "Vulkan"]
+    fn deepseek_shared_history_keeps_per_token_indices() -> Result<()> {
+        let dev = Device::new()?;
+        let mut history = shared::Cache::new(&dev, 4)?;
+        let a = pack_latent(&mut [3.; HEAD]);
+        let b = pack_latent(&mut [-6.; HEAD]);
+        assert!(history.selection(0).is_err());
+        history.publish(&dev, 0, None, &[])?;
+        assert!(history.publish(&dev, 0, None, &[]).is_err());
+        history.publish(&dev, 1, Some(&a), &[0])?;
+        history.publish(&dev, 2, None, &[0])?;
+        history.publish(&dev, 3, Some(&b), &[0, 1])?;
+
+        // Read in reverse order after both rows have been written. Each
+        // consumer uses its own local value and a unit sink contribution.
+        let q = vec![0.; 64 * HEAD];
+        let snapshot = history.uploaded_bytes();
+        for layer in 3..=7 {
+            let local = dev.local_window(&[0.; 64])?;
+            let value = layer as f32;
+            dev.gpu
+                .queue
+                .write_buffer(&local, 0, bytemuck::cast_slice(&[value; HEAD]));
+            for pos in (0..4).rev() {
+                let expected = match pos {
+                    0 => value / 2.,
+                    1 | 2 => (value + 3.) / 3.,
+                    _ => (value - 3.) / 4.,
+                };
+                let out = dev.attend(&q, &local, 1, Some(history.selection(pos)?))?;
+                assert!(out.iter().all(|v| *v == bf(expected)));
+            }
+        }
+        assert_eq!(history.report(snapshot)?.uploaded_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan"]
     fn deepseek_sparse_selection_and_tiled_softmax() -> Result<()> {
         // Only index 0 should be excluded. Every real index head has
         // a positive first coordinate and its own scalar weight.
@@ -286,23 +310,32 @@ mod tests {
         let ids = select(&scores);
         assert_eq!(ids, (1..=TOPK as u32).collect::<Vec<_>>());
 
-        let mut data = vec![0u8; storage_bytes(n * 2)];
-        data[..INDEX_OFFSET].copy_from_slice(bytemuck::cast_slice(&vec![1f32; WINDOW * HEAD]));
-        data[INDEX_OFFSET..ROW_OFFSET].copy_from_slice(bytemuck::cast_slice(&ids));
-        for i in 0..n {
-            let mut latent = [if i == 0 { -1000. } else { 3. }; HEAD];
-            let start = ROW_OFFSET + i * PACKED_BYTES;
-            data[start..start + PACKED_BYTES].copy_from_slice(&pack_latent(&mut latent));
+        let mut history = shared::Cache::new(&dev, n * 2)?;
+        let all: Vec<u32> = (0..TOPK as u32).collect();
+        for pos in 0..2 * n {
+            let visible = pos.div_ceil(2);
+            let row = (pos % 2 == 1).then(|| {
+                let mut latent = [if pos == 1 { -1000. } else { 3. }; HEAD];
+                pack_latent(&mut latent)
+            });
+            let selected = if visible > TOPK {
+                &ids[..]
+            } else {
+                &all[..visible]
+            };
+            history.publish(&dev, pos, row.as_ref(), selected)?;
         }
-        let kv = dev.upload("sparse KV test", &data)?;
-        let sink = dev.upload("sink", bytemuck::cast_slice(&[0f32; 64]))?;
+        let kv = dev.local_window(&[0.; 64])?;
+        dev.gpu
+            .queue
+            .write_buffer(&kv, 0, bytemuck::cast_slice(&vec![1f32; WINDOW * HEAD]));
         let mut queries = vec![0f32; 64 * HEAD];
         for row in queries.chunks_exact_mut(HEAD) {
             row[0] = (HEAD as f32).sqrt();
         }
         // The third tile raises the peak from 1 to 3. Prior numerator
         // and denominator must be rescaled, counting the sink only once.
-        let out = dev.attend(&queries, &kv, &sink, [WINDOW, TOPK])?;
+        let out = dev.attend(&queries, &kv, WINDOW, Some(history.selection(2 * n - 1)?))?;
         let old = WINDOW as f32 * (-2f32).exp();
         let expected = bf((old + 3. * TOPK as f32) / (old + TOPK as f32 + (-3f32).exp()));
         assert!(out.iter().all(|v| *v == expected));
