@@ -42,6 +42,9 @@ fn main() -> CliResult<()> {
     if command == "deepseek-block" {
         return deepseek::run(args);
     }
+    if command == "deepseek-decode" {
+        return deepseek::decode(args);
+    }
     if command == "deepseek-head" {
         return deepseek::head(args);
     }
@@ -69,11 +72,11 @@ fn main() -> CliResult<()> {
             "info" | "check" | "bench" | "--help" | "-h"
         )
     {
-        return Err("usage: portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|native|console]".into());
+        return Err("usage: portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|deepseek-decode|native|console]".into());
     }
     if command == "--help" || command == "-h" {
         println!(
-            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 through 39 (see deepseek-block --help)\n  deepseek-head   Predict a token on the CPU from a DeepSeek block trace\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
+            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|deepseek-decode|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 through 39 (see deepseek-block --help)\n  deepseek-head   Predict a token on the CPU from a DeepSeek block trace\n  deepseek-decode  Decode incrementally on the CPU from a trace or token IDs\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
         );
         return Ok(());
     }

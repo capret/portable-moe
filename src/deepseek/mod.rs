@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
 //! layers, shared compressed KV and independent index refreshes.
 mod compression;
+mod cpu;
 mod device;
 mod engram;
 mod head;
@@ -9,6 +10,7 @@ mod shared;
 mod weights;
 
 use anyhow::{Context, Result, ensure};
+pub use cpu::{Generation, Prompt, decode};
 use device::{Device, Matrix};
 pub use head::{Prediction, predict_from_trace};
 use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
@@ -153,11 +155,7 @@ impl Expert {
     fn run(&self, dev: &Device, quantized_input: &[f32], weight: f32) -> Result<Vec<f32>> {
         let mut gate = project(dev, &self.gate, quantized_input)?;
         let up = project(dev, &self.up, quantized_input)?;
-        for (g, u) in gate.iter_mut().zip(up) {
-            let a = g.min(10.);
-            *g = bf(a / (1. + math::exp32(-a)) * u.clamp(-10., 10.) * weight);
-        }
-        quantize(&mut gate);
+        math::activate_expert(&mut gate, &up, weight);
         project(dev, &self.down, &gate)
     }
 }

@@ -307,9 +307,11 @@ def mixes(t, key, streams):
     return pre, post, comb
 
 
-def engram(directory, layer, x):
+def engram(directory, layer, x, tokens=TOKENS):
     t = read(directory / f"engram-{layer}.safetensors")
-    ids = engram_rows(np.fromfile(directory / "engram-map.bin", dtype="<u4"), layer)
+    for pos in range(len(TOKENS), len(tokens)):
+        t.update(read(directory / f"extra-{layer}-{pos}.safetensors"))
+    ids = engram_rows(np.fromfile(directory / "engram-map.bin", dtype="<u4"), layer, tokens)
     embedding = []
     for index in ids.flat:
         key = f"engram.embed.{index}."
@@ -326,14 +328,16 @@ def engram(directory, layer, x):
     return bf(x + kv[:, None, -5120:] / (1 + np.exp(-gate[:, :, None])))
 
 
-def block_input(directory, t, layer, previous):
+def block_input(directory, t, layer, previous, tokens=TOKENS):
     if layer == 0:
-        emb = np.stack([t[f"embed.{i}.weight"] for i in TOKENS]).astype(np.float32)
+        for pos in range(len(TOKENS), len(tokens)):
+            t.update(read(directory / f"extra-0-{pos}.safetensors"))
+        emb = np.stack([t[f"embed.{i}.weight"] for i in tokens]).astype(np.float32)
         streams = np.repeat(emb[:, None, :], 4, axis=1)
     else:
         streams = previous["streams"]
         if layer in ENGRAM:
-            streams = engram(directory, layer, streams)
+            streams = engram(directory, layer, streams, tokens)
         emb = bf((streams * previous["next_pre"][:, :, None]).sum(1))
     return streams, emb
 
@@ -348,9 +352,9 @@ def expert_streams(directory, layer, t, ids, weights, x, streams, post, comb):
     return expand(streams, post, comb, bf(y))
 
 
-def reference(directory, only_routes, layer, previous):
+def reference(directory, only_routes, layer, previous, tokens=TOKENS):
     t = read(directory / f"block-{layer}.safetensors")
-    streams, emb = block_input(directory, t, layer, previous)
+    streams, emb = block_input(directory, t, layer, previous, tokens)
     pre, post, comb = mixes(t, "hc_attn", streams)
     source = source_layer(layer)
     shared = previous["shared"] if source is not None and layer != source else None
@@ -366,7 +370,7 @@ def reference(directory, only_routes, layer, previous):
         return {"experts": ids}
     ffn = (x, streams, post, comb)
     out = expert_streams(directory, layer, t, ids, weights, *ffn)
-    return {"tokens": TOKENS, "experts": ids, "weights": weights, "ffn": ffn,
+    return {"tokens": tokens, "experts": ids, "weights": weights, "ffn": ffn,
             "attention": attn, "next_pre": next_pre, "streams": out, "shared": shared, **details}
 
 
@@ -524,9 +528,9 @@ def head_logits(t, state):
     return logits
 
 
-def compare_head(actual, expected, *, exact):
+def compare_head(actual, expected, *, exact, tokens=TOKENS):
     if (actual["revision"] != REVISION or actual["model"] != REPO
-            or actual["tokens"] != list(TOKENS)):
+            or actual["tokens"] != list(tokens)):
         raise ValueError("head checkpoint or input mismatch")
     got = np.asarray(actual["logits"], dtype=np.float32)
     if got.shape != expected.shape or not np.isfinite(got).all() or not np.isfinite(expected).all():
@@ -541,12 +545,59 @@ def compare_head(actual, expected, *, exact):
         raise ValueError("vocabulary score mismatch")
 
 
+def decode_inputs(trace):
+    """Use the emitted IDs as inputs, then check every greedy choice independently."""
+    generated = trace["generated"]
+    if (trace["tokens"] != list(TOKENS) or not generated or len(generated) != len(trace["steps"])
+            or any(type(t) is not int or not 0 <= t < 129280 for t in generated)
+            or 1 in generated[:-1]):
+        raise ValueError("invalid greedy sequence")
+    tokens = list(TOKENS)
+    for i, (token, step) in enumerate(zip(generated, trace["steps"])):
+        if step["tokens"] != tokens or step["next_token"] != token:
+            raise ValueError(f"invalid token feedback at step {i}")
+        if len(step["layers"]) != LAYERS and (i or step["layers"]):
+            raise ValueError(f"missing block outputs at step {i}")
+        tokens.append(token)
+    return tuple(tokens[:-1])
+
+
+def compare_decode_layer(trace, layer, ref, exact):
+    for i, step in enumerate(trace["steps"]):
+        if not step["layers"]:
+            continue  # First prediction from a saved block trace.
+        pos = len(TOKENS) - 1 + i
+        got = step["layers"][layer]
+        fields = ("experts", "weights", "attention", "streams", "next_pre")
+        expected = {k: ref[k][pos:pos+1] for k in fields}
+        row = {k: [got[k]] for k in fields}
+        row["tokens"] = expected["tokens"] = [ref["tokens"][pos]]
+        compare(row, expected, exact=exact)
+
+
+def check_decode(directory, trace, exact):
+    # Unlike the Rust decoder, compute every position simultaneously with
+    # the full causal mask. No stored KV, activations or routes are reused.
+    tokens = decode_inputs(trace)
+    ref = None
+    for layer in range(LAYERS):
+        print("Layer", layer)
+        ref = reference(directory, False, layer, ref, tokens)
+        compare_decode_layer(trace, layer, ref, exact)
+    t = read(directory / HEAD_FILE, mapped=True)
+    for i, step in enumerate(trace["steps"]):
+        end = len(TOKENS) + i
+        prefix = {k: ref[k][:end] for k in ("streams", "next_pre")}
+        compare_head(step, head_logits(t, prefix), exact=exact, tokens=tokens[:end])
+
+
 def main():
     global ACCUM, PAIRWISE_MIX, WIDE_QK, ORDERED
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
+    parser.add_argument("--decode", type=Path, help="check deepseek-decode --output against a full causal pass")
     parser.add_argument("--head", type=Path, help="also check JSON from deepseek-head --output")
     parser.add_argument("--layers", type=int, choices=range(1, LAYERS + 1), default=LAYERS)
     mode = parser.add_mutually_exclusive_group()
@@ -573,6 +624,12 @@ def main():
     WIDE_QK = args.wide_qk
     if WIDE_QK:
         print("Attention QK reduction in FP64")
+    if args.decode:
+        if (args.output or args.head or args.layers != LAYERS or args.routes_only or args.from_block
+                or args.isolate or args.compare_references or args.diagnose or args.fp32 or args.pairwise_fp32):
+            parser.error("--decode requires a complete wide CPU comparison")
+        check_decode(args.dir, json.loads(args.decode.read_text()), args.exact)
+        return
     if args.exact and not args.output:
         parser.error("--exact requires --output")
     if args.head and (not args.output or args.routes_only or args.layers != LAYERS):

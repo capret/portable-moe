@@ -20,68 +20,95 @@ pub struct Prediction {
 }
 
 #[derive(Deserialize)]
-struct Header {
+pub(super) struct Header {
     model: String,
     revision: String,
-    layer: usize,
-    tokens: Vec<u32>,
+    pub(super) layer: usize,
+    pub(super) tokens: Vec<u32>,
 }
 
 #[derive(Deserialize)]
-struct FinalBlock {
+pub(super) struct Block {
     #[serde(flatten)]
-    header: Header,
-    streams: Vec<Vec<f32>>,
-    next_pre: Vec<[f32; 4]>,
+    pub(super) header: Header,
+    pub(super) streams: Vec<Vec<f32>>,
+    pub(super) next_pre: Vec<[f32; 4]>,
 }
 
-// Skip intermediate activations as we parse. Only the final block needs
-// to materialize any streams, even for traces with long token sequences.
-struct Trace;
-
-impl Header {
-    fn matches(&self, layer: usize, tokens: &[u32]) -> bool {
-        self.layer == layer
-            && self.model == weights::SOURCE
-            && self.revision == weights::REVISION
-            && self.tokens == tokens
+impl Block {
+    fn validate(&self) -> Result<()> {
+        let count = self.header.tokens.len();
+        ensure!(
+            self.streams.len() == count
+                && self.next_pre.len() == count
+                && self
+                    .streams
+                    .iter()
+                    .all(|s| s.len() == 4 * WIDTH && s.iter().all(|v| v.is_finite()))
+                && self.next_pre.iter().flatten().all(|v| v.is_finite()),
+            "invalid replay streams at block {}",
+            self.header.layer
+        );
+        Ok(())
     }
 }
 
-impl<'de> de::Visitor<'de> for Trace {
-    type Value = FinalBlock;
+// The head skips intermediate tensors. Incremental decode consumes one
+// block at a time to restore the following block's attention history.
+type Restore<'a> = &'a mut dyn FnMut(&Block) -> Result<()>;
+struct Trace<'a>(Option<Restore<'a>>);
+
+fn check_header(header: &Header, layer: usize, tokens: &mut Option<Vec<u32>>) -> Result<()> {
+    ensure!(
+        header.layer == layer
+            && header.model == weights::SOURCE
+            && header.revision == weights::REVISION,
+        "invalid replay header at block {layer}"
+    );
+    if let Some(first) = tokens {
+        ensure!(header.tokens == *first, "inconsistent replay tokens");
+    } else {
+        ensure!(
+            (1..=MAX_REPLAY).contains(&header.tokens.len())
+                && header.tokens.iter().all(|&t| (t as usize) < VOCAB),
+            "invalid replay tokens"
+        );
+        *tokens = Some(header.tokens.clone());
+    }
+    Ok(())
+}
+
+impl<'de> de::Visitor<'de> for Trace<'_> {
+    type Value = Block;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "a complete {BLOCKS}-block DeepSeek replay")
     }
 
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<FinalBlock, A::Error> {
+    fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<Block, A::Error> {
         use de::Error;
-        let first = seq
-            .next_element::<Header>()?
-            .ok_or_else(|| A::Error::invalid_length(0, &self))?;
-        if !first.matches(0, &first.tokens)
-            || !(1..=MAX_REPLAY).contains(&first.tokens.len())
-            || first.tokens.iter().any(|&t| t as usize >= VOCAB)
-        {
-            return Err(A::Error::custom("invalid first block or replay tokens"));
-        }
-        for layer in 1..BLOCKS - 1 {
-            let header = seq
-                .next_element::<Header>()?
-                .ok_or_else(|| A::Error::invalid_length(layer, &self))?;
-            if !header.matches(layer, &first.tokens) {
-                return Err(A::Error::custom(format!(
-                    "invalid replay header at block {layer}"
-                )));
-            }
+        let mut tokens = None;
+        for layer in 0..BLOCKS - 1 {
+            let header = if self.0.is_some() {
+                let block = seq
+                    .next_element::<Block>()?
+                    .ok_or_else(|| A::Error::invalid_length(layer, &self))?;
+                check_header(&block.header, layer, &mut tokens).map_err(A::Error::custom)?;
+                block.validate().map_err(A::Error::custom)?;
+                if let Some(restore) = self.0.as_mut() {
+                    restore(&block).map_err(|e| A::Error::custom(format!("{e:#}")))?;
+                }
+                continue;
+            } else {
+                seq.next_element::<Header>()?
+                    .ok_or_else(|| A::Error::invalid_length(layer, &self))?
+            };
+            check_header(&header, layer, &mut tokens).map_err(A::Error::custom)?;
         }
         let last = seq
-            .next_element::<FinalBlock>()?
+            .next_element::<Block>()?
             .ok_or_else(|| A::Error::invalid_length(BLOCKS - 1, &self))?;
-        if !last.header.matches(BLOCKS - 1, &first.tokens) {
-            return Err(A::Error::custom("invalid final replay header"));
-        }
+        check_header(&last.header, BLOCKS - 1, &mut tokens).map_err(A::Error::custom)?;
         if seq.next_element::<de::IgnoredAny>()?.is_some() {
             return Err(A::Error::invalid_length(BLOCKS + 1, &self));
         }
@@ -119,19 +146,31 @@ fn project(matrix: &[u8], x: &[f32]) -> Result<(usize, Vec<f32>)> {
 /// Compute greedy next-token scores from an existing full replay. As for
 /// the block weights, the original shard must stay immutable during use.
 pub fn predict_from_trace(root: &Path, trace: impl Read) -> Result<Prediction> {
+    read_and_predict(root, trace, None)
+}
+
+pub(super) fn read_and_predict(
+    root: &Path,
+    trace: impl Read,
+    restore: Option<Restore<'_>>,
+) -> Result<Prediction> {
     use de::Deserializer;
     let mut json = serde_json::Deserializer::from_reader(trace);
-    let block = json.deserialize_seq(Trace)?;
+    let block = json.deserialize_seq(Trace(restore))?;
     json.end()?;
+    block.validate()?;
     let tokens = block.header.tokens;
-    ensure!(
-        block.streams.len() == tokens.len()
-            && block.next_pre.len() == tokens.len()
-            && block.streams.iter().all(|s| s.len() == 4 * WIDTH),
-        "invalid final stream dimensions"
-    );
     let last = tokens.len() - 1;
-    let hidden = math::collapse(&block.streams[last], block.next_pre[last]);
+    predict(root, tokens, &block.streams[last], block.next_pre[last])
+}
+
+pub(super) fn predict(
+    root: &Path,
+    tokens: Vec<u32>,
+    streams: &[f32],
+    pre: [f32; 4],
+) -> Result<Prediction> {
+    let hidden = math::collapse(streams, pre);
     ensure!(
         hidden.iter().all(|x| x.is_finite()),
         "nonfinite final stream"
@@ -176,7 +215,7 @@ mod tests {
             .collect();
         let parse = |items: &[serde_json::Value]| {
             let data = serde_json::to_vec(items).unwrap();
-            serde_json::Deserializer::from_slice(&data).deserialize_seq(Trace)
+            serde_json::Deserializer::from_slice(&data).deserialize_seq(Trace(None))
         };
         assert!(parse(&blocks).is_ok());
         assert!(parse(&blocks[..BLOCKS - 1]).is_err());

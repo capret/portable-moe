@@ -108,7 +108,7 @@ pub struct Weights<'a> {
     sliced: bool,
 }
 impl<'a> Weights<'a> {
-    fn read(bytes: &'a [u8], slice: bool, layer: usize) -> Result<Self> {
+    pub(super) fn read(bytes: &'a [u8], slice: bool, layer: usize) -> Result<Self> {
         if slice {
             let (_, metadata) = SafeTensors::read_metadata(bytes)?;
             let tags = metadata
@@ -133,7 +133,7 @@ impl<'a> Weights<'a> {
         })
     }
 
-    fn bytes(&self, name: &str, shape: &[usize], dtype: Dtype) -> Result<&'a [u8]> {
+    pub(super) fn bytes(&self, name: &str, shape: &[usize], dtype: Dtype) -> Result<&'a [u8]> {
         let tensor = self
             .tensors
             .tensor(&format!("layers.{}.{name}", self.layer))?;
@@ -230,11 +230,27 @@ impl<'a> Weights<'a> {
         shape: [usize; 2],
         expert: bool,
     ) -> Result<Matrix> {
+        let (weights, scales) = self.packed_bytes(name, shape, expert)?;
+        dev.matrix(
+            name,
+            shape,
+            if expert { 4 } else { 8 },
+            weights,
+            Some(scales),
+        )
+    }
+
+    pub(super) fn packed_bytes(
+        &self,
+        name: &str,
+        shape: [usize; 2],
+        expert: bool,
+    ) -> Result<(&'a [u8], &'a [u8])> {
         let [rows, cols] = shape;
-        let (bits, dtype, width, scale_rows) = if expert {
-            (4, Dtype::I8, cols / 2, rows)
+        let (dtype, width, scale_rows) = if expert {
+            (Dtype::I8, cols / 2, rows)
         } else {
-            (8, Dtype::F8_E4M3, cols, rows / 32)
+            (Dtype::F8_E4M3, cols, rows / 32)
         };
         let weights = self.bytes(&format!("{name}.weight"), &[rows, width], dtype)?;
         let scales = self.bytes(
@@ -243,7 +259,7 @@ impl<'a> Weights<'a> {
             Dtype::F8_E8M0,
         )?;
         ensure!(!scales.contains(&255), "NaN E8M0 scale in {name}");
-        dev.matrix(name, shape, bits, weights, Some(scales))
+        Ok((weights, scales))
     }
 }
 

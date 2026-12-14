@@ -1,8 +1,8 @@
-# DeepSeek-V4.1-Flash block checks
+# DeepSeek-V4.1-Flash replay and incremental decoding
 
 [Documentation](../README.md) · [Model coverage](models.md) · [Rust implementation](../../src/deepseek/)
 
-`deepseek-block` runs all 40 blocks (0–39) of the [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. `deepseek-head` uses that saved trace and the checkpoint’s output weights to predict one next token on the CPU. These diagnostics do not yet support a decoding loop, serving or full-model throughput measurements.
+`deepseek-block` runs all 40 blocks (0–39) of the [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. `deepseek-head` uses that saved trace and the checkpoint’s output weights to predict one next token on the CPU. `deepseek-decode` runs a greedy CPU loop from a trace or token IDs. The GPU path is still a block diagnostic. DeepSeek serving and GPU decoding remain open.
 
 ## Run the check
 
@@ -36,6 +36,45 @@ python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json -
 The [Rust head](../../src/deepseek/head.rs) checks the layer order, model revision and input IDs, then combines the last token’s four streams with block 39’s final mixing coefficients. It rounds to BF16, applies RMS normalization and reads the vocabulary matrix one row at a time from a memory map. The projection uses FP64 accumulation and rounds each logit to FP32. The command prints the highest scoring token ID and score. The optional output file stores all 129,280 logits. Keep the shard unchanged while the command runs.
 
 For the four-token fixture, the greedy prediction is token `513`, which the pinned tokenizer decodes to a space followed by `by`. Its logit is 22.19428. All 129,280 FP32 logits match the ordered NumPy calculation starting from the input embeddings. A separate FP32 BLAS projection using the same normalized vector selects the same ID, with a relative L2 difference of 1.31 × 10⁻⁷ from the wide projection. This is one raw continuation of `Hello world!`, without a chat template.
+
+### Incremental CPU decoding
+
+The [Rust decoder](../../src/deepseek/cpu/) runs one token at a time on a single CPU thread. It never opens a Vulkan device. Choose either a saved 40-block trace or a sequence of token IDs. The following commands use the fixed four-token prompt and generate two tokens.
+
+Prepare the files once. The first command downloads the base fixture. The head adds 1.32 GB and the decoding extension adds 2.37 GB, for about 25.39 GB in total. Existing files are checked against the pinned SHA-256 manifest.
+
+```sh
+python tools/fetch_deepseek_block.py
+python tools/fetch_deepseek_block.py --head-only
+python tools/fetch_deepseek_block.py --decode-only
+```
+
+To start from token IDs without using a GPU at any stage, run the decoder from the project root.
+
+```sh
+cargo run --release --locked -- deepseek-decode --ids 0,19923,2058,3 --max-new-tokens 2 --output artifacts/deepseek41/from-ids.json
+```
+
+To reuse an existing replay, pass its JSON file instead. The decoder reads the trace one block at a time, checks the input IDs and revision, and rebuilds the local and compressed history for the prefix. This avoids recomputing the prompt’s attention queries and expert outputs. With a single requested token it skips cache restoration entirely.
+
+```sh
+cargo run --release --locked -- deepseek-decode --input artifacts/deepseek41/replay.json --max-new-tokens 2 --output artifacts/deepseek41/resumed.json
+```
+
+Both modes emit `[513, 14980]`, the raw continuation ` by admin`. The first prediction becomes the input to all 40 blocks at position four. The decoder selects the next token from the resulting logits. It stops at EOS (ID 1) or the requested number of new tokens. The last predicted token does not need to be evaluated.
+
+- The supplemental files contain the embedding for ID 513, 24 hashed rows in each Engram table and 126 additional expert slices. The model chooses its own tokens and routes at runtime. The slices cover only this example. Other prompts or longer continuations require additional weights. Original complete shards remain untested.
+- Each layer keeps its last 128 local rows. KV owners keep their compressed rows, index keys and any unfinished pair. The CPU cache retains decoded FP4 values. Each index refresh uses the current query only. When every position fits within the 512-entry selection, the ordered prefix is known without computing the scores.
+- Projection code reads packed weights directly from memory maps, with FP64 accumulation for the long dots. The attention denominator sums adjacent pairs in FP32. Engram computes its two mean squares in FP32 before applying the reciprocal standard deviations to the wide signed dot.
+- The diagnostic limit is 1,026 evaluated positions, including the input. Omit `--output` to return just the IDs and avoid retaining per-step logits and intermediate activations. The optional JSON grows by several MB per generated token.
+
+Check a saved result with an independent full causal pass. The NumPy checker computes all positions from the embeddings and verifies each greedy choice against that prefix. It compares the new positions’ attention, residual streams, mixing coefficients, expert IDs and weights in every block. It also checks all 129,280 logits per step. A trace-based first step only has logits because the prompt was already evaluated.
+
+```sh
+python tools/check_deepseek_block.py --decode artifacts/deepseek41/from-ids.json --ordered --wide-qk --exact
+```
+
+On the fixed prompt, both CPU paths returned the same 258,560 FP32 scores across two predictions. The 40 blocks evaluated after feeding back ID 513 matched the full five-position NumPy pass on all reported arrays. This result covers one feedback step. It does not establish longer generation quality or agreement with upstream inference.
 
 ## Execution
 
@@ -96,7 +135,7 @@ The JSON trace stores `compressed` at each KV source and `indices` and `index_sc
 
 ## Validation on the Radeon RX 9070 XT
 
-The replay uses wgpu over Vulkan. Only this adapter has been tested for all 40 blocks.
+The saved 40-block replay used wgpu over Vulkan on this adapter. The incremental decoding checks use the CPU. The shared Engram gate now uses pairwise FP32 mean squares. A new GPU run with that change is still pending.
 
 A one-token replay reproduced the first position of the four-token trace in all 40 blocks. The [extended GPU test](../../src/deepseek/mod.rs) additionally compares a three-token prefix and an 18 MiB single-expert cache against automatic sizing. It rebuilds the source and, when needed, its independent indexer in a fresh cache for each of the 34 blocks that reuse KV. The expected additional transfer is 31,528 bytes of shared KV and position IDs. The full 40-block stress test remains unverified.
 
@@ -147,4 +186,4 @@ python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json -
 
 ## Remaining work
 
-Check the first prediction against an upstream model run. Multi-token generation requires loading new embedding rows, Engram entries and dynamically routed experts, then maintaining attention state across decoding steps. The replay fixture covers only the fixed sequence. Vision and DSpark remain outside this check.
+Compare the greedy sequence with the upstream model and test more prompts. Port the incremental cache lifecycle to wgpu and verify it against the CPU loop. GPU performance, long-context validation, serving, vision and DSpark remain open.

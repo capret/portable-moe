@@ -24,6 +24,55 @@ fn save(path: &Path, result: &impl serde::Serialize) -> CliResult<()> {
     Ok(())
 }
 
+pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
+    let mut dir = PathBuf::from(deepseek::DEFAULT_DIR);
+    let mut input = None;
+    let mut ids = None;
+    let mut output = None;
+    let mut limit = 2;
+    while let Some(flag) = args.next() {
+        if matches!(flag.as_str(), "--help" | "-h") {
+            println!(
+                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy CPU decoding. Resume a saved replay or prefill from IDs.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
+            );
+            return Ok(());
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--input" => input = Some(PathBuf::from(value)),
+            "--ids" => {
+                ids = Some(
+                    value
+                        .split(',')
+                        .map(str::parse)
+                        .collect::<Result<Vec<u32>, _>>()?,
+                )
+            }
+            "--output" => output = Some(PathBuf::from(value)),
+            "--max-new-tokens" => limit = value.parse()?,
+            "--dir" => dir = PathBuf::from(value),
+            _ => return Err(format!("unknown deepseek-decode option {flag}").into()),
+        }
+    }
+    let prompt = match (input.as_deref(), ids.as_deref()) {
+        (Some(path), None) => deepseek::Prompt::Replay(path),
+        (None, Some(ids)) => deepseek::Prompt::Tokens(ids),
+        _ => return Err("provide exactly one of --input or --ids".into()),
+    };
+    check_output(output.as_deref())?;
+    let generation = deepseek::decode(&dir, prompt, limit, output.is_some())?;
+    if let Some(path) = output {
+        save(&path, &generation)?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({"tokens":generation.tokens,"generated":generation.generated})
+    );
+    Ok(())
+}
+
 pub(super) fn head(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut dir = PathBuf::from(deepseek::DEFAULT_DIR);
     let mut input = None;

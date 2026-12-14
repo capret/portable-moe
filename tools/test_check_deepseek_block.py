@@ -15,6 +15,33 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(check is None, "requires the DeepSeek reference dependencies")
 class DeepSeekReferenceTests(unittest.TestCase):
+    def test_decode_checks_token_feedback_and_requires_all_new_layers(self):
+        tokens = list(check.TOKENS)
+        steps = [dict(tokens=tokens, next_token=42, layers=[]),
+                 dict(tokens=tokens + [42], next_token=8, layers=[{}] * check.LAYERS)]
+        trace = dict(tokens=tokens, generated=[42, 8], steps=steps)
+        self.assertEqual(check.decode_inputs(trace), (*tokens, 42))
+        steps[1]["tokens"][-1] = 7
+        with self.assertRaisesRegex(ValueError, "feedback"):
+            check.decode_inputs(trace)
+        steps[1]["tokens"][-1] = 42
+        steps[1]["layers"].pop()
+        with self.assertRaisesRegex(ValueError, "missing block"):
+            check.decode_inputs(trace)
+        trace["generated"][0] = 1
+        with self.assertRaisesRegex(ValueError, "invalid greedy"):
+            check.decode_inputs(trace)
+
+    def test_extension_rows_preserve_previous_hashes(self):
+        np = check.np
+        vocab = np.arange(129280, dtype=np.int64) % 99092
+        for layer in check.ENGRAM:
+            prefix = check.engram_rows(vocab, layer)
+            longer = check.engram_rows(vocab, layer, check.TOKENS + (513,))
+            np.testing.assert_array_equal(prefix, longer[:-1])
+            self.assertEqual(len(set(longer[-1])), 24)
+            self.assertFalse(np.any(longer[-1] == longer[-2]))
+
     def test_head_collapses_only_last_token_and_checks_all_logits(self):
         np = check.np
         state = {"streams": np.zeros((2, 4, 2), np.float32),

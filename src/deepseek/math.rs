@@ -140,12 +140,28 @@ impl Mixing {
     }
     pub fn compute(&self, dev: &Device, streams: &[f32]) -> Result<Coefficients> {
         let dot = dev.project_control(&self.projection, streams)?;
-        let inv = wide_inv_rms(streams);
-        let logits: [f32; 24] = std::array::from_fn(|i| {
-            (dot[i] * inv) as f32 * self.scale[(i / 4).min(2)] + self.base[i]
-        });
-        Ok(Coefficients::from_logits(&logits))
+        Ok(coefficients(streams, &dot, &self.scale, &self.base))
     }
+}
+
+pub(super) fn coefficients(
+    streams: &[f32],
+    dot: &[f64],
+    scale: &[f32],
+    base: &[f32],
+) -> Coefficients {
+    let inv = wide_inv_rms(streams);
+    let logits: [f32; 24] =
+        std::array::from_fn(|i| (dot[i] * inv) as f32 * scale[(i / 4).min(2)] + base[i]);
+    Coefficients::from_logits(&logits)
+}
+
+pub(super) fn activate_expert(gate: &mut [f32], up: &[f32], weight: f32) {
+    for (g, &u) in gate.iter_mut().zip(up) {
+        let a = g.min(10.);
+        *g = bf(a / (1. + exp32(-a)) * u.clamp(-10., 10.) * weight);
+    }
+    quantize(gate);
 }
 
 const EPS: f32 = 1e-6;

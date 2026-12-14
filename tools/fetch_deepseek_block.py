@@ -65,6 +65,50 @@ EXPERTS = (
     (0, 16, 35, 67, 79, 100, 119, 134, 154, 173, 182, 199, 220, 239, 283, 295, 299, 310, 316, 326, 344, 383),
     (14, 27, 44, 58, 70, 94, 99, 106, 120, 130, 149, 155, 173, 174, 197, 215, 221, 268, 302, 322, 329, 343),
 )
+# Additional inputs and previously absent expert slices for the greedy fixture.
+DECODE_INPUTS = (513,)
+DECODE_EXPERTS = (
+    (41, 111, 318),
+    (120, 318, 343),
+    (18, 27),
+    (53, 271, 359),
+    (38, 51),
+    (104, 225, 293),
+    (10, 82, 184),
+    (73, 194, 320, 359),
+    (139, 171, 247),
+    (20, 318),
+    (126,),
+    (171, 284),
+    (148, 245, 383),
+    (7, 332, 357),
+    (4, 195),
+    (49, 212, 357),
+    (121, 148),
+    (69, 172, 207),
+    (39, 59, 344),
+    (3, 251),
+    (16, 81, 224),
+    (227, 255, 298, 356),
+    (198,),
+    (206, 247),
+    (23, 28, 130, 143),
+    (5, 170, 362),
+    (19, 121, 131, 201),
+    (108, 211, 297, 366),
+    (64, 119, 211),
+    (54, 100, 109, 116, 342),
+    (21, 66, 120, 177, 258, 275),
+    (144, 156, 199, 323),
+    (98, 292),
+    (174, 201, 234, 257),
+    (31, 319, 334),
+    (22, 55, 154, 231, 242, 273),
+    (14, 71, 135, 315, 348),
+    (163, 298, 325, 328),
+    (24, 33, 55, 56, 97),
+    (20, 334),
+)
 # Text layer -> (original table shard, row count), in prime allocation order.
 ENGRAM = {1: (47, 384006168), 14: (48, 384016682)}
 CHUNK = 8 << 20
@@ -226,7 +270,7 @@ def token_map(directory):
     return vocab
 
 
-def engram_rows(vocab, layer):
+def engram_rows(vocab, layer, tokens=TOKENS):
     """The second table continues the prime sequence but starts at row zero."""
     import numpy as np
     slot = list(ENGRAM).index(layer)
@@ -236,21 +280,26 @@ def engram_rows(vocab, layer):
               if all(n % i for i in range(3, isqrt(n) + 1, 2))][24 * slot:24 * (slot + 1)]
     if sum(primes) != ENGRAM[layer][1]:
         raise ValueError("bad Engram table geometry")
-    ids = np.pad(vocab[list(TOKENS)], (3, 0), constant_values=vocab[2])
+    ids = np.pad(vocab[list(tokens)], (3, 0), constant_values=vocab[2])
     history = np.lib.stride_tricks.sliding_window_view(ids, 4)[:, ::-1]
     hashes = np.bitwise_xor.accumulate(history * factors, axis=1)[:, 1:]
     return np.repeat(hashes, 8, axis=1) % primes + np.cumsum([0, *primes[:-1]])
 
 
-def engram_tensors(directory, layer):
+def engram_tensors(directory, layer, extra_prefix=None):
     shard, row_count = ENGRAM[layer]
-    rows = sorted(set(engram_rows(token_map(directory), layer).ravel().tolist()))
+    vocab = token_map(directory)
+    if extra_prefix is None:
+        rows = sorted(set(engram_rows(vocab, layer).ravel().tolist()))
+    else:
+        rows = sorted(set(engram_rows(vocab, layer, extra_prefix)[-1].tolist()))
     base, layout = header(shard)
     for key in layout:
         if not key.startswith(f"layers.{layer}.engram."):
             continue
         if ".embed." not in key:
-            yield tensor(shard, base, layout, key)
+            if extra_prefix is None:
+                yield tensor(shard, base, layout, key)
             continue
         entry = layout[key]
         start, end = entry["data_offsets"]
@@ -262,17 +311,56 @@ def engram_tensors(directory, layer):
             yield name, entry["dtype"], [width], shard, base + start + i * width, width
 
 
+def fetch_expert(directory, layer, expert, workers):
+    output = directory / f"expert-{layer}-{expert}.safetensors"
+    if output.exists():
+        verify(output)
+        return
+    shard = layer + 3
+    base, layout = header(shard)
+    prefix = f"layers.{layer}.ffn.experts.{expert}."
+    tensors = [tensor(shard, base, layout, prefix + w + "." + part)
+               for w in ("w1", "w2", "w3") for part in ("weight", "scale")]
+    write_slice(output, tensors, workers, layer)
+
+
+def fetch_decode(directory, workers):
+    # The CPU and GPU execution paths never import these fixture IDs.
+    for pos, token in enumerate(DECODE_INPUTS, len(TOKENS)):
+        prefix = (TOKENS + DECODE_INPUTS)[:pos + 1]
+        for layer in (0, *ENGRAM):
+            output = directory / f"extra-{layer}-{pos}.safetensors"
+            if output.exists():
+                verify(output)
+                continue
+            if layer == 0:
+                base, layout = header(2)
+                tensors = [tensor(2, base, layout, "embed.weight", token)]
+            else:
+                tensors = list(engram_tensors(directory, layer, prefix))
+            write_slice(output, tensors, workers, layer)
+    for layer, experts in enumerate(DECODE_EXPERTS):
+        for expert in experts:
+            fetch_expert(directory, layer, expert, workers)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--base-only", action="store_true")
+    mode.add_argument("--decode-only", action="store_true",
+                      help="Fetch just the supplemental embeddings, Engram rows and routed experts")
     mode.add_argument("--head-only", action="store_true",
                       help="Download just the optional final RMS norm and vocabulary projection")
     parser.add_argument("--layers", type=int, choices=range(1, len(EXPERTS) + 1), default=len(EXPERTS))
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
+    if args.decode_only:
+        fetch_decode(args.dir, args.workers)
+        print("Verified DeepSeek decoding slices in", args.dir)
+        return
     if args.head_only:
         fetch_head(args.dir, args.workers)
         print("Verified DeepSeek output weights in", args.dir)
@@ -303,15 +391,7 @@ def main():
         if args.base_only:
             continue
         for expert in EXPERTS[layer]:
-            output = args.dir / f"expert-{layer}-{expert}.safetensors"
-            if output.exists():
-                verify(output)
-            else:
-                base, layout = header(shard)
-                prefix = f"layers.{layer}.ffn.experts.{expert}."
-                tensors = [tensor(shard, base, layout, prefix + w + "." + part)
-                           for w in ("w1", "w2", "w3") for part in ("weight", "scale")]
-                write_slice(output, tensors, args.workers, layer)
+            fetch_expert(args.dir, layer, expert, args.workers)
     print(f"Verified DeepSeek checkpoint slices in {args.dir}")
 
 

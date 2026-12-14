@@ -3,7 +3,7 @@
 use super::{
     WIDTH,
     device::{Device, Matrix},
-    math::{bf, fp8, inv_rms, project, quantize},
+    math::{bf, exp32, fp8, project, quantize},
     weights::Weights,
 };
 use anyhow::{Context, Result, ensure};
@@ -57,7 +57,7 @@ impl Layout {
         self.buckets.iter().sum::<u64>() as usize
     }
 
-    fn rows(&self, tokens: &[u32], pad: u32) -> [usize; 24] {
+    pub(super) fn rows(&self, tokens: &[u32], pad: u32) -> [usize; 24] {
         let mut history = tokens.iter().rev().copied().chain(std::iter::repeat(pad));
         let mut hash = u64::from(history.next().unwrap()) * self.factors[0];
         let mut offset = 0;
@@ -83,57 +83,106 @@ pub struct Engram<'a> {
 
 impl<'a> Engram<'a> {
     pub fn load(dev: &Device, root: &Path, table: Weights<'a>, tokens: &[u32]) -> Result<Self> {
-        let map = fs::read(root.join("engram-map.bin"))
-            .context("missing Engram token map, run tools/fetch_deepseek_block.py")?;
-        ensure!(map.len() == 129280 * 4, "invalid Engram token map length");
-        let id = |i: u32| -> Result<u32> {
-            ensure!(i < 129280, "invalid Engram input token");
-            let v = u32::from_le_bytes(map[i as usize * 4..][..4].try_into().unwrap());
-            ensure!(v < 99092, "invalid compressed token");
-            Ok(v)
-        };
+        let (compressed, pad) = token_ids(root, tokens)?;
         Ok(Self {
             layout: layout(table.layer).context("unknown Engram layer")?,
             scale: table.engram_weights()?,
             projection: table.engram_projection(dev)?,
             table,
-            pad: id(2)?,
-            compressed: tokens.iter().copied().map(id).collect::<Result<_>>()?,
+            pad,
+            compressed,
         })
     }
 
     pub fn apply(&self, dev: &Device, pos: usize, streams: &[f32]) -> Result<Vec<f32>> {
-        let mut input = Vec::with_capacity(24 * 256);
-        for index in self.layout.rows(&self.compressed[..=pos], self.pad) {
-            let raw = self.table.engram_row(index, false)?;
-            let scales = self.table.engram_row(index, true)?;
-            for (block, &s) in raw.chunks_exact(32).zip(scales) {
-                ensure!(
-                    s != 255 && block.iter().all(|&v| v & 127 != 127),
-                    "NaN in Engram row {index}"
-                );
-                let scale = 2f32.powi(i32::from(s) - 127);
-                input.extend(block.iter().map(|&v| bf(fp8(v) * scale)));
-            }
-        }
-        quantize(&mut input);
+        let input = gather(
+            &self.table,
+            self.layout.rows(&self.compressed[..=pos], self.pad),
+        )?;
         let value = project(dev, &self.projection[4], &input)?;
-        let mut updated = Vec::with_capacity(4 * WIDTH);
-        for (i, stream) in streams.chunks_exact(WIDTH).enumerate() {
-            let key = project(dev, &self.projection[i], &input)?;
-            // Accumulate the signed products in a wider register. A
-            // serial f32 reduction can perturb an entire residual stream.
-            let dot = (0..WIDTH)
-                .map(|j| f64::from(stream[j] * self.scale[i * WIDTH + j] * key[j]))
-                .sum::<f64>() as f32
-                * (inv_rms(stream) * inv_rms(&key))
-                * (WIDTH as f32).sqrt().recip();
-            let logit = dot.abs().max(1e-6).sqrt().copysign(dot);
-            let gate = 1. / (1. + (-logit).exp());
-            updated.extend(stream.iter().zip(&value).map(|(x, v)| bf(x + gate * v)));
-        }
-        Ok(updated)
+        combine(streams, &self.scale, &value, |i| {
+            project(dev, &self.projection[i], &input)
+        })
     }
+}
+
+pub(super) fn token_ids(root: &Path, tokens: &[u32]) -> Result<(Vec<u32>, u32)> {
+    let map = fs::read(root.join("engram-map.bin"))
+        .context("missing Engram token map, run tools/fetch_deepseek_block.py")?;
+    ensure!(map.len() == 129280 * 4, "invalid Engram token map length");
+    let id = |i: u32| -> Result<u32> {
+        ensure!(i < 129280, "invalid Engram input token");
+        let v = u32::from_le_bytes(map[i as usize * 4..][..4].try_into().unwrap());
+        ensure!(v < 99092, "invalid compressed token");
+        Ok(v)
+    };
+    Ok((
+        tokens.iter().copied().map(id).collect::<Result<_>>()?,
+        id(2)?,
+    ))
+}
+
+pub(super) fn gather(table: &Weights<'_>, rows: [usize; 24]) -> Result<Vec<f32>> {
+    let mut input = Vec::with_capacity(24 * 256);
+    for index in rows {
+        let raw = table.engram_row(index, false)?;
+        let scales = table.engram_row(index, true)?;
+        for (block, &s) in raw.chunks_exact(32).zip(scales) {
+            ensure!(
+                s != 255 && block.iter().all(|&v| v & 127 != 127),
+                "NaN in Engram row {index}"
+            );
+            let scale = 2f32.powi(i32::from(s) - 127);
+            input.extend(block.iter().map(|&v| bf(fp8(v) * scale)));
+        }
+    }
+    quantize(&mut input);
+    Ok(input)
+}
+
+// Engram.forward forms each mean square in FP32 before multiplying
+// reciprocal standard deviations. A wide RMS, as in the block norms,
+// can move the sigmoid enough to round a different residual to BF16.
+fn gate_inv_rms(values: &[f32]) -> f32 {
+    fn squares(x: &[f32]) -> f32 {
+        if x.len() > 128 {
+            let (left, right) = x.split_at(x.len() / 2);
+            return squares(left) + squares(right);
+        }
+        // Independent lanes bound the length of each serial sum.
+        let mut lanes = [0f32; 8];
+        for (i, &v) in x.iter().enumerate() {
+            lanes[i % 8] += v * v;
+        }
+        let [a, b, c, d, e, f, g, h] = lanes;
+        ((a + b) + (c + d)) + ((e + f) + (g + h))
+    }
+    (squares(values) / (values.len() as f32) + 1e-20)
+        .sqrt()
+        .recip()
+}
+
+pub(super) fn combine(
+    streams: &[f32],
+    scale: &[f32],
+    value: &[f32],
+    mut key_for: impl FnMut(usize) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    let mut updated = Vec::with_capacity(4 * WIDTH);
+    for (i, stream) in streams.chunks_exact(WIDTH).enumerate() {
+        let key = key_for(i)?;
+        // Accumulate the signed products in a wider register. A
+        // serial f32 reduction can perturb an entire residual stream.
+        let dot = (0..WIDTH)
+            .map(|j| f64::from(stream[j] * scale[i * WIDTH + j] * key[j]))
+            .sum::<f64>() as f32
+            * (gate_inv_rms(stream) * gate_inv_rms(&key))
+            * (WIDTH as f32).sqrt().recip();
+        let logit = dot.abs().max(1e-6).sqrt().copysign(dot);
+        let gate = 1. / (1. + exp32(-logit));
+        updated.extend(stream.iter().zip(value).map(|(x, v)| bf(x + gate * v)));
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]

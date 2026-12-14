@@ -15,8 +15,8 @@ use serde::Serialize;
 pub const TOPK: usize = 512;
 const CANDIDATE_SIZE: usize = 8;
 const CANDIDATE_LIMIT: usize = 2048;
-const HEAD: usize = 512;
-const INDEX_HEAD: usize = 128;
+pub(super) const HEAD: usize = 512;
+pub(super) const INDEX_HEAD: usize = 128;
 const MAG: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
 pub const PACKED_BYTES: usize = HEAD / 2 + HEAD / 16;
 
@@ -43,7 +43,7 @@ fn fp4(v: f32) -> u8 {
     code | if v.is_sign_negative() { 8 } else { 0 }
 }
 
-fn decode(v: u8) -> f32 {
+pub(super) fn decode(v: u8) -> f32 {
     let a = MAG[(v & 7) as usize];
     if v & 8 == 0 { a } else { -a }
 }
@@ -60,7 +60,7 @@ fn e4_scale(max: f32) -> u8 {
     ((exp + 6) as u8) * 8 + units
 }
 
-fn pack_latent(values: &mut [f32]) -> [u8; PACKED_BYTES] {
+pub(super) fn pack_latent(values: &mut [f32]) -> [u8; PACKED_BYTES] {
     debug_assert_eq!(values.len(), HEAD);
     let mut packed = [0u8; PACKED_BYTES];
     for (b, block) in values.chunks_exact_mut(16).enumerate() {
@@ -77,7 +77,7 @@ fn pack_latent(values: &mut [f32]) -> [u8; PACKED_BYTES] {
     packed
 }
 
-fn quantize_index(values: &mut [f32]) {
+pub(super) fn quantize_index(values: &mut [f32]) {
     for block in values.chunks_exact_mut(32) {
         let scale = 2f32.powi((peak(block) / 6.).max(f32::MIN_POSITIVE).log2().ceil() as i32);
         for v in block {
@@ -106,7 +106,7 @@ fn rank(scores: &[f32], ids: &mut Vec<u32>, limit: usize) {
 
 // Re-rank individual positions only within the source's retained groups.
 // IDs remain relative to the KV buffer even when some groups were dropped.
-fn select_candidates(scores: &[f32], groups: &[u32]) -> Result<Vec<u32>> {
+pub(super) fn select_candidates(scores: &[f32], groups: &[u32]) -> Result<Vec<u32>> {
     let count = scores.len().div_ceil(CANDIDATE_SIZE);
     ensure!(
         groups.len() == count.min(CANDIDATE_LIMIT)
@@ -128,14 +128,14 @@ fn select_candidates(scores: &[f32], groups: &[u32]) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
-fn select(scores: &[f32]) -> Vec<u32> {
+pub(super) fn select(scores: &[f32]) -> Vec<u32> {
     top_positions(scores, TOPK)
 }
 
 // Scores contain only the causal prefix. Store sorted block IDs instead
 // of repeating a mask bit for every position. The final block is pinned
 // even when only its first position is visible.
-fn candidate_blocks(scores: &[f32]) -> Vec<u32> {
+pub(super) fn candidate_blocks(scores: &[f32]) -> Vec<u32> {
     let mut maxima: Vec<_> = scores
         .chunks(CANDIDATE_SIZE)
         .map(|chunk| chunk.iter().copied().fold(f32::NEG_INFINITY, f32::max))
@@ -155,13 +155,13 @@ pub struct Trace {
     pub candidate_blocks: Option<Vec<Vec<u32>>>,
 }
 
-struct PairInput {
-    values: Vec<f32>,
-    logits: Vec<f32>,
+pub(super) struct PairInput {
+    pub(super) values: Vec<f32>,
+    pub(super) logits: Vec<f32>,
 }
 
 impl PairInput {
-    fn pool(self, other: Self) -> Vec<f32> {
+    pub(super) fn pool(self, other: Self) -> Vec<f32> {
         // Softmax across the two tokens independently for each channel.
         (0..HEAD)
             .map(|i| {
