@@ -12,7 +12,7 @@ mod weights;
 use anyhow::{Context, Result, ensure};
 use device::{Device, Matrix};
 pub use head::{Prediction, predict_from_trace};
-pub use incremental::{Generation, Prompt, decode, decode_wgpu};
+pub use incremental::{Generation, Prompt, decode, decode_wgpu, decode_wgpu_with_cache};
 use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
 use safetensors::Dtype;
 use serde::Serialize;

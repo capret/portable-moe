@@ -5,7 +5,7 @@ mod projection;
 mod resident;
 use super::{
     BLOCKS, MAX_REPLAY, WIDTH,
-    device::Device,
+    device::{Device, WeightCache, WeightStats, Work},
     engram, head,
     math::{self, bf, collapse, norm, quantize},
     weights::{self, Source, Weights},
@@ -35,7 +35,9 @@ pub struct Generation {
 pub struct DeviceReport {
     pub adapter: String,
     pub dispatch_pause_ms: u16,
-    pub dispatches: u64,
+    #[serde(flatten)]
+    pub work: Work,
+    pub weights: WeightStats,
 }
 
 #[derive(Serialize)]
@@ -300,6 +302,7 @@ fn check_length(tokens: usize, limit: usize) -> Result<()> {
 /// A fresh decoder owns all attention state. The optional diagnostic trace
 /// captures only newly evaluated prediction steps, never the full prefix.
 pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> Result<Generation> {
+    validate_prompt(&prompt, limit)?;
     generate(root, prompt, limit, capture, Compute::CPU)
 }
 
@@ -313,9 +316,48 @@ pub fn decode_wgpu(
     capture: bool,
     dispatch_pause_ms: u16,
 ) -> Result<Generation> {
+    decode_wgpu_with_cache(root, prompt, limit, capture, dispatch_pause_ms, None)
+}
+
+/// Cap weight retention in MiB. Zero streams every projection.
+/// The device budget is still respected when a larger cap is provided.
+pub fn decode_wgpu_with_cache(
+    root: &Path,
+    prompt: Prompt<'_>,
+    limit: usize,
+    capture: bool,
+    dispatch_pause_ms: u16,
+    weight_cache_mib: Option<u32>,
+) -> Result<Generation> {
+    validate_prompt(&prompt, limit)?;
+    let repeat_blocks = match &prompt {
+        Prompt::Tokens(ids) => ids.len() > 1 || limit > 1,
+        Prompt::Replay(_) => limit > 2,
+    };
     let mut dev = Device::new()?;
+    *dev.weights.get_mut() = WeightCache::new(
+        dev.gpu.memory_budget(),
+        weight_cache_mib,
+        limit > 1,
+        repeat_blocks,
+    );
     dev.dispatch_pause_ms = dispatch_pause_ms;
     generate(root, prompt, limit, capture, Compute(Some(&dev)))
+}
+
+fn validate_prompt(prompt: &Prompt<'_>, limit: usize) -> Result<()> {
+    match prompt {
+        Prompt::Tokens(ids) => {
+            check_length(ids.len(), limit)?;
+            ensure!(
+                ids.iter().all(|&i| i < head::VOCAB as u32),
+                "invalid token ID"
+            );
+            Ok(())
+        }
+        // The full length is checked when the first trace header is read.
+        Prompt::Replay(_) => check_length(1, limit),
+    }
 }
 
 fn generate(
@@ -333,7 +375,6 @@ fn generate(
     };
     let mut step = match prompt {
         Prompt::Replay(path) => {
-            check_length(1, limit)?;
             let trace = BufReader::new(File::open(path)?);
             let prediction = if limit == 1 {
                 // No subsequent query will consume the cache.
@@ -356,8 +397,6 @@ fn generate(
             }
         }
         Prompt::Tokens(ids) => {
-            check_length(ids.len(), limit)?;
-            ensure!(ids.iter().all(|&i| i < 129280), "invalid token ID");
             for &id in &ids[..ids.len() - 1] {
                 decoder.append(id, false)?;
             }
@@ -380,7 +419,8 @@ fn generate(
             result.wgpu = compute.0.map(|dev| DeviceReport {
                 adapter: dev.gpu.name().into(),
                 dispatch_pause_ms: dev.dispatch_pause_ms,
-                dispatches: dev.dispatches.get(),
+                work: dev.work.get(),
+                weights: dev.weights.borrow().stats,
             });
             return Ok(result);
         }
@@ -400,6 +440,13 @@ mod tests {
         assert_eq!(ids, [77, 0, 1, 2, 3, 4]);
         assert!(p.iter().all(|&v| (v - 0.25).abs() < 1e-6));
         Ok(())
+    }
+
+    #[test]
+    fn reject_bad_device_requests_before_opening_an_adapter() {
+        for ids in [&[][..], &[head::VOCAB as u32]] {
+            assert!(decode_wgpu(Path::new("."), Prompt::Tokens(ids), 2, false, 25).is_err());
+        }
     }
 
     #[test]

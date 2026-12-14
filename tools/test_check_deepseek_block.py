@@ -61,6 +61,25 @@ class DeepSeekReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CPU reference"):
                 check.compare_decoders(gpu, gpu)
 
+    def test_decode_work_checks_cache_and_paced_batch_bounds(self):
+        weights = dict(budget_bytes=256, resident_bytes=128, uploaded_bytes=512,
+                       hits=2, reused_bytes=256)
+        report = dict(dispatches=6, readbacks=2, readback_bytes=256,
+                      peak_batch_dispatches=3, peak_projection_terms=4096,
+                      dispatch_pause_ms=25, weights=weights)
+        with redirect_stdout(StringIO()):
+            check.check_decode_work(report)
+            for invalid in [dict(readbacks=1), dict(peak_batch_dispatches=5),
+                            dict(peak_projection_terms=9 * 1024**2)]:
+                with self.assertRaisesRegex(ValueError, "batch counters"):
+                    check.check_decode_work(report | invalid)
+            for invalid in [dict(budget_bytes=96), dict(hits=0), dict(resident_bytes=0)]:
+                with self.assertRaisesRegex(ValueError, "cache counters"):
+                    check.check_decode_work(report | {"weights": weights | invalid})
+            check.check_decode_work(report | {"dispatch_pause_ms": 0, "peak_batch_dispatches": 6,
+                                              "readbacks": 1, "weights": weights | dict(
+                                                  hits=0, reused_bytes=0, resident_bytes=0, budget_bytes=0)})
+
     def test_extension_rows_preserve_previous_hashes(self):
         np = check.np
         vocab = np.arange(129280, dtype=np.int64) % 99092

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de};
 use std::{fmt, io::Read, path::Path};
 
 const SHARD: &str = "model-00043-of-00048.safetensors";
-const VOCAB: usize = 129_280;
+pub(super) const VOCAB: usize = 129_280;
 
 #[derive(Serialize)]
 pub struct Prediction {
@@ -124,7 +124,7 @@ fn project(dev: Option<&Device>, matrix: &[u8], x: &[f32]) -> Result<(usize, Vec
     // BF16 inputs multiply exactly in FP32. Use a wide sum to compare
     // against the NumPy oracle independently of the host BLAS reduction.
     let logits = if let Some(dev) = dev {
-        dev.project_bf16("head.weight", matrix, x)?
+        dev.project_bf16(None, "head.weight", matrix, x)?
     } else {
         matrix
             .chunks_exact(x.len() * 2)

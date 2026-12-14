@@ -32,10 +32,11 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut limit = 2;
     let mut use_gpu = false;
     let mut pause = None;
+    let mut weight_cache_mib = None;
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "--help" | "-h") {
             println!(
-                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--backend cpu|wgpu] [--dispatch-pause-ms N] [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy decoding on CPU (default) or wgpu. Resume a saved replay or prefill from IDs.\n  wgpu waits 25 ms after each dispatch by default. Pass 0 to disable pacing.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
+                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--backend cpu|wgpu] [--weight-cache-mib N] [--dispatch-pause-ms N] [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy decoding on CPU (default) or wgpu. Resume a saved replay or prefill from IDs.\n  wgpu budgets 25 ms per dispatch and sleeps after each batch. Pass 0 to disable pacing.\n  --weight-cache-mib caps adaptive GPU weight retention. Pass 0 to stream all weights.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
             );
             return Ok(());
         }
@@ -54,6 +55,13 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             }
             "--output" => output = Some(PathBuf::from(value)),
             "--max-new-tokens" => limit = value.parse()?,
+            "--weight-cache-mib" => {
+                weight_cache_mib = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| "--weight-cache-mib expects a nonnegative whole number")?,
+                )
+            }
             "--backend" => {
                 use_gpu = match value.as_str() {
                     "wgpu" => true,
@@ -77,8 +85,18 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     };
     check_output(output.as_deref())?;
     let generation = if use_gpu {
-        deepseek::decode_wgpu(&dir, prompt, limit, output.is_some(), pause.unwrap_or(25))?
+        deepseek::decode_wgpu_with_cache(
+            &dir,
+            prompt,
+            limit,
+            output.is_some(),
+            pause.unwrap_or(25),
+            weight_cache_mib,
+        )?
     } else {
+        if weight_cache_mib.is_some() {
+            return Err("--weight-cache-mib requires --backend wgpu".into());
+        }
         if pause.is_some() {
             return Err("--dispatch-pause-ms requires --backend wgpu".into());
         }
@@ -193,6 +211,8 @@ mod tests {
     fn decode_rejects_bad_backend_and_pacing_without_opening_a_device() {
         for (flag, value, msg) in [
             ("--backend", "other", "expects cpu or wgpu"),
+            ("--weight-cache-mib", "-1", "nonnegative"),
+            ("--weight-cache-mib", "0", "requires --backend wgpu"),
             ("--dispatch-pause-ms", "-1", "whole number"),
             ("--dispatch-pause-ms", "65536", "whole number"),
             ("--dispatch-pause-ms", "25", "requires --backend wgpu"),

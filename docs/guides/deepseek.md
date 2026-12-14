@@ -81,13 +81,23 @@ On the fixed prompt, both CPU paths returned the same 258,560 FP32 scores across
 For the smallest two-prediction GPU check, reuse the **same** saved replay and CPU result as above. The first prediction runs the vocabulary head. The second feeds ID 513 through all 40 blocks, then runs the head again. The checker reads only the two result files and requires equality at FP32 precision, including nonwinning logits.
 
 ```sh
-cargo run --release --locked -- deepseek-decode --backend wgpu --input artifacts/deepseek41/replay.json --max-new-tokens 2 --dispatch-pause-ms 25 --output artifacts/deepseek41/wgpu.json
+cargo run --release --locked -- deepseek-decode --backend wgpu --input artifacts/deepseek41/replay.json --max-new-tokens 2 --weight-cache-mib 256 --dispatch-pause-ms 25 --output artifacts/deepseek41/wgpu.json
 python tools/check_deepseek_block.py --decode artifacts/deepseek41/wgpu.json --cpu-reference artifacts/deepseek41/resumed.json
 ```
 
-- **Workload.** The decoder waits for readback after each dispatch and sleeps for 25 ms by default on wgpu. `--dispatch-pause-ms 0` disables the wait between dispatches. Pacing reduces sustained activity without enforcing a power or temperature limit. The JSON summary includes the adapter, dispatch count and pause. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
+- **Workload.** The default 25 ms pause is charged per dispatch. After each batch completes and the staging buffer is unmapped, the host sleeps for the combined pause. A four-dispatch batch sleeps for 100 ms. Paced batches handle up to 10 MiB of weights and 8,388,608 matrix elements. This limits sustained activity without enforcing a power or temperature limit. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
 - **Persistent state.** Rust reconstructs prefix KV once on CPU from the replay and writes it to the device. Each block appends one row to its own ring and reads in chronological order after wraparound. Blocks 2, 8, 14 and 20 own separate [device buffers](../../src/deepseek/incremental/resident.rs) for packed KV, index keys and the current selection. Index refreshes update IDs in place. Unfinished pairs stay on the host. A one-prediction replay skips cache construction.
-- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs lookups, normalization, rotary transforms, compression, nonlinearities, residual mixing, expert accumulation and greedy selection. The device receives up to 1,024 rows of a matrix per dispatch, at most 10 MiB of weights. Weights are streamed again for each position. Synchronous readbacks and repeated uploads make this a correctness check.
+- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs lookups, normalization, rotary transforms, compression, nonlinearities, residual mixing, expert accumulation and greedy selection. The device receives up to 1,024 rows per projection dispatch. Synchronous readbacks still occur between dependent operations.
+
+#### Projection batches and weight reuse
+
+[Projection batches](../../src/deepseek/device/chunks.rs) share one activation upload and one uniform buffer across chunks of the same input group. Each dispatch copies its output to a distinct range of the staging buffer. The host submits the batch once and maps that buffer once. A short final chunk uses the same input as the full chunks. Paced batches contain up to four dispatches. `--dispatch-pause-ms 0` removes the sleep and allows up to eight dispatches and 32 MiB of matrix data per batch.
+
+The [weight cache](../../src/deepseek/device/cache.rs) lives for one generation. It samples the adapter budget at startup, subtracts the runtime reserve and uses at most a quarter of the remaining headroom. `--weight-cache-mib` can reduce this allowance. A zero cap or unavailable memory telemetry selects streaming. This is a limit on retained weight and scale bytes. Temporary uploads, KV, runtime allocations and driver overhead use additional memory.
+
+- A saved replay with two predictions needs the vocabulary head twice and each block once. Only the head gets cache space. When both the blocks and head repeat, the head receives up to one third of the allowance, capped at its own size. Blocks use the rest.
+- The cache keys include the layer, tensor name, first output row, dimensions and packing. Chunks stay resident once admitted, so a pass over a larger checkpoint cannot evict the previous pass. Routed experts qualify on their second use. Reuse starts on the next hit.
+- The JSON `wgpu` report counts dispatches, mapped readbacks, readback bytes and peak batch size. `weights.uploaded_bytes` counts actual weight and scale payloads written by the decoder. `weights.reused_bytes` counts the payloads it avoided writing on cache hits. These are application counters and exclude activations, KV and driver traffic.
 
 ## Execution
 
@@ -113,7 +123,7 @@ Blocks 1 and 14 share the normalized token map. Each table has its own hash mult
 
 The [WGSL reduction](../../src/deepseek/block.wgsl) handles packed FP8 and MXFP4 projections, query/key scores, stream projections and router logits. It finds the largest exponent, aligns products in a 48-bit window and sums three signed base-65,536 digits in 32-bit accumulators. The maximum width is 20,480 terms, so even 20,480 × 65,535 fits in a signed 32-bit integer. Bits below the alignment window are discarded.
 
-Packed projections and attention scores cancel opposing terms in integer arithmetic and round the resulting sum to FP32 using ties to even. Both local and compressed keys use this path. For stream mixing, routing and the incremental BF16 projections the shader returns five words per row and [Rust](../../src/deepseek/device.rs) reconstructs the sum in FP64. This approach reads operands twice. It trades work for accuracy and uses no GPU FP64, subgroup operations or vendor extensions.
+Packed projections and attention scores cancel opposing terms in integer arithmetic and round the resulting sum to FP32 using ties to even. Both local and compressed keys use this path. For stream mixing and the block replay router the shader returns five words per row and [Rust](../../src/deepseek/device.rs) reconstructs the sum in FP64. Incremental BF16 projections including the router and vocabulary head only need FP32 outputs. They use the same ties-to-even conversion as packed projections and return one word per row. This approach reads operands twice. It trades work for accuracy and uses no GPU FP64, subgroup operations or vendor extensions.
 
 Attention uses a portable FP32 exponential for both the tile weights and the learned sink. It splits the input into multiples of ln(2)/16 and a small remainder. A 16-entry table, a polynomial and a correction in units of the last place reduce rounding error. [A two-row regression test](../../src/deepseek/compression.rs) reproduces a BF16 midpoint from block 28. An error of one FP32 step in the sink weight changes the rounded attention result and can change the next FP8 projection.
 
@@ -150,7 +160,7 @@ The block replay JSON stores `compressed` at each KV source and `indices` and `i
 
 ### Incremental results
 
-One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT completed 5,512 compute dispatches with a 25 ms pause after each one. Both the Rust CPU and wgpu decoders produced `[513, 14980]` (` by admin`). The CPU trace also matched the independent full five-position NumPy calculation.
+One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT used a 256 MiB weight cache cap and a 25 ms pause per dispatch, applied after each batch. Both the Rust CPU and wgpu decoders produced `[513, 14980]` (` by admin`). The CPU trace also matched the independent full five-position NumPy calculation.
 
 | Comparison with Rust CPU | Values checked | Differences |
 | --- | ---: | ---: |
@@ -159,6 +169,17 @@ One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT complete
 | Residual streams | 819,200 | 0 |
 | Ordered expert IDs and routing weights | 240 IDs and 240 weights | 0 |
 | Mixing coefficients passed to the next block | 160 | 0 |
+
+| Work across both predictions | Without batching or reuse | Paced wgpu run | Reduction |
+| --- | ---: | ---: | ---: |
+| Compute dispatches | 5,512 | 5,512 | 0% |
+| Mapped readbacks | 5,512 | 3,112 | 43.54% |
+| Readback bytes | 29,594,560 | 25,152,448 | 15.01% |
+| Weight and scale bytes uploaded | 14,312,681,472 | 14,047,916,032 | 1.85% |
+
+The unbatched trace recorded 5,512 dispatches with one readback each. Its byte counts are calculated from the matrix shapes, scale layouts and five-word BF16 projection results. The paced run reports actual application payloads. Its largest batch contained four dispatches and no projection batch exceeded 8,388,608 matrix elements.
+
+Only the vocabulary head repeated. Its second pass reused 26 chunks totaling 252.5 MiB, or 20% of that projection. The fixture gives no measurement of repeated expert reuse. More than 13 GiB of weights still crossed the host/device boundary in this run.
 
 The first prediction used the saved prompt streams. Only the second exercised a new token through all 40 blocks, including both Engram tables. This verifies one incremental step after CPU cache restoration. GPU prefill from IDs, repeated feedback, window wraparound and sparse selection beyond 512 rows still need end-to-end checks. The pauses make these timings unsuitable for throughput comparisons.
 

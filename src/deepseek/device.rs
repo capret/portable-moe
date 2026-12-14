@@ -1,24 +1,46 @@
 //! Portable FP32 and integer workgroups. Only the weights and their original scales
 //! are resident. The host drives the dependency chain for this block check.
+mod cache;
+mod chunks;
 use crate::gpu::{
     Gpu,
     buffer::{binding, try_storage},
 };
 use anyhow::{Result, ensure};
-use std::{cell::Cell, time::Duration};
+pub(super) use cache::{Cache as WeightCache, Key, WeightStats};
+pub(super) use chunks::Chunk;
+use std::{
+    cell::{Cell, RefCell},
+    time::Duration,
+};
 use wgpu::*;
 
-// A projection chunk fits the fixed-point readback, even for five output
-// digits per logit. The largest upload is 10 MiB (1,024 BF16 head rows).
+// The largest incremental weight chunk is 10 MiB (1,024 BF16 head rows).
 pub(super) const CHUNK: usize = 1024;
 
 const MAX_VALUES: usize = 64 * 512;
 const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
 
+struct Dispatch<'a> {
+    buffers: [&'a Buffer; 2],
+    groups: usize,
+    count: usize,
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct Work {
+    pub dispatches: u64,
+    pub readbacks: u64,
+    pub readback_bytes: u64,
+    pub peak_batch_dispatches: usize,
+    pub peak_projection_terms: usize,
+}
+
 pub struct Device {
     pub gpu: &'static Gpu,
     pub(super) dispatch_pause_ms: u16,
-    pub(super) dispatches: Cell<u64>,
+    pub(super) work: Cell<Work>,
+    pub(super) weights: RefCell<WeightCache<Matrix>>,
     layout: BindGroupLayout,
     projection: ComputePipeline,
     fixed: ComputePipeline,
@@ -32,8 +54,9 @@ pub struct Device {
     empty: Buffer,
 }
 
+#[derive(Clone)]
 pub struct Matrix {
-    data: Buffer,
+    pub(super) data: Buffer,
     scales: Buffer,
     cols: usize,
     rows: usize,
@@ -84,7 +107,8 @@ impl Device {
         Ok(Self {
             gpu,
             dispatch_pause_ms: 0,
-            dispatches: Cell::new(0),
+            work: Cell::default(),
+            weights: RefCell::new(WeightCache::new(None, None, false, false)),
             layout,
             projection: pipeline("project"),
             fixed: pipeline("project_fixed"),
@@ -151,6 +175,15 @@ impl Device {
         })
     }
 
+    pub(super) fn weight(&self, key: Key, data: &[u8], scales: Option<&[u8]>) -> Result<Matrix> {
+        let bytes = (data.len() + scales.map_or(0, <[u8]>::len)) as u64;
+        let shape = key.shape;
+        let bits = key.bits;
+        self.weights.borrow_mut().get_or_upload(key, bytes, || {
+            self.matrix("DeepSeek weight", shape, bits, data, scales)
+        })
+    }
+
     fn run(
         &self,
         pipeline: &ComputePipeline,
@@ -160,38 +193,68 @@ impl Device {
         grid: [usize; 2],
     ) -> Result<Vec<f32>> {
         let [groups, count] = grid;
+        self.run_batch(
+            pipeline,
+            x,
+            args,
+            &[Dispatch {
+                buffers,
+                groups,
+                count,
+            }],
+        )
+    }
+
+    // All dispatches in a batch read the same input and constants. Copy
+    // each result before the next dispatch overwrites the output scratch.
+    fn run_batch(
+        &self,
+        pipeline: &ComputePipeline,
+        x: &[f32],
+        args: [u32; 4],
+        jobs: &[Dispatch<'_>],
+    ) -> Result<Vec<f32>> {
+        let count: usize = jobs.iter().map(|job| job.count).sum();
         ensure!(
-            x.len() <= MAX_VALUES && count <= MAX_VALUES && groups <= 65535,
+            x.len() <= MAX_VALUES
+                && (1..=MAX_VALUES).contains(&count)
+                && jobs
+                    .iter()
+                    .all(|j| (1..=65535).contains(&j.groups) && j.count > 0),
             "invalid block dimensions"
         );
         let dev = &self.gpu.raw_device;
         let queue = &self.gpu.queue;
         queue.write_buffer(&self.input, 0, bytemuck::cast_slice(x));
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&args));
-        let bindings = [
-            &self.input,
-            buffers[0],
-            buffers[1],
-            &self.output,
-            &self.params,
-        ];
-        let group = dev.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &self.layout,
-            entries: &[0, 1, 2, 3, 4].map(|binding| BindGroupEntry {
-                binding,
-                resource: bindings[binding as usize].as_entire_binding(),
-            }),
-        });
         let mut enc = dev.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups as u32, 1, 1);
+        let mut bytes = 0;
+        for job in jobs {
+            let bindings = [
+                &self.input,
+                job.buffers[0],
+                job.buffers[1],
+                &self.output,
+                &self.params,
+            ];
+            let group = dev.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[0, 1, 2, 3, 4].map(|binding| BindGroupEntry {
+                    binding,
+                    resource: bindings[binding as usize].as_entire_binding(),
+                }),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(job.groups as u32, 1, 1);
+            }
+            let size = (job.count * 4) as u64;
+            enc.copy_buffer_to_buffer(&self.output, 0, &self.readback, bytes, size);
+            bytes += size;
         }
-        let bytes = (count * 4) as u64;
-        enc.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, bytes);
         queue.submit([enc.finish()]);
         let slice = self.readback.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -202,7 +265,12 @@ impl Device {
         rx.recv()??;
         let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         self.readback.unmap();
-        self.dispatches.set(self.dispatches.get() + 1);
+        let mut work = self.work.get();
+        work.dispatches += jobs.len() as u64;
+        work.readbacks += 1;
+        work.readback_bytes += bytes;
+        work.peak_batch_dispatches = work.peak_batch_dispatches.max(jobs.len());
+        self.work.set(work);
         ensure!(
             values.iter().all(|v| v.is_finite()),
             "nonfinite result in DeepSeek block"
@@ -210,7 +278,9 @@ impl Device {
         // Wait only after the queue has finished and the staging buffer
         // is unmapped. This spaces out submissions without busy-waiting.
         if self.dispatch_pause_ms != 0 {
-            std::thread::sleep(Duration::from_millis(self.dispatch_pause_ms.into()));
+            std::thread::sleep(Duration::from_millis(
+                u64::from(self.dispatch_pause_ms) * jobs.len() as u64,
+            ));
         }
         Ok(values)
     }
@@ -253,24 +323,6 @@ impl Device {
             [m.cols as u32, m.rows as u32, m.bits, 0],
             [m.rows, m.rows],
         )
-    }
-
-    pub fn project_bf16(&self, name: &str, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
-        let stride = 2 * x.len();
-        ensure!(
-            stride != 0 && !raw.is_empty() && raw.len().is_multiple_of(stride),
-            "invalid BF16 rows in {name}"
-        );
-        let mut output = Vec::with_capacity(raw.len() / stride);
-        for data in raw.chunks(CHUNK * stride) {
-            let matrix = self.matrix(name, [data.len() / stride, x.len()], 16, data, None)?;
-            output.extend(
-                self.project_control(&matrix, x)?
-                    .into_iter()
-                    .map(|v| v as f32),
-            );
-        }
-        Ok(output)
     }
 
     // Unscaled matrices can return a wide accumulator.

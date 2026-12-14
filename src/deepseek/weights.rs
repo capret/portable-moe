@@ -2,7 +2,7 @@
 //! Safetensors names and packing. The fixture slices embedding tables by row.
 use super::{
     WIDTH,
-    device::{Device, Matrix},
+    device::{Device, Key, Matrix},
 };
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -205,7 +205,19 @@ impl<'a> Weights<'a> {
     }
 
     pub fn vector(&self, dev: &Device, name: &str, len: usize) -> Result<wgpu::Buffer> {
-        dev.upload(name, self.bytes(name, &[len], Dtype::F32)?)
+        Ok(dev
+            .weight(
+                Key {
+                    layer: Some(self.layer),
+                    name: name.into(),
+                    first: 0,
+                    shape: [1, len],
+                    bits: 32,
+                },
+                self.bytes(name, &[len], Dtype::F32)?,
+                None,
+            )?
+            .data)
     }
 
     pub fn unscaled(
@@ -220,7 +232,17 @@ impl<'a> Weights<'a> {
             Dtype::F32 => 32,
             _ => anyhow::bail!("unsupported {name} type"),
         };
-        dev.matrix(name, shape, bits, self.bytes(name, &shape, dtype)?, None)
+        dev.weight(
+            Key {
+                layer: Some(self.layer),
+                name: name.into(),
+                first: 0,
+                shape,
+                bits,
+            },
+            self.bytes(name, &shape, dtype)?,
+            None,
+        )
     }
 
     pub fn packed(

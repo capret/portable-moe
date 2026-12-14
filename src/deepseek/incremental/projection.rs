@@ -2,7 +2,7 @@
 //! Chunk only along whole output tiles, leaving every dot product intact.
 use super::super::{
     WIDTH, compression,
-    device::{CHUNK, Device},
+    device::{CHUNK, Chunk, Device, Key},
     math::{self, bf},
     weights::Weights,
 };
@@ -76,18 +76,24 @@ impl Compute<'_> {
             let per_group = rows / groups;
             ensure!(per_group.is_multiple_of(tile), "unaligned projection group");
             for (group, input) in x.chunks_exact(cols).enumerate() {
-                for start in (0..per_group).step_by(CHUNK) {
+                let chunks = (0..per_group).step_by(CHUNK).map(|start| {
                     let count = CHUNK.min(per_group - start);
                     let first = group * per_group + start;
-                    let matrix = dev.matrix(
-                        name,
-                        [count, cols],
-                        if routed { 4 } else { 8 },
-                        &data[first * stride..][..count * stride],
-                        Some(&scales[first / tile * (cols / 32)..][..count / tile * (cols / 32)]),
-                    )?;
-                    out.extend(math::project(dev, &matrix, input)?);
-                }
+                    Chunk {
+                        key: Key {
+                            layer: Some(w.layer),
+                            name: name.into(),
+                            first,
+                            shape: [count, cols],
+                            bits: if routed { 4 } else { 8 },
+                        },
+                        data: &data[first * stride..][..count * stride],
+                        scales: Some(
+                            &scales[first / tile * (cols / 32)..][..count / tile * (cols / 32)],
+                        ),
+                    }
+                });
+                out.extend(dev.project_chunks(input, chunks)?.into_iter().map(bf));
             }
             return Ok(out);
         }
@@ -117,7 +123,7 @@ impl Compute<'_> {
     ) -> Result<Vec<f32>> {
         let raw = w.bytes(name, &[rows, x.len()], Dtype::BF16)?;
         if let Some(dev) = self.0 {
-            return dev.project_bf16(name, raw, x);
+            return dev.project_bf16(Some(w.layer), name, raw, x);
         }
         Ok(raw
             .chunks_exact(x.len() * 2)
