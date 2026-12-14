@@ -29,7 +29,7 @@ fn fp4(v:u32)->f32 {
     return select(f,-f,(v&8u)!=0u);
 }
 
-// op = [row width, rows per independent input group, format, unused].
+// op = [row width, rows per independent input group, format, return wide digits].
 // Grouped output projections have a different input slice per head group.
 fn weight4(row:u32,k:u32)->vec4f {
     let off=row*op.x+k;
@@ -68,7 +68,7 @@ fn project(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     if(lane==0u){out[group.x]=partial[0];}
 }
 
-// A BF16 activation (8 significant bits) times a BF16 or FP32 weight
+// A BF16 activation (8 significant bits) times a decoded weight
 // (at most 24 bits) has an exact u32 mantissa product. Align to the
 // largest exponent in the row, then sum three signed base-65536 digits.
 // At most 20480 terms contribute to any digit, so i32 cannot overflow.
@@ -94,13 +94,49 @@ fn aligned(m:u32, delta:u32) -> vec3i {
                        select(0u, hi, delta<16u)));
 }
 
+// Convert the three signed digits to a single FP32 result. Carry before
+// taking the magnitude so cancellation happens entirely in integer space.
+// Retain a sticky bit for the final round when the magnitude exceeds u32.
+fn fixed_float(sum:vec3i, power:i32) -> f32 {
+    var mid = sum.y + (sum.x >> 16u);
+    var hi = sum.z + (mid >> 16u);
+    let neg = hi < 0;
+    let mag = select(sum, -sum, neg);
+    mid = mag.y + (mag.x >> 16u);
+    hi = mag.z + (mid >> 16u);
+    let lo = (u32(mid) << 16u) | (u32(mag.x) & 65535u);
+    if (hi == 0 && lo == 0u) { return 0.; }
+    var bits = lo;
+    var shift = 0u;
+    if (hi != 0) {
+        shift = 32u - countLeadingZeros(u32(hi));
+        bits = (u32(hi) << (32u-shift)) | (lo >> shift);
+        if ((lo & ((1u<<shift)-1u)) != 0u) { bits |= 1u; }
+    }
+    // Make the conversion exact even on targets that truncate u32 to
+    // f32. Round to nearest, breaking a halfway tie toward an even LSB.
+    if (bits > 0xffffffu) {
+        let removed_bits = 8u - countLeadingZeros(bits);
+        let halfway = 1u << (removed_bits - 1u);
+        let tail = bits & ((1u << removed_bits) - 1u);
+        bits >>= removed_bits;
+        if (tail > halfway || (tail == halfway && (bits & 1u) != 0u)) {
+            bits += 1u;
+        }
+        shift += removed_bits;
+    }
+    let value = ldexp(f32(bits), power + i32(shift));
+    return select(value, -value, neg);
+}
+
 @compute @workgroup_size(64)
-fn project_control(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+fn project_fixed(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+    let src = (group.x/op.y)*op.x;
     var peak = 0u;
     for (var k=4u*lane; k<op.x; k+=256u) {
         let w = bitcast<vec4u>(weight4(group.x,k));
         for (var j=0u; j<4u; j++) {
-            let a = bitcast<u32>(x[k+j]);
+            let a = bitcast<u32>(x[src+k+j]);
             if (significand(a)!=0u && significand(w[j])!=0u) {
                 peak = max(peak, exponent(a)+exponent(w[j]));
             }
@@ -117,7 +153,7 @@ fn project_control(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation
     for (var k=4u*lane; k<op.x; k+=256u) {
         let w = bitcast<vec4u>(weight4(group.x,k));
         for (var j=0u; j<4u; j++) {
-            let a = bitcast<u32>(x[k+j]);
+            let a = bitcast<u32>(x[src+k+j]);
             let m = (significand(a)>>16u) * significand(w[j]);
             let d = aligned(m, peak - exponent(a) - exponent(w[j]));
             sum += select(d, -d, ((a^w[j])>>31u)!=0u);
@@ -130,6 +166,10 @@ fn project_control(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation
         workgroupBarrier();
     }
     if (lane==0u) {
+        if (op.w == 0u) {
+            out[group.x] = fixed_float(digits[0], i32(peak) - 300);
+            return;
+        }
         // Carry in signed arithmetic. Each output digit fits exactly in f32.
         let a = digits[0];
         let mid = a.y + (a.x >> 16u);
@@ -182,22 +222,26 @@ fn query4(i:u32) -> vec4f {
     return vec4f(x[i],x[i+1u],x[i+2u],x[i+3u]);
 }
 
-// Bound the serial reduction to 32 products per component. A single
-// 512-term sum can move a score across a BF16 softmax rounding boundary.
+// A BF16 query times a quantized value fits in FP32. Align the
+// 512 products before summation, including the packed shared rows.
 fn score_qk(base:u32, row:u32) -> f32 {
-    var a = vec4f(0.);
-    var b = vec4f(0.);
-    var c = vec4f(0.);
-    var d = vec4f(0.);
-    for (var i=0u; i<512u; i+=16u) {
-        a += query4(base+i) * kv4(row,i);
-        b += query4(base+i+4u) * kv4(row,i+4u);
-        c += query4(base+i+8u) * kv4(row,i+8u);
-        d += query4(base+i+12u) * kv4(row,i+12u);
+    var peak = 0u;
+    for (var i=0u; i<512u; i+=4u) {
+        let bits = bitcast<vec4u>(query4(base+i)*kv4(row,i));
+        for (var j=0u; j<4u; j++) {
+            peak = max(peak, exponent(bits[j]));
+        }
     }
-    let sums = (a+c) + (b+d);
-    let pair = sums.xy + sums.zw;
-    return pair.x + pair.y;
+    var sum = vec3i(0);
+    for (var i=0u; i<512u; i+=4u) {
+        let bits = bitcast<vec4u>(query4(base+i)*kv4(row,i));
+        for (var j=0u; j<4u; j++) {
+            let d = aligned(significand(bits[j])<<8u, peak-exponent(bits[j]));
+            sum += select(d,-d,(bits[j]>>31u)!=0u);
+        }
+    }
+    // FP32 bias and fraction, plus eight shift and 16 alignment bits.
+    return fixed_float(sum, i32(peak) - 174);
 }
 
 // Online softmax over 64-row tiles. Keep the running denominator in
@@ -215,7 +259,7 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
         let n = min(count-tile,64u);
         var score = -1.e30;
         if (lane<n) {
-            score = score_qk(base, tile+lane) * inverseSqrt(512.);
+            score = score_qk(base, tile+lane) * 0.04419417382415922; // 1/sqrt(512)
         }
         partial[lane] = score;
         workgroupBarrier();

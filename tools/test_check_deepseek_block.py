@@ -37,14 +37,34 @@ class DeepSeekReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check.selected_mask([[], [0], [0], [1, 0]], 2)
 
+    def test_ratio_one_visibility_and_candidate_budget(self):
+        mask = check.selected_mask([[0], [0, 1], [0, 1, 2]], 3, ratio=1)
+        check.np.testing.assert_array_equal(mask, check.np.tri(3, dtype=bool))
+        with self.assertRaises(ValueError):
+            check.selected_mask([[1]], 2, ratio=1)
+        scores = check.np.full(2048 * 8 + 1, 2., dtype=check.np.float32)
+        scores[:7] = 0
+        scores[7] = 4
+        scores[8:16] = 1
+        scores[-1] = 0
+        self.assertEqual(check.candidate_blocks(scores[:8]), [0])
+        self.assertEqual(check.candidate_blocks(scores[:9]), [0, 1])
+        self.assertEqual(check.candidate_blocks(scores), [0] + list(range(2, 2049)))
+
     def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
         reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
-                        tokens=check.TOKENS) for i in range(20)]
+                        tokens=check.TOKENS) for i in range(21)]
         for source in (2, 8, 14):
             for i in range(source, source + 6):
                 reports[i]["shared_attention"] = dict(source_layer=source, kv_rows=2, index_entries=4,
                                                        uploaded_bytes=592 if i == source else 0)
             reports[source].update(compressed=[], indices=[], index_scores=[])
+        reports[20].update(compressed=[], indices=[], index_scores=[],
+                           shared_attention=dict(source_layer=20, kv_rows=4, index_entries=10,
+                                                 uploaded_bytes=1192))
+        with self.assertRaisesRegex(ValueError, "candidate ownership"):
+            check.check_shared_reports(reports)
+        reports[20]["candidate_blocks"] = [[0]] * 4
         check.check_shared_reports(reports)
         reports[4]["shared_attention"]["uploaded_bytes"] = 592
         with self.assertRaisesRegex(ValueError, "block 4"):
@@ -68,8 +88,9 @@ class DeepSeekReferenceTests(unittest.TestCase):
                 rows, ids = check.replay_input(reports, layer)["shared"]
                 self.assertEqual(rows.tolist(), [[i]])
                 self.assertEqual(ids, [[0]])
+        self.assertEqual(check.source_layer(20), 20)
         with self.assertRaises(ValueError):
-            check.source_layer(20)
+            check.source_layer(21)
 
     def test_drift_probes_vary_one_input_at_a_time(self):
         gpu = {"streams": 1, "next_pre": 2, "shared": 3}

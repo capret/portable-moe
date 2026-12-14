@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
-//! layers and the first three groups sharing compressed KV and index selections.
+//! layers, three paired KV groups and the ratio-one candidate source.
 mod compression;
 mod device;
 mod engram;
@@ -20,7 +20,7 @@ const WINDOW: usize = 128;
 // Include the first query with more completed pairs than the indexer
 // can select. The replay keeps full intermediate tensors for comparison.
 const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
-pub const BLOCKS: usize = 20;
+pub const BLOCKS: usize = shared::CANDIDATE_SOURCE + 1;
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
@@ -58,7 +58,7 @@ impl<'a> Attention<'a> {
             Some(source) if source == w.layer => {
                 let cache = match group {
                     Some(cache) => {
-                        cache.restart(source, tokens)?;
+                        cache.restart(dev, source, tokens)?;
                         cache
                     }
                     None => group.insert(shared::Cache::new(dev, tokens, source)?),
@@ -240,7 +240,7 @@ pub struct Output {
     pub compression: Option<compression::Trace>,
 }
 
-/// Run through the first three compressed groups. All source files
+/// Run up to the first candidate source. All source files
 /// must stay immutable until this returns. One layer's weights reside on
 /// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
@@ -345,18 +345,22 @@ fn run_block(
         experts.push(ids);
         weights.push(probs);
         quantize(&mut x);
-        let mut sum = vec![0f32; WIDTH];
+        // The six routed outputs and shared output are BF16. Keep small
+        // contributions when larger terms cancel before the final sum.
+        let mut sum = vec![0f64; WIDTH];
         let mut selected = std::array::from_fn::<_, 6, _>(|i| (ids[i], probs[i]));
         selected.sort_by_key(|&(id, _)| id);
         for (id, p) in selected {
             let expert = cache.get(dev, &w, id)?;
             for (acc, value) in sum.iter_mut().zip(expert.run(dev, &x, p)?) {
-                *acc += value;
+                *acc += f64::from(value);
             }
         }
-        for (acc, value) in sum.iter_mut().zip(shared.run(dev, &x, 1.)?) {
-            *acc = bf(*acc + value);
-        }
+        let sum: Vec<_> = sum
+            .into_iter()
+            .zip(shared.run(dev, &x, 1.)?)
+            .map(|(acc, v)| bf((acc + f64::from(v)) as f32))
+            .collect();
         let final_streams = f.expand(&residual, &sum);
         ensure!(
             final_streams.iter().chain(&f.pre).all(|v| v.is_finite()),
@@ -433,7 +437,7 @@ mod tests {
                 [222, 44, 90, 284, 353, 202],
             ],
         ];
-        // The three source traces outlive the reused GPU buffer.
+        // The paired source traces outlive the reused GPU buffer.
         assert_ne!(auto[2].compression, auto[8].compression);
         assert_ne!(auto[8].compression, auto[14].compression);
         let short = run(root, &REPLAY[..3], None, BLOCKS)?;
@@ -441,10 +445,22 @@ mod tests {
             let trace = auto[source].compression.as_ref().unwrap();
             assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
             assert_eq!(trace.compressed.len(), 2);
+            assert!(trace.candidate_blocks.is_none());
             let prefix = short[source].compression.as_ref().unwrap();
             assert_eq!(prefix.compressed, trace.compressed[..1]);
             assert_eq!(prefix.index_scores, trace.index_scores[..3]);
         }
+        let trace = auto[20].compression.as_ref().unwrap();
+        assert_eq!(trace.compressed.len(), 4);
+        assert_eq!(
+            trace.indices,
+            [vec![0], vec![0, 1], vec![0, 1, 2], vec![0, 1, 2, 3]]
+        );
+        assert_eq!(trace.candidate_blocks.as_ref().unwrap(), &vec![vec![0]; 4]);
+        let prefix = short[20].compression.as_ref().unwrap();
+        assert_eq!(prefix.compressed, trace.compressed[..3]);
+        assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+        assert_eq!(prefix.candidate_blocks.as_ref().unwrap(), &vec![vec![0]; 3]);
         for (block, ids) in auto.iter().zip(expected) {
             assert_eq!(block.report.experts, ids);
         }
@@ -458,13 +474,19 @@ mod tests {
             assert_eq!(a.compression.is_some(), owner == Some(layer));
             if let Some(source) = owner {
                 let info = a.report.shared_attention.as_ref().unwrap();
-                assert_eq!(
-                    (info.source_layer, info.kv_rows, info.index_entries),
-                    (source, 2, 4)
-                );
+                assert_eq!(info.source_layer, source);
                 let earlier = short[layer].report.shared_attention.as_ref().unwrap();
-                assert_eq!((earlier.kv_rows, earlier.index_entries), (1, 2));
-                assert_eq!(info.uploaded_bytes, if layer == source { 592 } else { 0 });
+                if source == 20 {
+                    assert_eq!(
+                        (info.kv_rows, info.index_entries, info.uploaded_bytes),
+                        (4, 10, 1192)
+                    );
+                    assert_eq!((earlier.kv_rows, earlier.index_entries), (3, 6));
+                } else {
+                    assert_eq!((info.kv_rows, info.index_entries), (2, 4));
+                    assert_eq!((earlier.kv_rows, earlier.index_entries), (1, 2));
+                    assert_eq!(info.uploaded_bytes, if layer == source { 592 } else { 0 });
+                }
                 uploaded += info.uploaded_bytes;
             } else {
                 assert!(a.report.shared_attention.is_none());
@@ -484,7 +506,7 @@ mod tests {
                 a.report.cache.loads as u64 * Expert::BYTES
             );
         }
-        assert_eq!(uploaded, 3 * 592);
+        assert_eq!(uploaded, 3 * 592 + 1192);
 
         // Control: discard all cached state before each consumer, then
         // recompute the source from its original input. This
@@ -525,7 +547,7 @@ mod tests {
             assert_eq!(control.next_pre, auto[layer].next_pre);
             assert_eq!(control.streams, auto[layer].streams);
         }
-        assert_eq!(rebuilt_bytes, 5 * uploaded);
+        assert_eq!(rebuilt_bytes, 5 * 3 * 592);
         Ok(())
     }
 

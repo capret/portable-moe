@@ -1,4 +1,4 @@
-//! Portable FP32 workgroups. Only the weights and their original scales
+//! Portable FP32 and integer workgroups. Only the weights and their original scales
 //! are resident. The host drives the dependency chain for this block check.
 use crate::gpu::{
     Gpu,
@@ -14,7 +14,7 @@ pub struct Device {
     pub gpu: &'static Gpu,
     layout: BindGroupLayout,
     projection: ComputePipeline,
-    control: ComputePipeline,
+    fixed: ComputePipeline,
     window: ComputePipeline,
     index: ComputePipeline,
     router: ComputePipeline,
@@ -78,7 +78,7 @@ impl Device {
             gpu,
             layout,
             projection: pipeline("project"),
-            control: pipeline("project_control"),
+            fixed: pipeline("project_fixed"),
             window: pipeline("window"),
             index: pipeline("score_index"),
             router: pipeline("route"),
@@ -205,13 +205,37 @@ impl Device {
             !x.is_empty() && x.len().is_multiple_of(m.cols),
             "projection input width mismatch"
         );
+        if matches!(m.bits, 4 | 8) {
+            ensure!(
+                m.cols <= 4 * super::WIDTH
+                    && m.cols.is_multiple_of(4)
+                    && x.iter().all(|v| v.is_finite() && v.to_bits() & 65535 == 0),
+                "expected BF16-exact inputs for packed projection"
+            );
+        }
         let groups = x.len() / m.cols;
         ensure!(m.rows.is_multiple_of(groups), "invalid projection groups");
+        self.run(
+            if matches!(m.bits, 4 | 8) {
+                &self.fixed
+            } else {
+                &self.projection
+            },
+            x,
+            [&m.data, &m.scales],
+            [m.cols as u32, (m.rows / groups) as u32, m.bits, 0],
+            [m.rows, m.rows],
+        )
+    }
+
+    #[cfg(test)]
+    pub fn project_plain(&self, m: &Matrix, x: &[f32]) -> Result<Vec<f32>> {
+        ensure!(x.len() == m.cols, "expected a single input vector");
         self.run(
             &self.projection,
             x,
             [&m.data, &m.scales],
-            [m.cols as u32, (m.rows / groups) as u32, m.bits, 0],
+            [m.cols as u32, m.rows as u32, m.bits, 0],
             [m.rows, m.rows],
         )
     }
@@ -228,10 +252,10 @@ impl Device {
             "expected an unscaled matrix and one BF16 input vector"
         );
         let values = self.run(
-            &self.control,
+            &self.fixed,
             x,
             [&m.data, &m.scales],
-            [m.cols as u32, m.rows as u32, m.bits, 0],
+            [m.cols as u32, m.rows as u32, m.bits, 1],
             [m.rows, 5 * m.rows],
         )?;
         Ok(values

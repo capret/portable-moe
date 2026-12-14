@@ -7,7 +7,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 | Basalt entry | Native text generation | Architecture or remaining work |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | Planned | Larger Qwen4-style sparse attention, 512 experts and top-10 routing |
-| DeepSeek-V4.1-Flash | In development | [Blocks 0–19](deepseek.md) run on real weights, including both Engram tables and three compressed attention groups. Chained numerical drift and later layers remain open |
+| DeepSeek-V4.1-Flash | In development | [Blocks 0–20](deepseek.md) run on real weights, including both Engram tables, three shared attention groups and the ratio-one candidate source. Later layers and full-model accuracy remain open |
 | Qwen3.8-27B | [CLI](native.md#qwen38-27b) | 64 dense blocks, gated DeltaNet and causal attention |
 | Qwen4-35B-A3B | [CLI and console](native.md#native-qwen4-generation) | Sparse attention, per-layer embeddings, hyper-connections and optional DFlash 2 |
 | Qwen3.6-35B-A3B | [CLI and console](native.md#qwen35-and-qwen36) | Gated DeltaNet, full attention and mixed K-quant experts |
@@ -21,7 +21,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 
 ## Staging the remaining work
 
-1. **DeepSeek-V4.1-Flash.** Trace remaining drift across quantized attention and expert outputs. Block 20 introduces a ratio-one compressor and candidate selection. Later layers refresh the index independently of compressed KV. Check final logits and greedy decoding against an independent reference.
+1. **DeepSeek-V4.1-Flash.** Validate chained accuracy and implement the later indexers that consume block 20’s candidate list. Separate index refreshes from compressed KV ownership. Check final logits and greedy decoding against an independent reference.
 2. **Dense and sliding-window attention.** Start with Gemma 4 12B. Validate its tokenizer, normalization, attention pattern and output logits before extending to 31B and 26B A4B.
 3. **Variable MoE geometry.** Generalize layer counts, expert counts, router selection and physical state ownership for Qwen3.8-Flash-Next and Inkling 2 Mini.
 4. **Compressed and latent attention.** Introduce the distinct attention and indexing kernels needed by Hy4, ERNIE and GLM. Validate each family separately.

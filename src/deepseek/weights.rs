@@ -309,6 +309,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Vulkan"]
+    fn deepseek_packed_projection_preserves_small_terms() -> Result<()> {
+        let dev = Device::new()?;
+        let mut x = [0.; 64];
+        for group in x.chunks_exact_mut(32) {
+            group[..3].copy_from_slice(&[2f32.powi(28), 1., -2f32.powi(28)]);
+        }
+        x[33] = -0.5;
+        for (bits, byte) in [(4, 0x22u8), (8, 0x38)] {
+            // Both byte patterns decode to unit weights. Two groups
+            // exercise the input offsets used in the attention output.
+            let data = vec![byte; 64 * 32 * bits as usize / 8];
+            let scales = vec![127; if bits == 4 { 64 } else { 4 }];
+            let matrix = dev.matrix("packed cancellation", [64, 32], bits, &data, Some(&scales))?;
+            let y = dev.project(&matrix, &x)?;
+            assert_eq!(y[..32], [1.; 32]);
+            assert_eq!(y[32..], [-0.5; 32]);
+            assert!(dev.project(&matrix, &[1.0001; 32]).is_err());
+            // The same halfway increment must round down on an even
+            // mantissa and up on an odd one. Keep a sticky bit below it.
+            let mut ties = [0.; 64];
+            ties[..2].copy_from_slice(&[1., 2f32.powi(-24)]);
+            ties[32..34].copy_from_slice(&[1., 3. * 2f32.powi(-24)]);
+            let y = dev.project(&matrix, &ties)?;
+            assert_eq!(y[0], 1.);
+            assert_eq!(y[32], 1. + 2. * f32::EPSILON);
+            ties[2] = 2f32.powi(-40);
+            assert_eq!(dev.project(&matrix, &ties)?[0], 1. + f32::EPSILON);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
+    fn deepseek_packed_projection_accuracy() -> Result<()> {
+        use crate::deepseek::math::{fp8, quantize};
+        let dev = Device::new()?;
+        let root = Path::new(DEFAULT_DIR);
+        let source = Source::open_at(root, 0)?;
+        let w = source.weights()?;
+        let bytes = open(&root.join("expert-0-250.safetensors"))?;
+        let routed = Weights::read(&bytes, true, 0)?;
+        let mut input = source.embedding(&w, REPLAY[1])?;
+        quantize(&mut input);
+        for (t, name, rows, cols, packed) in [
+            (&w, "attn.wq_a", 1280, WIDTH, false),
+            (&w, "ffn.shared_experts.w2", WIDTH, 2304, false),
+            (&routed, "ffn.experts.250.w2", WIDTH, 2304, true),
+        ] {
+            let matrix = t.packed(&dev, name, [rows, cols], packed)?;
+            let (width, dtype, tile) = if packed {
+                (cols / 2, Dtype::I8, 1)
+            } else {
+                (cols, Dtype::F8_E4M3, 32)
+            };
+            let raw = t.bytes(&format!("{name}.weight"), &[rows, width], dtype)?;
+            let scales = t.bytes(
+                &format!("{name}.scale"),
+                &[rows / tile, cols / 32],
+                Dtype::F8_E8M0,
+            )?;
+            let x = &input[..cols];
+            let plain = dev.project_plain(&matrix, x)?;
+            let fixed = dev.project(&matrix, x)?;
+            let (mut before, mut after, mut norm) = (0., 0., 0.);
+            let mut rounded_differences = [0; 2];
+            for row in 0..rows {
+                let mut dot = 0f64;
+                for (j, block) in x.chunks_exact(32).enumerate() {
+                    let scale = 2f64.powi(i32::from(scales[row / tile * (cols / 32) + j]) - 127);
+                    for (k, &value) in block.iter().enumerate() {
+                        let offset = row * cols + j * 32 + k;
+                        let weight = if packed {
+                            let nibble = (raw[offset / 2] >> (4 * (offset % 2))) & 15;
+                            let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][(nibble & 7) as usize];
+                            if nibble < 8 { mag } else { -mag }
+                        } else {
+                            f64::from(fp8(raw[offset]))
+                        };
+                        dot += f64::from(value) * weight * scale;
+                    }
+                }
+                before += (dot - f64::from(plain[row])).powi(2);
+                after += (dot - f64::from(fixed[row])).powi(2);
+                norm += dot * dot;
+                rounded_differences[0] += usize::from(plain[row] != dot as f32);
+                rounded_differences[1] += usize::from(fixed[row] != dot as f32);
+            }
+            let (before, after) = ((before / norm).sqrt(), (after / norm).sqrt());
+            eprintln!(
+                "{name} relative L2 vs FP64, ordinary {before:e}, fixed {after:e}, FP32 mismatches {rounded_differences:?}/{rows}"
+            );
+            assert!(after < 5e-8 && after <= before);
+            assert_eq!(rounded_differences[1], 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
     fn deepseek_control_projection_accuracy() -> Result<()> {
         let dev = Device::new()?;

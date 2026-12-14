@@ -19,11 +19,12 @@ ACCUM = np.float64
 PAIRWISE_MIX = False
 WIDE_QK = False
 TOLERANCE = 0.005
-LAYERS = 20
+LAYERS = 21
+CANDIDATE_SOURCE = 20
 
 
 def source_layer(layer):
-    """Pinned text backbone, through the third ratio-two group."""
+    """Pinned text backbone, through the candidate source."""
     if not 0 <= layer < LAYERS:
         raise ValueError(f"unsupported block {layer}")
     if layer < 2:
@@ -108,38 +109,56 @@ def fp4(x, size):
     return bf(codes.astype(np.float32) * scale).reshape(x.shape)
 
 
-def compressed_kv(t, x, query):
+def candidate_blocks(scores):
+    """Rank only reachable blocks. The latest block always survives."""
+    if len(scores) == 0:
+        return []
+    maxima = np.maximum.reduceat(scores, np.arange(0, len(scores), 8))
+    maxima[-1] = np.inf
+    ranked = np.argsort(-maxima, kind="stable")[:2048]
+    return np.sort(ranked).tolist()
+
+
+def compressed_kv(t, x, query, ratio):
     def dense(name, src):
         w = t["attn." + name + ".weight"].astype(ACCUM)
         return (src.astype(ACCUM) @ w.T).astype(np.float32)
 
-    n = len(x) // 2
-    pairs = x[:2*n].reshape(n, 2, x.shape[-1])
-    score = dense("compressor.wgate", pairs)
-    gate = np.exp(score - score.max(1, keepdims=True))
-    pooled = (dense("compressor.wkv", pairs) * (gate / gate.sum(1, keepdims=True))).sum(1)
+    n = len(x) // ratio
+    if ratio == 1:
+        if "attn.compressor.wgate.weight" in t:
+            raise ValueError("unexpected ratio-one pooling gate")
+        pooled = dense("compressor.wkv", x)
+    else:
+        pairs = x[:2*n].reshape(n, 2, x.shape[-1])
+        score = dense("compressor.wgate", pairs)
+        gate = np.exp(score - score.max(1, keepdims=True))
+        pooled = (dense("compressor.wkv", pairs) * (gate / gate.sum(1, keepdims=True))).sum(1)
     latent = rms(bf(pooled), t["attn.compressor.norm.weight"])
     key = rms(bf(dense("indexer.wk", latent)), t["attn.indexer.k_norm.weight"])
-    key = fp4(rotate(key[:, None, :], 1, True, 2)[:, 0], 32)
+    key = fp4(rotate(key[:, None, :], 1, True, ratio)[:, 0], 32)
     q = linear(t, "attn.indexer.wq_b", query).reshape(len(x), 32, 128)
     q = fp4(rotate(q, 1, True), 32)
     weights = bf(bf(dense("indexer.weights_proj", x)) / 64)
     contributions = bf(bf(np.maximum(q @ key.T, 0)) * weights[:, :, None])
     scores = bf(contributions.sum(1))
-    valid = np.arange(n) < ((np.arange(len(x))[:, None] + 1) // 2)
+    valid = np.arange(n) < ((np.arange(len(x))[:, None] + 1) // ratio)
     ranks = np.argsort(-np.where(valid, scores, -np.inf), axis=1, kind="stable")
-    selected = [np.sort(row[:min((i + 1) // 2, 512)]).tolist() for i, row in enumerate(ranks)]
-    compressed = fp4(rotate(latent[:, None, :], 1, True, 2)[:, 0], 16)
-    return {"compressed": compressed, "indices": selected,
-            "index_scores": [row[ok] for row, ok in zip(scores, valid)]}
+    selected = [np.sort(row[:min((i + 1) // ratio, 512)]).tolist() for i, row in enumerate(ranks)]
+    compressed = fp4(rotate(latent[:, None, :], 1, True, ratio)[:, 0], 16)
+    visible = [row[ok] for row, ok in zip(scores, valid)]
+    details = {"compressed": compressed, "indices": selected, "index_scores": visible}
+    if ratio == 1:
+        details["candidate_blocks"] = [candidate_blocks(row) for row in visible]
+    return details
 
 
-def selected_mask(indices, n):
+def selected_mask(indices, n, ratio=2):
     """Source positions are relative to the compressed table, never to the local window."""
     mask = np.zeros((len(indices), n), dtype=bool)
     for pos, row in enumerate(indices):
-        if (len(row) != min((pos + 1) // 2, 512) or row != sorted(set(row))
-                or any(i < 0 or i >= min((pos + 1) // 2, n) for i in row)):
+        if (len(row) != min((pos + 1) // ratio, 512) or row != sorted(set(row))
+                or any(i < 0 or i >= min((pos + 1) // ratio, n) for i in row)):
             raise ValueError(f"invalid compressed indices at token offset {pos}")
         mask[pos, row] = True
     return mask
@@ -156,6 +175,7 @@ def query_key_scores(q, kv):
 def attention(t, x, layer, shared):
     source = source_layer(layer)
     compressed = source is not None
+    ratio = 1 if source == CANDIDATE_SOURCE else 2
     if ("attn.compressor.wkv.weight" in t) != (layer == source):
         raise ValueError(f"unexpected compressor ownership at block {layer}")
     qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
@@ -165,14 +185,14 @@ def attention(t, x, layer, shared):
     mask = np.tri(len(x), dtype=bool) & ~np.tri(len(x), k=-128, dtype=bool)
     details = {}
     if layer == source:
-        details = compressed_kv(t, x, qr)
+        details = compressed_kv(t, x, qr, ratio)
         shared = (details["compressed"], details["indices"])
     if compressed:
         if shared is None:
             raise ValueError(f"missing block {source} attention state")
         extra, indices = shared
         kv = np.concatenate((kv, extra))
-        mask = np.concatenate((mask, selected_mask(indices, len(extra))), axis=1)
+        mask = np.concatenate((mask, selected_mask(indices, len(extra), ratio)), axis=1)
     # model.py passes head_dim**-0.5 to sparse_attn. kernel.py multiplies
     # the FP32 scores by this scale before rounding softmax weights to BF16.
     scores = query_key_scores(q, kv) * np.float32(q.shape[-1] ** -0.5)
@@ -329,17 +349,20 @@ def replay_input(actual, layer):
 
 
 def check_shared_reports(actual):
-    rows = len(TOKENS) // 2
-    entries = sum(min(i // 2, 512) for i in range(1, len(TOKENS) + 1))
     for layer, result in enumerate(actual):
         if (result["layer"], result["model"], result["revision"]) != (layer, REPO, REVISION):
             raise ValueError("checkpoint or layer mismatch")
         np.testing.assert_array_equal(result["tokens"], TOKENS)
         source = source_layer(layer)
+        if ("candidate_blocks" in result) != (layer == CANDIDATE_SOURCE):
+            raise ValueError(f"unexpected candidate ownership at block {layer}")
         if source is None:
             if "shared_attention" in result:
                 raise ValueError("local block received compressed rows")
             continue
+        ratio = 1 if source == CANDIDATE_SOURCE else 2
+        rows = len(TOKENS) // ratio
+        entries = sum(min(i // ratio, 512) for i in range(1, len(TOKENS) + 1))
         expected = {"source_layer": source, "kv_rows": rows, "index_entries": entries,
                     "uploaded_bytes": rows * 288 + entries * 4 if layer == source else 0}
         if result.get("shared_attention") != expected:
@@ -484,6 +507,8 @@ def compare(actual, ref):
         if actual["indices"] != ref["indices"]:
             raise ValueError("selected compressed positions differ")
         fields.extend(["compressed", "index_scores"])
+        if "candidate_blocks" in ref and actual["candidate_blocks"] != ref["candidate_blocks"]:
+            raise ValueError("candidate blocks differ")
     for name in fields:
         if name == "index_scores":
             if list(map(len, actual[name])) != list(map(len, ref[name])):

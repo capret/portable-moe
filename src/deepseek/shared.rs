@@ -1,5 +1,5 @@
-//! One replay owns a single compressed buffer across all three source
-//! groups. The local ring and attention sinks remain private.
+//! One replay owns a shared compressed buffer, resized when the ratio changes.
+//! The local ring and attention sinks remain private.
 //! All indices are relative to the compressed rows, independent of window length.
 use super::{
     MAX_REPLAY,
@@ -11,14 +11,19 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::ops::Range;
 
-// The first three compressed groups share both KV and index ownership.
-// Later groups need separate scheduling for index sources and candidate selection.
+pub const CANDIDATE_SOURCE: usize = 20;
+
+pub fn ratio(source: usize) -> usize {
+    if source == CANDIDATE_SOURCE { 1 } else { 2 }
+}
+
 pub fn source_for(layer: usize) -> Result<Option<usize>> {
     match layer {
         0..=1 => Ok(None),
         2..=7 => Ok(Some(2)),
         8..=13 => Ok(Some(8)),
         14..=19 => Ok(Some(14)),
+        CANDIDATE_SOURCE => Ok(Some(CANDIDATE_SOURCE)),
         _ => anyhow::bail!("unsupported DeepSeek layer {layer}"),
     }
 }
@@ -32,29 +37,31 @@ pub struct Report {
 }
 
 // Store the rows first, then one tightly packed, immutable selection
-// per query. For an odd prefix the last pair is still incomplete.
+// per query. Only complete compression groups are visible.
 struct Layout {
+    ratio: usize,
     rows: usize,
     indices: Vec<Range<u32>>,
     bytes: usize,
 }
 
 impl Layout {
-    fn new(tokens: usize) -> Result<Self> {
+    fn new(tokens: usize, ratio: usize) -> Result<Self> {
         ensure!(
             (1..=MAX_REPLAY).contains(&tokens),
             "invalid shared cache length"
         );
-        let rows = tokens / 2;
+        let rows = tokens / ratio;
         let mut end = u32::try_from(rows * PACKED_BYTES / 4)?;
         let indices = (1..=tokens)
             .map(|length| {
                 let start = end;
-                end += (length / 2).min(TOPK) as u32;
+                end += (length / ratio).min(TOPK) as u32;
                 start..end
             })
             .collect();
         Ok(Self {
+            ratio,
             rows,
             indices,
             bytes: end as usize * 4,
@@ -62,15 +69,16 @@ impl Layout {
     }
 
     fn validate(&self, pos: usize, has_row: bool, ids: &[u32]) -> Result<()> {
-        let visible = pos.div_ceil(2);
         ensure!(
-            pos < self.indices.len() && has_row == (pos % 2 == 1),
-            "unexpected pair completion at position {pos}"
+            pos < self.indices.len() && has_row == (pos + 1).is_multiple_of(self.ratio),
+            "unexpected group completion at position {pos}"
         );
         ensure!(
             ids.len() == self.indices[pos].len()
                 && ids.windows(2).all(|pair| pair[0] < pair[1])
-                && ids.last().is_none_or(|&id| (id as usize) < visible),
+                && ids
+                    .last()
+                    .is_none_or(|&id| (id as usize) < (pos + 1) / self.ratio),
             "invalid shared selection at position {pos}"
         );
         Ok(())
@@ -94,7 +102,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(dev: &Device, tokens: usize, source: usize) -> Result<Self> {
         ensure!(source_for(source)? == Some(source), "invalid shared source");
-        let layout = Layout::new(tokens)?;
+        let layout = Layout::new(tokens, ratio(source))?;
         let storage = try_storage(
             &dev.gpu.raw_device,
             "DeepSeek shared compressed KV and indices",
@@ -111,7 +119,7 @@ impl Cache {
 
     // The new source overwrites the same ranges in queue order. Reset
     // visibility first: every valid ID must refer to a newly written row.
-    pub fn restart(&mut self, source: usize, tokens: usize) -> Result<()> {
+    pub fn restart(&mut self, dev: &Device, source: usize, tokens: usize) -> Result<()> {
         ensure!(
             source > self.source
                 && source_for(source)? == Some(source)
@@ -119,6 +127,10 @@ impl Cache {
                 && self.published == tokens,
             "invalid shared cache handoff to block {source}"
         );
+        if ratio(source) != self.layout.ratio {
+            *self = Self::new(dev, tokens, source)?;
+            return Ok(());
+        }
         self.source = source;
         self.published = 0;
         self.uploaded = 0;
@@ -150,9 +162,11 @@ impl Cache {
         );
         self.layout.validate(pos, row.is_some(), ids)?;
         if let Some(row) = row {
-            dev.gpu
-                .queue
-                .write_buffer(&self.storage, (pos / 2 * PACKED_BYTES) as u64, row);
+            dev.gpu.queue.write_buffer(
+                &self.storage,
+                (pos / self.layout.ratio * PACKED_BYTES) as u64,
+                row,
+            );
             self.uploaded += PACKED_BYTES;
         }
         if !ids.is_empty() {
@@ -204,12 +218,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_schedule_stops_before_candidate_selection() -> Result<()> {
+    fn source_schedule_includes_candidate_selection() -> Result<()> {
         for (i, owner) in [None, None]
             .into_iter()
             .chain([Some(2); 6])
             .chain([Some(8); 6])
             .chain([Some(14); 6])
+            .chain([Some(20)])
             .enumerate()
         {
             assert_eq!(source_for(i)?, owner);
@@ -219,9 +234,25 @@ mod tests {
     }
 
     #[test]
+    fn every_token_publishes_a_ratio_one_row() -> Result<()> {
+        let layout = Layout::new(4, 1)?;
+        assert_eq!(layout.bytes, 1192);
+        assert_eq!(layout.indices, [288..289, 289..291, 291..294, 294..298]);
+        layout.validate(0, true, &[0])?;
+        assert!(layout.validate(0, false, &[0]).is_err());
+        assert!(layout.validate(1, true, &[0, 2]).is_err());
+        layout.validate(3, true, &[0, 1, 2, 3])?;
+        assert_eq!(
+            Layout::new(MAX_REPLAY, 1)?.indices.last().unwrap().len(),
+            TOPK
+        );
+        Ok(())
+    }
+
+    #[test]
     fn index_spans_include_only_completed_pairs() -> Result<()> {
-        assert_eq!(Layout::new(1)?.bytes, 0);
-        let layout = Layout::new(4)?;
+        assert_eq!(Layout::new(1, 2)?.bytes, 0);
+        let layout = Layout::new(4, 2)?;
         assert_eq!(layout.bytes, 592);
         assert_eq!(layout.indices, [144..144, 144..145, 145..146, 146..148]);
         assert!(layout.validate(0, false, &[0]).is_err());
@@ -230,9 +261,9 @@ mod tests {
         assert!(layout.validate(3, true, &[0, 0]).is_err());
         assert!(layout.validate(3, true, &[1, 0]).is_err());
         layout.validate(3, true, &[0, 1])?;
-        let full = Layout::new(MAX_REPLAY)?;
+        let full = Layout::new(MAX_REPLAY, 2)?;
         assert_eq!(full.indices.last().unwrap().len(), TOPK);
-        assert!(Layout::new(MAX_REPLAY + 1).is_err());
+        assert!(Layout::new(MAX_REPLAY + 1, 2).is_err());
         Ok(())
     }
 }
