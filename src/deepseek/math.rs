@@ -23,16 +23,24 @@ pub fn fp8(code: u8) -> f32 {
     if code & 128 == 0 { v } else { -v }
 }
 
-// The GPU already returned these logits. Re-evaluate only the six
-// winning softplus scores in f64, without ranking bias. One FP32 ULP in
-// the multiplier can flip a BF16 SwiGLU tie before FP8 quantization.
-pub fn routing_weights(logits: [f32; 6]) -> [f32; 6] {
-    let scores = logits.map(|v| {
-        let x = f64::from(v);
-        (x.max(0.) + (-x.abs()).exp().ln_1p()).sqrt()
-    });
-    let scale = 1.5 / (scores.iter().sum::<f64>() + 1e-20);
-    scores.map(|s| (s * scale) as f32)
+// Evaluate transcendental functions with guard bits, then round at the
+// model's FP32 operation boundaries. A one-ULP change here can flip a
+// later BF16 tie and change the scale of a whole FP8 activation group.
+pub fn exp32(x: f32) -> f32 {
+    f64::from(x).exp() as f32
+}
+
+pub fn routing_score(logit: f32) -> f32 {
+    let x = f64::from(logit);
+    let softplus = (x.max(0.) + (-x.abs()).exp().ln_1p()) as f32;
+    softplus.sqrt()
+}
+
+pub fn routing_weights(scores: [f32; 6]) -> [f32; 6] {
+    // Gate.forward normalizes before applying route_scale. Folding the
+    // scale into the reciprocal loses the rounding of the division.
+    let total = scores.iter().sum::<f32>() + 1e-20;
+    scores.map(|s| (s / total) * 1.5)
 }
 
 pub fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
@@ -143,13 +151,13 @@ impl Mixing {
 const EPS: f32 = 1e-6;
 impl Coefficients {
     fn from_logits(x: &[f32]) -> Self {
-        let sigmoid = |v: f32| 1. / (1. + (-v).exp());
+        let sigmoid = |v: f32| 1. / (1. + exp32(-v));
         let pre = std::array::from_fn(|i| sigmoid(x[i]) + EPS);
         let post = std::array::from_fn(|i| 2. * sigmoid(x[4 + i]));
         let mut comb = [[0.; 4]; 4];
         for (row, scores) in comb.iter_mut().zip(x[8..].chunks_exact(4)) {
             let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let p: [f32; 4] = std::array::from_fn(|i| (scores[i] - peak).exp());
+            let p: [f32; 4] = std::array::from_fn(|i| exp32(scores[i] - peak));
             let sum: f32 = p.iter().sum();
             *row = p.map(|v| v / sum + EPS);
         }
@@ -195,17 +203,27 @@ pub fn collapse(streams: &[f32], pre: [f32; 4]) -> Vec<f32> {
 mod tests {
     use super::*;
     #[test]
-    fn router_normalizes_before_rounding() {
-        let p = routing_weights([
+    fn router_normalizes_before_scaling() {
+        let route = |logits: [f32; 6]| routing_weights(logits.map(routing_score));
+        let p = route([
             5.2559395, -1.5109043, -1.5234767, -1.4752216, -1.4949062, -1.5097584,
         ]);
         assert_eq!(p[3], 0.15012145);
-        assert_eq!(routing_weights([1000.; 6]), [0.25; 6]);
+        assert_eq!(p[1], 0.14771654);
+        assert_eq!(route([1000.; 6]), [0.25; 6]);
         assert!(
-            routing_weights([-30., -12., 0., 2., 20., 1000.])
+            route([-30., -12., 0., 2., 20., 1000.])
                 .windows(2)
                 .all(|p| p[0] < p[1])
         );
+    }
+
+    #[test]
+    fn rms_applies_the_reciprocal_before_the_learned_weight() {
+        let x = [0.88671875, -149. / 4096., 1.5625, 1.6796875];
+        let weights = [1.90625, 3.921875, 2.21875, 0.84375];
+        // Applying the weight first would round channel 3 to 1.15625.
+        assert_eq!(norm(&x, &weights)[3], 1.1484375);
     }
 
     #[test]

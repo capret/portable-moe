@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
-//! layers, three paired KV groups and the ratio-one candidate source.
+//! layers, three paired KV groups and the first ratio-one group.
 mod compression;
 mod device;
 mod engram;
@@ -20,7 +20,7 @@ const WINDOW: usize = 128;
 // Include the first query with more completed pairs than the indexer
 // can select. The replay keeps full intermediate tensors for comparison.
 const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
-pub const BLOCKS: usize = shared::CANDIDATE_SOURCE + 1;
+pub const BLOCKS: usize = 24;
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
@@ -136,7 +136,7 @@ impl Expert {
         let up = project(dev, &self.up, quantized_input)?;
         for (g, u) in gate.iter_mut().zip(up) {
             let a = g.min(10.);
-            *g = bf(a / (1. + (-a).exp()) * u.clamp(-10., 10.) * weight);
+            *g = bf(a / (1. + math::exp32(-a)) * u.clamp(-10., 10.) * weight);
         }
         quantize(&mut gate);
         project(dev, &self.down, &gate)
@@ -240,7 +240,7 @@ pub struct Output {
     pub compression: Option<compression::Trace>,
 }
 
-/// Run up to the first candidate source. All source files
+/// Run through the first group sharing ratio-one KV and selections. All source files
 /// must stay immutable until this returns. One layer's weights reside on
 /// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
@@ -345,22 +345,21 @@ fn run_block(
         experts.push(ids);
         weights.push(probs);
         quantize(&mut x);
-        // The six routed outputs and shared output are BF16. Keep small
-        // contributions when larger terms cancel before the final sum.
-        let mut sum = vec![0f64; WIDTH];
+        // MoE.forward adds BF16 contributions in increasing expert ID
+        // order in FP32, then adds the shared expert. Widening this sum
+        // changes BF16 ties and the next block's mixing coefficients.
+        let mut sum = vec![0f32; WIDTH];
         let mut selected = std::array::from_fn::<_, 6, _>(|i| (ids[i], probs[i]));
         selected.sort_by_key(|&(id, _)| id);
         for (id, p) in selected {
             let expert = cache.get(dev, &w, id)?;
             for (acc, value) in sum.iter_mut().zip(expert.run(dev, &x, p)?) {
-                *acc += f64::from(value);
+                *acc += value;
             }
         }
-        let sum: Vec<_> = sum
-            .into_iter()
-            .zip(shared.run(dev, &x, 1.)?)
-            .map(|(acc, v)| bf((acc + f64::from(v)) as f32))
-            .collect();
+        for (acc, value) in sum.iter_mut().zip(shared.run(dev, &x, 1.)?) {
+            *acc = bf(*acc + value);
+        }
         let final_streams = f.expand(&residual, &sum);
         ensure!(
             final_streams.iter().chain(&f.pre).all(|v| v.is_finite()),
@@ -469,6 +468,9 @@ mod tests {
             let (a, b) = (&auto[layer], &limited[layer]);
             assert_eq!(short[layer].streams, a.streams[..3]);
             assert_eq!(short[layer].attention, a.attention[..3]);
+            assert_eq!(short[layer].report.experts, a.report.experts[..3]);
+            assert_eq!(short[layer].report.weights, a.report.weights[..3]);
+            assert_eq!(short[layer].next_pre, a.next_pre[..3]);
             assert_eq!(a.report.shared_attention, b.report.shared_attention);
             let owner = shared::source_for(layer)?;
             assert_eq!(a.compression.is_some(), owner == Some(layer));
@@ -479,9 +481,13 @@ mod tests {
                 if source == 20 {
                     assert_eq!(
                         (info.kv_rows, info.index_entries, info.uploaded_bytes),
-                        (4, 10, 1192)
+                        (4, 10, if layer == source { 1192 } else { 0 })
                     );
                     assert_eq!((earlier.kv_rows, earlier.index_entries), (3, 6));
+                    assert_eq!(
+                        earlier.uploaded_bytes,
+                        if layer == source { 888 } else { 0 }
+                    );
                 } else {
                     assert_eq!((info.kv_rows, info.index_entries), (2, 4));
                     assert_eq!((earlier.kv_rows, earlier.index_entries), (1, 2));
@@ -547,7 +553,7 @@ mod tests {
             assert_eq!(control.next_pre, auto[layer].next_pre);
             assert_eq!(control.streams, auto[layer].streams);
         }
-        assert_eq!(rebuilt_bytes, 5 * 3 * 592);
+        assert_eq!(rebuilt_bytes, 5 * 3 * 592 + 3 * 1192);
         Ok(())
     }
 

@@ -292,8 +292,8 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
     }
 }
 
-// Text routing. Bias affects the ranking only. The host normalizes
-// the original selected logits with a single rounding to FP32.
+// x holds the unbiased sqrt(softplus(logit)) scores. Apply bias only
+// to the ranking. The host uses the same six winning scores for weights.
 var<workgroup> rank:array<f32,384>;
 var<workgroup> best:array<u32,128>;
 
@@ -304,15 +304,7 @@ fn winner(a:u32,b:u32)->u32 {
 @compute @workgroup_size(128)
 fn route(@builtin(local_invocation_index) lane:u32){
     for(var i=lane;i<384u;i+=128u){
-        let v=x[i];
-        // Evaluate log1p(a) without cancellation near zero using the
-        // first three terms of 2*atanh(a/(2+a)), with t < 1/17.
-        let a = exp(-abs(v));
-        let t = a/(2.+a);
-        let small = 2.*t*(1.+t*t*(1./3.+t*t/5.));
-        let soft = max(v,0.) + select(log(1.+a), small, a<0.125);
-        let s = sqrt(soft);
-        rank[i]=s+bitcast<f32>(weights[i]);
+        rank[i]=x[i]+bitcast<f32>(weights[i]);
     }
     workgroupBarrier();
     for(var k=0u;k<6u;k++){

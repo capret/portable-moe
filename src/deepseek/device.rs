@@ -325,7 +325,10 @@ impl Device {
 
     pub fn route(&self, logits: &[f32], bias: &Buffer) -> Result<([usize; 6], [f32; 6])> {
         ensure!(logits.len() == 384, "expected all 384 router logits");
-        let r = self.run(&self.router, logits, [bias, &self.empty], [0; 4], [1, 6])?;
+        // Logits already reside on the host. Use exactly the same FP32
+        // scores for biased GPU ranking and unbiased normalization.
+        let scores: [f32; 384] = std::array::from_fn(|i| super::math::routing_score(logits[i]));
+        let r = self.run(&self.router, &scores, [bias, &self.empty], [0; 4], [1, 6])?;
         let ids: [usize; 6] = std::array::from_fn(|i| r[i] as usize);
         ensure!(
             ids.iter()
@@ -333,7 +336,7 @@ impl Device {
                 .all(|(i, id)| *id < 384 && !ids[..i].contains(id)),
             "invalid DeepSeek routing result"
         );
-        let weights = super::math::routing_weights(ids.map(|i| logits[i]));
+        let weights = super::math::routing_weights(ids.map(|i| scores[i]));
         ensure!(
             (weights.iter().sum::<f32>() - 1.5).abs() < 1e-5,
             "invalid DeepSeek routing weights"

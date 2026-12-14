@@ -18,17 +18,20 @@ from fetch_deepseek_block import ENGRAM, TOKENS, REVISION, REPO, engram_rows
 ACCUM = np.float64
 PAIRWISE_MIX = False
 WIDE_QK = False
+ORDERED = False
 TOLERANCE = 0.005
-LAYERS = 21
+LAYERS = 24
 CANDIDATE_SOURCE = 20
 
 
 def source_layer(layer):
-    """Pinned text backbone, through the candidate source."""
+    """KV and top-k share a source up to (but excluding) the block 24 refresh."""
     if not 0 <= layer < LAYERS:
         raise ValueError(f"unsupported block {layer}")
     if layer < 2:
         return None
+    if layer >= CANDIDATE_SOURCE:
+        return CANDIDATE_SOURCE
     return 2 + 6 * ((layer - 2) // 6)
 
 
@@ -79,6 +82,12 @@ def linear(t, name, x, groups=1):
 
 
 def rms(x, weight):
+    if ORDERED:
+        # RMSNorm.forward scales x by the reciprocal RMS before multiplying
+        # by the learned weight. Keep the norm reduction in the dot dtype.
+        variance = np.square(x, dtype=ACCUM).mean(-1, keepdims=True)
+        inv = (1 / np.sqrt(variance + 1e-20)).astype(np.float32)
+        return bf((x * inv) * weight.astype(np.float32))
     return bf(x * weight.astype(np.float32) / np.sqrt((x*x).mean(-1, keepdims=True) + 1e-20))
 
 
@@ -178,6 +187,8 @@ def attention(t, x, layer, shared):
     ratio = 1 if source == CANDIDATE_SOURCE else 2
     if ("attn.compressor.wkv.weight" in t) != (layer == source):
         raise ValueError(f"unexpected compressor ownership at block {layer}")
+    if ("attn.indexer.wq_b.weight" in t) != (layer == source):
+        raise ValueError(f"unexpected indexer ownership at block {layer}")
     qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
     q = rotate(linear(t, "attn.wq_b", qr).reshape(len(x), 64, 512), 1, compressed)
     kv = rms(linear(t, "attn.wkv", x), t["attn.kv_norm.weight"])
@@ -204,10 +215,44 @@ def attention(t, x, layer, shared):
     return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8)), details, shared
 
 
+def activation_exp(x):
+    # Give scalar exponentials guard bits, retaining FP32 stage boundaries.
+    if ORDERED:
+        return np.exp(x.astype(np.float64)).astype(np.float32)
+    return np.exp(x)
+
+
+def expand(streams, post, comb, output):
+    if ORDERED:
+        # model.py hc_post multiplies and then sums along the stream axis.
+        residual = (comb[..., None] * streams[:, :, None, :]).sum(axis=1)
+    else:
+        residual = comb.transpose(0, 2, 1) @ streams
+    return bf(residual + post[:, :, None] * output[:, None, :])
+
+
+def route(logits, bias):
+    values = logits.astype(np.float32)
+    if ORDERED:
+        softplus = np.logaddexp(0, values.astype(np.float64)).astype(np.float32)
+    else:
+        softplus = np.logaddexp(0, values)
+    scores = np.sqrt(softplus)
+    ids = np.argsort(-(scores + bias), axis=1, kind="stable")[:, :6]
+    weights = np.take_along_axis(scores, ids, axis=1)
+    total = weights.sum(1, keepdims=True) + 1e-20
+    if ORDERED:
+        weights /= total
+        weights *= 1.5
+    else:
+        weights *= 1.5 / total
+    return ids, weights
+
+
 def expert(t, key, x, weight):
     gate = np.minimum(10, linear(t, key + ".w1", x))
     up = linear(t, key + ".w3", x).clip(-10, 10)
-    activated = gate / (1 + np.exp(-gate)) * up * weight
+    activated = gate / (1 + activation_exp(-gate)) * up * weight
     return linear(t, key + ".w2", bf(activated))
 
 
@@ -224,10 +269,10 @@ def mixes(t, key, streams):
     logits = logits.astype(np.float32)
     scale = np.repeat(t[key + "_scale"], [4, 4, 16])
     a = logits * scale + t[key + "_base"]
-    pre = 1 / (1 + np.exp(-a[:, :4])) + 1e-6
-    post = 2 / (1 + np.exp(-a[:, 4:8]))
+    pre = 1 / (1 + activation_exp(-a[:, :4])) + 1e-6
+    post = 2 / (1 + activation_exp(-a[:, 4:8]))
     comb = a[:, 8:].reshape(-1, 4, 4)
-    comb = np.exp(comb - comb.max(-1, keepdims=True))
+    comb = activation_exp(comb - comb.max(-1, keepdims=True))
     comb = comb / comb.sum(-1, keepdims=True) + 1e-6
     for i in range(20):
         if i:
@@ -274,7 +319,7 @@ def expert_streams(directory, layer, t, ids, weights, x, streams, post, comb):
         tensors = read(directory / f"expert-{layer}-{i}.safetensors")
         y[rows] += expert(tensors, f"ffn.experts.{i}", x[rows], weights[rows, cols, None])
     y += expert(t, "ffn.shared_experts", x, 1)
-    return bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*bf(y)[:, None, :])
+    return expand(streams, post, comb, bf(y))
 
 
 def reference(directory, only_routes, layer, previous):
@@ -284,14 +329,11 @@ def reference(directory, only_routes, layer, previous):
     source = source_layer(layer)
     shared = previous["shared"] if source is not None and layer != source else None
     attn, details, shared = attention(t, rms(emb, t["attn_norm.weight"]), layer, shared)
-    streams = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*attn[:, None, :])
+    streams = expand(streams, post, comb, attn)
     next_pre, post, comb = mixes(t, "hc_ffn", streams)
     x = rms(bf((streams * pre[:, :, None]).sum(1)), t["ffn_norm.weight"])
     logits = x.astype(ACCUM) @ t["ffn.gate.weight"].astype(ACCUM).T
-    scores = np.sqrt(np.logaddexp(0, logits.astype(np.float32)))
-    ids = np.argsort(-(scores + t["ffn.gate.bias"]), axis=1, kind="stable")[:, :6]
-    weights = np.take_along_axis(scores, ids, axis=1)
-    weights *= 1.5 / (weights.sum(1, keepdims=True) + 1e-20)
+    ids, weights = route(logits, t["ffn.gate.bias"])
     print("Top six per token", ids.tolist())
     print("Required experts", np.unique(ids).tolist())
     if only_routes:
@@ -436,7 +478,7 @@ def relative_l2(got, expected):
 
 
 def main():
-    global ACCUM, PAIRWISE_MIX, WIDE_QK
+    global ACCUM, PAIRWISE_MIX, WIDE_QK, ORDERED
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
@@ -449,6 +491,10 @@ def main():
                         help="seed the reference once with the GPU inputs of this block")
     parser.add_argument("--isolate", action="store_true",
                         help="start each block from the preceding Rust output")
+    parser.add_argument("--exact", action="store_true",
+                        help="also require equality after round-tripping JSON values to FP32")
+    parser.add_argument("--ordered", action="store_true",
+                        help="round activation functions to FP32 and follow the model's reduction and scaling order")
     parser.add_argument("--wide-qk", action="store_true",
                         help="accumulate query/key dots in FP64, then round to FP32 before scaling")
     parser.add_argument("--diagnose", action="store_true",
@@ -456,9 +502,14 @@ def main():
     parser.add_argument("--compare-references", action="store_true",
                         help="compare the chosen FP32 reference with FP64 without GPU output")
     args = parser.parse_args()
+    ORDERED = args.ordered
+    if ORDERED:
+        print("Ordered FP32 mixing and expert operations")
     WIDE_QK = args.wide_qk
     if WIDE_QK:
         print("Attention QK reduction in FP64")
+    if args.exact and not args.output:
+        parser.error("--exact requires --output")
     if args.diagnose and (not args.output or args.isolate or args.routes_only):
         parser.error("--diagnose requires a chained comparison with --output")
     if args.compare_references:
@@ -491,17 +542,18 @@ def main():
         ref = reference(args.dir, routes, layer, previous)
         if actual is not None and not routes:
             try:
-                compare(actual[layer], ref)
+                compare(actual[layer], ref, exact=args.exact)
             except (AssertionError, ValueError):
                 if args.diagnose:
                     diagnose(args.dir, actual, layer, previous)
                 raise
 
 
-def compare(actual, ref):
+def compare(actual, ref, *, exact=False):
     for name in ["tokens", "experts"]:
         np.testing.assert_array_equal(actual[name], ref[name])
     failed = []
+    unequal = {}
     fields = ["weights", "attention", "next_pre", "streams"]
     if "indices" in ref:
         if actual["indices"] != ref["indices"]:
@@ -518,12 +570,21 @@ def compare(actual, ref):
         else:
             expected = ref[name].reshape(len(ref[name]), -1)
             got = np.asarray(actual[name]).reshape(expected.shape)
+        if exact:
+            # JSON stores Rust f32 values as short decimal literals. Check
+            # equality at the original precision in addition to relative L2.
+            count = np.count_nonzero(got.astype(np.float32) != expected.astype(np.float32))
+            print(name, "unequal FP32 values", int(count))
+            if count:
+                unequal[name] = int(count)
         err = relative_l2(got, expected)
         print(name, "max relative L2", float(err.max()))
         if not np.all(np.isfinite(err)) or err.max() > TOLERANCE:
             failed.append(name)
     if failed:
         raise ValueError(f"relative L2 exceeds 0.5% for {failed}")
+    if unequal:
+        raise ValueError(f"unequal FP32 values {unequal}")
 
 
 if __name__ == "__main__":

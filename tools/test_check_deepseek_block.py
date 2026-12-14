@@ -53,7 +53,7 @@ class DeepSeekReferenceTests(unittest.TestCase):
 
     def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
         reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
-                        tokens=check.TOKENS) for i in range(21)]
+                        tokens=check.TOKENS) for i in range(24)]
         for source in (2, 8, 14):
             for i in range(source, source + 6):
                 reports[i]["shared_attention"] = dict(source_layer=source, kv_rows=2, index_entries=4,
@@ -65,7 +65,18 @@ class DeepSeekReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "candidate ownership"):
             check.check_shared_reports(reports)
         reports[20]["candidate_blocks"] = [[0]] * 4
+        for i in range(21, 24):
+            reports[i]["shared_attention"] = dict(source_layer=20, kv_rows=4, index_entries=10,
+                                                   uploaded_bytes=0)
         check.check_shared_reports(reports)
+        reports[21]["shared_attention"]["uploaded_bytes"] = 1192
+        with self.assertRaisesRegex(ValueError, "block 21"):
+            check.check_shared_reports(reports)
+        reports[21]["shared_attention"]["uploaded_bytes"] = 0
+        reports[23]["candidate_blocks"] = [[0]] * 4
+        with self.assertRaisesRegex(ValueError, "candidate ownership"):
+            check.check_shared_reports(reports)
+        del reports[23]["candidate_blocks"]
         reports[4]["shared_attention"]["uploaded_bytes"] = 592
         with self.assertRaisesRegex(ValueError, "block 4"):
             check.check_shared_reports(reports)
@@ -79,18 +90,53 @@ class DeepSeekReferenceTests(unittest.TestCase):
             check.check_shared_reports(reports)
 
     def test_isolated_input_uses_the_correct_group(self):
-        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(20)]
-        for i in (2, 8, 14):
-            reports[i].update(compressed=[[i]], indices=[[0]])
-        for i in (2, 8, 14):
-            self.assertNotIn("shared", check.replay_input(reports, i))
-            for layer in range(i + 1, i + 6):
+        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(24)]
+        for source, stop in ((2, 8), (8, 14), (14, 20), (20, 24)):
+            reports[source].update(compressed=[[source]], indices=[[0]])
+            self.assertNotIn("shared", check.replay_input(reports, source))
+            for layer in range(source + 1, stop):
                 rows, ids = check.replay_input(reports, layer)["shared"]
-                self.assertEqual(rows.tolist(), [[i]])
+                self.assertEqual(rows.tolist(), [[source]])
                 self.assertEqual(ids, [[0]])
-        self.assertEqual(check.source_layer(20), 20)
         with self.assertRaises(ValueError):
-            check.source_layer(21)
+            check.source_layer(24)
+
+    def test_ordered_routing_rounds_normalization_before_scaling(self):
+        np = check.np
+        logits = np.array([[5.2559395, -1.5109043, -1.5234767, -1.4752216,
+                            -1.4949062, -1.5097584, -30.]], dtype=np.float32)
+        bias = np.zeros(7, dtype=np.float32)
+        with patch.object(check, "ORDERED", True):
+            ids, weights = check.route(logits, bias)
+            np.testing.assert_array_equal(ids, [[0, 3, 4, 5, 1, 2]])
+            self.assertEqual(weights.dtype, np.float32)
+            self.assertEqual(weights[0, 4], np.float32(0.14771654))
+            # Bias selects the winners but never contributes to their weights.
+            bias[0] = 100
+            np.testing.assert_array_equal(check.route(logits, bias)[1], weights)
+        self.assertEqual(check.route(logits, bias)[1][0, 4], np.float32(0.14771655))
+
+    def test_ordered_rms_normalizes_before_applying_weights(self):
+        np = check.np
+        x = np.array([[0.88671875, -0.036376953125, 1.5625, 1.6796875]], np.float32)
+        weight = np.array([1.90625, 3.921875, 2.21875, 0.84375], np.float32)
+        with patch.object(check, "ORDERED", True):
+            self.assertEqual(check.rms(x, weight)[0, 3], 1.1484375)
+        self.assertEqual(check.rms(x, weight)[0, 3], 1.15625)
+
+    def test_exact_rejects_one_ulp_inside_relative_tolerance(self):
+        np = check.np
+        fields = ("weights", "attention", "next_pre", "streams")
+        ref = {name: np.array([[0.1]], np.float32) for name in fields}
+        ref.update(tokens=[0], experts=[[1]])
+        actual = {name: [[0.1]] for name in fields}
+        actual.update(tokens=[0], experts=[[1]])
+        with redirect_stdout(StringIO()):
+            check.compare(actual, ref, exact=True)
+            actual["next_pre"] = [[float(np.nextafter(np.float32(0.1), np.float32(1)))]]
+            check.compare(actual, ref)
+            with self.assertRaisesRegex(ValueError, "unequal FP32 values.*next_pre"):
+                check.compare(actual, ref, exact=True)
 
     def test_drift_probes_vary_one_input_at_a_time(self):
         gpu = {"streams": 1, "next_pre": 2, "shared": 3}

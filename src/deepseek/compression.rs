@@ -419,6 +419,47 @@ mod tests {
 
     #[test]
     #[ignore = "Vulkan"]
+    fn deepseek_ratio_one_consumers_reuse_final_selections() -> Result<()> {
+        let dev = Device::new()?;
+        let n = TOPK + 1;
+        let mut cache = shared::Cache::new(&dev, n, shared::CANDIDATE_SOURCE)?;
+        let ids: Vec<u32> = (0..n as u32).collect();
+        let first = pack_latent(&mut [-6.; HEAD]);
+        let rest = pack_latent(&mut [3.; HEAD]);
+        // The last selection excludes only position zero. All candidates
+        // survive at this length, so attending to every candidate is wrong.
+        for pos in 0..n {
+            let row = if pos == 0 { &first } else { &rest };
+            let end = pos + 1;
+            cache.publish(&dev, pos, Some(row), &ids[end.saturating_sub(TOPK)..end])?;
+        }
+        let q = vec![0.; 64 * HEAD];
+        let snapshot = cache.uploaded_bytes();
+        for layer in 21..=23 {
+            let source = shared::source_for(layer)?.unwrap();
+            let cache = cache.for_consumer(source, n)?;
+            let kv = dev.local_window(&[0.; 64])?;
+            let local = layer as f32;
+            dev.gpu
+                .queue
+                .write_buffer(&kv, 0, bytemuck::cast_slice(&[local; HEAD]));
+            // Read in reverse order. The local row and the sink each
+            // contribute one unit to the denominator.
+            for (pos, expected) in [
+                (TOPK, (local + 3. * TOPK as f32) / (2 + TOPK) as f32),
+                (1, (local - 3.) / 4.),
+                (0, (local - 6.) / 3.),
+            ] {
+                let y = dev.attend(&q, &kv, 1, Some(cache.selection(pos)?))?;
+                assert!(y.iter().all(|&v| v == bf(expected)));
+            }
+            assert_eq!(cache.report(snapshot)?.uploaded_bytes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan"]
     fn deepseek_sparse_selection_and_tiled_softmax() -> Result<()> {
         // Only index 0 should be excluded. Every real index head has
         // a positive first coordinate and its own scalar weight.

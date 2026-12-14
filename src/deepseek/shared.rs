@@ -23,7 +23,9 @@ pub fn source_for(layer: usize) -> Result<Option<usize>> {
         2..=7 => Ok(Some(2)),
         8..=13 => Ok(Some(8)),
         14..=19 => Ok(Some(14)),
-        CANDIDATE_SOURCE => Ok(Some(CANDIDATE_SOURCE)),
+        // Blocks 21–23 have no indexer. They use the final positions
+        // from block 20. The first candidate-filtered refresh is at 24.
+        CANDIDATE_SOURCE..=23 => Ok(Some(CANDIDATE_SOURCE)),
         _ => anyhow::bail!("unsupported DeepSeek layer {layer}"),
     }
 }
@@ -218,13 +220,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_schedule_includes_candidate_selection() -> Result<()> {
+    fn source_schedule_includes_ratio_one_consumers() -> Result<()> {
         for (i, owner) in [None, None]
             .into_iter()
             .chain([Some(2); 6])
             .chain([Some(8); 6])
             .chain([Some(14); 6])
-            .chain([Some(20)])
+            .chain([Some(20); 4])
             .enumerate()
         {
             assert_eq!(source_for(i)?, owner);
