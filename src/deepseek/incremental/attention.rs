@@ -1,5 +1,5 @@
-//! A separate local window for every block and one compressed history per
-//! owner. Only the current query's position list is needed during decode.
+//! Each layer owns a local window. Only KV owners store compressed rows.
+//! Only the current query's position list is needed during decode.
 use super::super::{
     BLOCKS, WIDTH, WINDOW,
     compression::{self as c, HEAD, INDEX_HEAD, PairInput},
@@ -7,12 +7,13 @@ use super::super::{
     shared,
     weights::Weights,
 };
-use super::projection::{dense, packed};
+use super::{Compute, resident::History};
 use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Compressed {
+    resident: Option<History>,
     rows: Vec<Vec<f32>>,
     keys: Vec<Vec<f32>>,
     pending: Option<PairInput>,
@@ -21,12 +22,24 @@ struct Compressed {
 }
 
 impl Compressed {
-    fn append(&mut self, w: &Weights<'_>, x: &[f32], rope: &Rotary, pos: usize) -> Result<()> {
-        let values = dense(w, "attn.compressor.wkv.weight", x, HEAD)?;
+    fn len(&self) -> usize {
+        self.resident.as_ref().map_or(self.rows.len(), |h| h.len)
+    }
+
+    fn append(
+        &mut self,
+        compute: Compute<'_>,
+        target: Compute<'_>,
+        w: &Weights<'_>,
+        x: &[f32],
+        rope: &Rotary,
+        pos: usize,
+    ) -> Result<()> {
+        let values = compute.dense(w, "attn.compressor.wkv.weight", x, HEAD)?;
         let (values, first) = if shared::ratio(w.layer) == 2 {
             let pair = PairInput {
                 values,
-                logits: dense(w, "attn.compressor.wgate.weight", x, HEAD)?,
+                logits: compute.dense(w, "attn.compressor.wgate.weight", x, HEAD)?,
             };
             let Some(previous) = self.pending.take() else {
                 self.pending = Some(pair);
@@ -37,24 +50,31 @@ impl Compressed {
             (values.into_iter().map(bf).collect(), pos)
         };
         let mut latent = norm(&values, &w.norm("attn.compressor.norm.weight", HEAD)?);
-        let key: Vec<_> = dense(w, "attn.indexer.wk.weight", &latent, INDEX_HEAD)?
+        let key: Vec<_> = compute
+            .dense(w, "attn.indexer.wk.weight", &latent, INDEX_HEAD)?
             .into_iter()
             .map(bf)
             .collect();
         let mut key = norm(&key, &w.norm("attn.indexer.k_norm.weight", INDEX_HEAD)?);
         rope.rotate::<INDEX_HEAD>(&mut key, first, false);
         c::quantize_index(&mut key);
-        self.keys.push(key);
         rope.rotate::<HEAD>(&mut latent, first, false);
-        // Use the same FP4/E4M3 rounding as the GPU cache. Keep the decoded
-        // values on the CPU to avoid unpacking them again for every head.
-        c::pack_latent(&mut latent);
-        self.rows.push(latent);
+        let packed = c::pack_latent(&mut latent);
+        if let Some(dev) = target.0 {
+            if self.resident.is_none() {
+                self.resident = Some(History::new(dev, w.layer)?);
+            }
+            self.resident.as_mut().unwrap().push(dev, &packed, &key)?;
+        } else {
+            self.keys.push(key);
+            self.rows.push(latent);
+        }
         Ok(())
     }
 
     fn select(
         &mut self,
+        compute: Compute<'_>,
         w: &Weights<'_>,
         x: &[f32],
         query: &[f32],
@@ -62,29 +82,32 @@ impl Compressed {
         pos: usize,
     ) -> Result<()> {
         // The sorted top-k is the entire prefix until the 513th row.
-        if self.keys.len() <= c::TOPK {
-            self.selected = (0..self.keys.len() as u32).collect();
+        if self.len() <= c::TOPK {
+            self.selected = (0..self.len() as u32).collect();
             return Ok(());
         }
-        let mut q = packed(w, "attn.indexer.wq_b", query, 32 * INDEX_HEAD, 1, false)?;
+        let mut q = compute.packed(w, "attn.indexer.wq_b", query, 32 * INDEX_HEAD, 1, false)?;
         rope.rotate::<INDEX_HEAD>(&mut q, pos, false);
         c::quantize_index(&mut q);
-        let weights = dense(w, "attn.indexer.weights_proj.weight", x, 32)?;
-        let scores: Vec<_> = self
-            .keys
-            .iter()
-            .map(|k| {
-                let s = q
-                    .chunks_exact(INDEX_HEAD)
-                    .zip(&weights)
-                    .map(|(head, &weight)| {
-                        let product = head.iter().zip(k).map(|(&a, &b)| a * b).sum::<f32>();
-                        bf(bf(product).max(0.) * (bf(weight) / 64.))
-                    })
-                    .sum::<f32>();
-                bf(s)
-            })
-            .collect();
+        let weights = compute.dense(w, "attn.indexer.weights_proj.weight", x, 32)?;
+        let scores: Vec<_> = if let (Some(dev), Some(history)) = (compute.0, &self.resident) {
+            history.scores(dev, q, &weights)?
+        } else {
+            self.keys
+                .iter()
+                .map(|k| {
+                    let s = q
+                        .chunks_exact(INDEX_HEAD)
+                        .zip(&weights)
+                        .map(|(head, &weight)| {
+                            let product = head.iter().zip(k).map(|(&a, &b)| a * b).sum::<f32>();
+                            bf(bf(product).max(0.) * (bf(weight) / 64.))
+                        })
+                        .sum::<f32>();
+                    bf(s)
+                })
+                .collect()
+        };
         self.selected = if w.layer > shared::CANDIDATE_SOURCE {
             c::select_candidates(&scores, &self.candidates)?
         } else {
@@ -100,6 +123,7 @@ impl Compressed {
 #[derive(Default)]
 struct Layer {
     seen: usize,
+    ring: Option<wgpu::Buffer>,
     window: VecDeque<Vec<f32>>,
     compressed: Compressed,
 }
@@ -125,11 +149,13 @@ impl Cache {
     // values required by future positions, without evaluating old queries.
     pub(super) fn append(
         &mut self,
+        target: Compute<'_>,
         w: &Weights<'_>,
         embedding: &[f32],
         pos: usize,
         restore: bool,
     ) -> Result<Vec<f32>> {
+        let compute = if restore { Compute::CPU } else { target };
         let owner = shared::source_for(w.layer)?;
         let rope = Rotary::new(owner.is_some());
         let state = &mut self.0[w.layer];
@@ -141,49 +167,78 @@ impl Cache {
         let x = norm(embedding, &w.norm("attn_norm.weight", WIDTH)?);
         let mut input = x.clone();
         quantize(&mut input);
-        let kv = packed(w, "attn.wkv", &input, HEAD, 1, false)?;
+        let kv = compute.packed(w, "attn.wkv", &input, HEAD, 1, false)?;
         let mut kv = norm(&kv, &w.norm("attn.kv_norm.weight", HEAD)?);
         rope.rotate::<HEAD>(&mut kv, pos, false);
         quantize(&mut kv);
-        state.push(kv);
+        if let Some(dev) = target.0 {
+            if state.ring.is_none() {
+                state.ring = Some(dev.local_window(&w.floats("attn.attn_sink", 64)?)?);
+            }
+            dev.gpu.queue.write_buffer(
+                state.ring.as_ref().unwrap(),
+                ((pos % WINDOW) * HEAD * 4) as u64,
+                bytemuck::cast_slice(&kv),
+            );
+            state.seen += 1;
+        } else {
+            state.push(kv);
+        }
         if owner == Some(w.layer) {
-            state.compressed.append(w, &x, &rope, pos)?;
+            state
+                .compressed
+                .append(compute, target, w, &x, &rope, pos)?;
         }
         if restore {
             return Ok(Vec::new());
         }
 
-        let latent = packed(w, "attn.wq_a", &input, 1280, 1, false)?;
+        let latent = compute.packed(w, "attn.wq_a", &input, 1280, 1, false)?;
         let mut latent = norm(&latent, &w.norm("attn.q_norm.weight", 1280)?);
         quantize(&mut latent);
-        let mut q = packed(w, "attn.wq_b", &latent, 64 * HEAD, 1, false)?;
+        let mut q = compute.packed(w, "attn.wq_b", &latent, 64 * HEAD, 1, false)?;
         rope.rotate::<HEAD>(&mut q, pos, false);
         if let Some(source) = owner {
             let history = &mut self.0[source].compressed;
             ensure!(
-                history.rows.len() == (pos + 1) / shared::ratio(source),
+                history.len() == (pos + 1) / shared::ratio(source),
                 "incomplete compressed prefix"
             );
             if shared::index_for(w.layer)? == Some(w.layer) {
-                history.select(w, &x, &latent, &rope, pos)?;
+                history.select(compute, w, &x, &latent, &rope, pos)?;
+                if let (Some(dev), Some(resident)) = (compute.0, &mut history.resident) {
+                    resident.publish(dev, &history.selected)?;
+                }
             }
         }
-        let mut rows: Vec<_> = self.0[w.layer].window.iter().map(Vec::as_slice).collect();
-        if let Some(source) = owner {
-            let history = &self.0[source].compressed;
-            rows.extend(
-                history
-                    .selected
-                    .iter()
-                    .map(|&i| history.rows[i as usize].as_slice()),
-            );
-        }
-        let mut values = attend(&q, &rows, &w.floats("attn.attn_sink", 64)?);
+        let mut values = if let Some(dev) = compute.0 {
+            let selection = owner
+                .and_then(|source| self.0[source].compressed.resident.as_ref())
+                .map(History::selection);
+            dev.attend(
+                &q,
+                self.0[w.layer].ring.as_ref().unwrap(),
+                pos + 1,
+                selection,
+            )?
+        } else {
+            let mut rows: Vec<_> = self.0[w.layer].window.iter().map(Vec::as_slice).collect();
+            if let Some(source) = owner {
+                let history = &self.0[source].compressed;
+                rows.extend(
+                    history
+                        .selected
+                        .iter()
+                        .map(|&i| history.rows[i as usize].as_slice()),
+                );
+            }
+            attend(&q, &rows, &w.floats("attn.attn_sink", 64)?)
+        };
         rope.rotate::<HEAD>(&mut values, pos, true);
         quantize(&mut values);
-        let mut grouped = packed(w, "attn.wo_a", &values, 8192, 8, false)?;
+        let mut grouped = compute.packed(w, "attn.wo_a", &values, 8192, 8, false)?;
         quantize(&mut grouped);
-        packed(w, "attn.wo_b", &grouped, WIDTH, 1, false)
+        compute.packed(w, "attn.wo_b", &grouped, WIDTH, 1, false)
     }
 }
 

@@ -32,6 +32,35 @@ class DeepSeekReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid greedy"):
             check.decode_inputs(trace)
 
+    def test_decoder_comparison_checks_every_layer_and_nonwinning_logits(self):
+        def trace():
+            layer = dict(experts=list(range(6)), weights=[0.25] * 6, attention=[0.] * 5120,
+                         streams=[0.] * 20480, next_pre=[0.] * 4)
+            step = dict(tokens=[10], next_token=0, model=check.REPO, revision=check.REVISION,
+                        layers=[layer], logits=[1.] + [0.] * 129279)
+            return dict(tokens=[10], generated=[0], steps=[step])
+
+        gpu, cpu = trace(), trace()
+        gpu["wgpu"] = dict(adapter="test", dispatches=5)
+        step = gpu["steps"][0]
+        with patch.object(check, "LAYERS", 1), redirect_stdout(StringIO()):
+            check.compare_decoders(gpu, cpu)
+            for field in step["layers"][0]:
+                row = step["layers"][0][field]
+                saved = row[-1]
+                row[-1] = 30
+                with self.assertRaisesRegex(ValueError, field):
+                    check.compare_decoders(gpu, cpu)
+                row[-1] = saved
+            step["logits"][-1] = 1e-8
+            with self.assertRaisesRegex(ValueError, "vocabulary"):
+                check.compare_decoders(gpu, cpu)
+            step["layers"] = []
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                check.compare_decoders(gpu, cpu)
+            with self.assertRaisesRegex(ValueError, "CPU reference"):
+                check.compare_decoders(gpu, gpu)
+
     def test_extension_rows_preserve_previous_hashes(self):
         np = check.np
         vocab = np.arange(129280, dtype=np.int64) % 99092

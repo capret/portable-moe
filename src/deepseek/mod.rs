@@ -1,18 +1,18 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
 //! layers, shared compressed KV and independent index refreshes.
 mod compression;
-mod cpu;
 mod device;
 mod engram;
 mod head;
+mod incremental;
 mod math;
 mod shared;
 mod weights;
 
 use anyhow::{Context, Result, ensure};
-pub use cpu::{Generation, Prompt, decode};
 use device::{Device, Matrix};
 pub use head::{Prediction, predict_from_trace};
+pub use incremental::{Generation, Prompt, decode, decode_wgpu};
 use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
 use safetensors::Dtype;
 use serde::Serialize;
@@ -141,7 +141,7 @@ impl<'a> Attention<'a> {
             }
             History::Consumer(cache) => Some(cache.selection(pos)?),
         };
-        let mut value = dev.attend(&q, &self.window, (pos + 1).min(WINDOW), selection)?;
+        let mut value = dev.attend(&q, &self.window, pos + 1, selection)?;
         self.rope.rotate::<512>(&mut value, pos, true);
         quantize(&mut value);
         // Eight groups each project 4096 values to 1024 channels.

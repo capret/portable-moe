@@ -545,14 +545,14 @@ def compare_head(actual, expected, *, exact, tokens=TOKENS):
         raise ValueError("vocabulary score mismatch")
 
 
-def decode_inputs(trace):
+def decode_inputs(trace, prompt=TOKENS):
     """Use the emitted IDs as inputs, then check every greedy choice independently."""
     generated = trace["generated"]
-    if (trace["tokens"] != list(TOKENS) or not generated or len(generated) != len(trace["steps"])
+    if (trace["tokens"] != list(prompt) or not generated or len(generated) != len(trace["steps"])
             or any(type(t) is not int or not 0 <= t < 129280 for t in generated)
             or 1 in generated[:-1]):
         raise ValueError("invalid greedy sequence")
-    tokens = list(TOKENS)
+    tokens = list(prompt)
     for i, (token, step) in enumerate(zip(generated, trace["steps"])):
         if step["tokens"] != tokens or step["next_token"] != token:
             raise ValueError(f"invalid token feedback at step {i}")
@@ -573,6 +573,43 @@ def compare_decode_layer(trace, layer, ref, exact):
         row = {k: [got[k]] for k in fields}
         row["tokens"] = expected["tokens"] = [ref["tokens"][pos]]
         compare(row, expected, exact=exact)
+
+
+def compare_decoders(trace, cpu):
+    """Match every recorded field without loading weights or opening a device."""
+    report = trace.get("wgpu", {})
+    if ("wgpu" in cpu or not report.get("adapter") or report.get("dispatches", 0) <= 0):
+        raise ValueError("expected a wgpu trace and a CPU reference")
+    prompt = cpu["tokens"]
+    if not prompt or any(type(t) is not int or not 0 <= t < 129280 for t in prompt):
+        raise ValueError("invalid CPU prompt")
+    decode_inputs(cpu, prompt)
+    decode_inputs(trace, prompt)
+    if trace["generated"] != cpu["generated"]:
+        raise ValueError("different greedy sequences")
+    fields = {"experts": 6, "weights": 6, "attention": 5120, "streams": 20480, "next_pre": 4}
+    blocks = 0
+    for i, (got, expected) in enumerate(zip(trace["steps"], cpu["steps"])):
+        if (expected["model"] != REPO or expected["revision"] != REVISION
+                or len(got["layers"]) != len(expected["layers"])):
+            raise ValueError(f"checkpoint or block coverage mismatch at step {i}")
+        logits = np.asarray(expected["logits"], dtype=np.float32)
+        if logits.shape != (129280,):
+            raise ValueError("invalid CPU vocabulary shape")
+        compare_head(got, logits, exact=True, tokens=expected["tokens"])
+        for layer, (a, b) in enumerate(zip(got["layers"], expected["layers"])):
+            for field, length in fields.items():
+                values = a[field], b[field]
+                if field == "experts":
+                    if any(len(set(ids)) != 6 or any(type(t) is not int or not 0 <= t < 384
+                                                     for t in ids) for ids in values):
+                        raise ValueError("invalid expert IDs")
+                left, right = (np.asarray(row, dtype=np.float32) for row in values)
+                if (left.shape != (length,) or not np.isfinite(left).all()
+                        or not np.array_equal(left, right)):
+                    raise ValueError(f"step {i}, block {layer}, {field} mismatch")
+            blocks += 1
+    print(report["adapter"], "matched CPU on", blocks, "blocks and", len(cpu["steps"]), "predictions")
 
 
 def check_decode(directory, trace, exact):
@@ -598,6 +635,8 @@ def main():
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
     parser.add_argument("--decode", type=Path, help="check deepseek-decode --output against a full causal pass")
+    parser.add_argument("--cpu-reference", type=Path,
+                        help="compare --decode wgpu output exactly to a Rust CPU trace, without weights")
     parser.add_argument("--head", type=Path, help="also check JSON from deepseek-head --output")
     parser.add_argument("--layers", type=int, choices=range(1, LAYERS + 1), default=LAYERS)
     mode = parser.add_mutually_exclusive_group()
@@ -624,11 +663,19 @@ def main():
     WIDE_QK = args.wide_qk
     if WIDE_QK:
         print("Attention QK reduction in FP64")
+    if args.cpu_reference and not args.decode:
+        parser.error("--cpu-reference requires --decode")
     if args.decode:
         if (args.output or args.head or args.layers != LAYERS or args.routes_only or args.from_block
                 or args.isolate or args.compare_references or args.diagnose or args.fp32 or args.pairwise_fp32):
             parser.error("--decode requires a complete wide CPU comparison")
-        check_decode(args.dir, json.loads(args.decode.read_text()), args.exact)
+        trace = json.loads(args.decode.read_text())
+        if args.cpu_reference:
+            if args.ordered or args.wide_qk:
+                parser.error("--ordered and --wide-qk apply only to the NumPy reference")
+            compare_decoders(trace, json.loads(args.cpu_reference.read_text()))
+        else:
+            check_decode(args.dir, trace, args.exact)
         return
     if args.exact and not args.output:
         parser.error("--exact requires --output")

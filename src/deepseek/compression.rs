@@ -696,8 +696,8 @@ mod tests {
         for row in queries.chunks_exact_mut(HEAD) {
             row[0] = (HEAD as f32).sqrt();
         }
-        // The third tile raises the peak from 1 to 3. Prior numerator
-        // and denominator must be rescaled, counting the sink only once.
+        // The peak is in the third tile. Use it for earlier rows too,
+        // counting the sink only once.
         let out = dev.attend(&queries, &kv, WINDOW, Some(history.selection(2 * n - 1)?))?;
         let old = WINDOW as f32 * (-2f32).exp();
         let expected = bf((old + 3. * TOPK as f32) / (old + TOPK as f32 + (-3f32).exp()));

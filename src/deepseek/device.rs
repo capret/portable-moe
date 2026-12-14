@@ -5,8 +5,12 @@ use crate::gpu::{
     buffer::{binding, try_storage},
 };
 use anyhow::{Result, ensure};
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 use wgpu::*;
+
+// A projection chunk fits the fixed-point readback, even for five output
+// digits per logit. The largest upload is 10 MiB (1,024 BF16 head rows).
+pub(super) const CHUNK: usize = 1024;
 
 const MAX_VALUES: usize = 64 * 512;
 const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
@@ -14,6 +18,7 @@ const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
 pub struct Device {
     pub gpu: &'static Gpu,
     pub(super) dispatch_pause_ms: u16,
+    pub(super) dispatches: Cell<u64>,
     layout: BindGroupLayout,
     projection: ComputePipeline,
     fixed: ComputePipeline,
@@ -79,6 +84,7 @@ impl Device {
         Ok(Self {
             gpu,
             dispatch_pause_ms: 0,
+            dispatches: Cell::new(0),
             layout,
             projection: pipeline("project"),
             fixed: pipeline("project_fixed"),
@@ -196,6 +202,7 @@ impl Device {
         rx.recv()??;
         let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         self.readback.unmap();
+        self.dispatches.set(self.dispatches.get() + 1);
         ensure!(
             values.iter().all(|v| v.is_finite()),
             "nonfinite result in DeepSeek block"
@@ -248,7 +255,25 @@ impl Device {
         )
     }
 
-    // Only unscaled stream-mixing and routing matrices use this path.
+    pub fn project_bf16(&self, name: &str, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
+        let stride = 2 * x.len();
+        ensure!(
+            stride != 0 && !raw.is_empty() && raw.len().is_multiple_of(stride),
+            "invalid BF16 rows in {name}"
+        );
+        let mut output = Vec::with_capacity(raw.len() / stride);
+        for data in raw.chunks(CHUNK * stride) {
+            let matrix = self.matrix(name, [data.len() / stride, x.len()], 16, data, None)?;
+            output.extend(
+                self.project_control(&matrix, x)?
+                    .into_iter()
+                    .map(|v| v as f32),
+            );
+        }
+        Ok(output)
+    }
+
+    // Unscaled matrices can return a wide accumulator.
     // Reconstruct the signed integer before applying the shared exponent.
     pub fn project_control(&self, m: &Matrix, x: &[f32]) -> Result<Vec<f64>> {
         ensure!(
@@ -309,9 +334,10 @@ impl Device {
         &self,
         q: &[f32],
         kv: &Buffer,
-        count: usize,
+        seen: usize,
         selection: Option<super::shared::Selection<'_>>,
     ) -> Result<Vec<f32>> {
+        let (count, first) = window_layout(seen);
         let (shared, compressed, offset) =
             selection.map_or((&self.empty, 0, 0), |s| (s.buffer, s.count, s.offset_words));
         ensure!(
@@ -326,7 +352,7 @@ impl Device {
             &self.window,
             q,
             [kv, shared],
-            [count as u32, compressed, offset, 0],
+            [count as u32, compressed, offset, first as u32],
             [64, MAX_VALUES],
         )
     }
@@ -350,5 +376,41 @@ impl Device {
             "invalid DeepSeek routing weights"
         );
         Ok((ids, weights))
+    }
+}
+
+fn window_layout(seen: usize) -> (usize, usize) {
+    let count = seen.min(super::WINDOW);
+    (count, (seen - count) % super::WINDOW)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::naga;
+
+    #[test]
+    fn shader_is_valid_without_an_adapter() {
+        let source = include_str!("block.wgsl");
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+
+    #[test]
+    fn logical_rows_follow_the_cpu_window_after_wrap() {
+        use crate::deepseek::{MAX_REPLAY, WINDOW};
+        let mut slots = [0; WINDOW];
+        for pos in 0..MAX_REPLAY {
+            slots[pos % WINDOW] = pos;
+            let (count, first) = window_layout(pos + 1);
+            let actual = (0..count).map(|i| slots[(i + first) % WINDOW]);
+            assert!(actual.eq((pos + 1).saturating_sub(WINDOW)..=pos));
+        }
     }
 }

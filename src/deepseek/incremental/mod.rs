@@ -1,15 +1,17 @@
-//! Incremental CPU decoding for validating the portable kernels. Only one
-//! block and one routed expert need to be mapped at a time. The decoder
-//! has no device handle, network access or dependency on a GPU runtime.
+//! Token-major decoding with a CPU reference and an optional wgpu device.
+//! Both paths map one block and one routed expert at a time.
 mod attention;
 mod projection;
+mod resident;
 use super::{
-    BLOCKS, MAX_REPLAY, WIDTH, engram, head,
+    BLOCKS, MAX_REPLAY, WIDTH,
+    device::Device,
+    engram, head,
     math::{self, bf, collapse, norm, quantize},
     weights::{self, Source, Weights},
 };
 use anyhow::{Context, Result, ensure};
-use projection::{dense, packed};
+use projection::Compute;
 use serde::Serialize;
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -25,6 +27,15 @@ pub struct Generation {
     pub tokens: Vec<u32>,
     pub generated: Vec<u32>,
     steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wgpu: Option<DeviceReport>,
+}
+
+#[derive(Serialize)]
+pub struct DeviceReport {
+    pub adapter: String,
+    pub dispatch_pause_ms: u16,
+    pub dispatches: u64,
 }
 
 #[derive(Serialize)]
@@ -63,7 +74,13 @@ fn embedding(
 
 // An extension contains only hashed rows. The projection and scales
 // stay in the base fixture. Full shards use the original table directly.
-fn apply_engram(root: &Path, source: &Source, streams: &[f32], tokens: &[u32]) -> Result<Vec<f32>> {
+fn apply_engram(
+    compute: Compute<'_>,
+    root: &Path,
+    source: &Source,
+    streams: &[f32],
+    tokens: &[u32],
+) -> Result<Vec<f32>> {
     let Some(table) = source.engram()? else {
         return Ok(streams.to_vec());
     };
@@ -80,7 +97,7 @@ fn apply_engram(root: &Path, source: &Source, streams: &[f32], tokens: &[u32]) -
     } else {
         engram::gather(&table, rows)?
     };
-    let projection = packed(&table, "engram.wkv", &input, 5 * WIDTH, 1, false)?;
+    let projection = compute.packed(&table, "engram.wkv", &input, 5 * WIDTH, 1, false)?;
     engram::combine(
         streams,
         &table.engram_weights()?,
@@ -103,13 +120,19 @@ fn route(logits: &[f32], bias: &[f32]) -> Result<([usize; 6], [f32; 6])> {
     Ok((selected, math::routing_weights(selected.map(|i| scores[i]))))
 }
 
-fn expert(w: &Weights<'_>, id: Option<usize>, x: &[f32], weight: f32) -> Result<Vec<f32>> {
+fn expert(
+    compute: Compute<'_>,
+    w: &Weights<'_>,
+    id: Option<usize>,
+    x: &[f32],
+    weight: f32,
+) -> Result<Vec<f32>> {
     let name = id.map_or_else(
         || "ffn.shared_experts".to_owned(),
         |id| format!("ffn.experts.{id}"),
     );
     let project = |part: &str, x: &[f32], rows| {
-        packed(w, &format!("{name}.{part}"), x, rows, 1, id.is_some())
+        compute.packed(w, &format!("{name}.{part}"), x, rows, 1, id.is_some())
     };
     let mut gate = project("w1", x, 2304)?;
     let up = project("w3", x, 2304)?;
@@ -118,6 +141,7 @@ fn expert(w: &Weights<'_>, id: Option<usize>, x: &[f32], weight: f32) -> Result<
 }
 
 fn feed_forward(
+    compute: Compute<'_>,
     root: &Path,
     source: &Source,
     w: &Weights<'_>,
@@ -133,15 +157,21 @@ fn feed_forward(
             let path = root.join(format!("expert-{}-{id}.safetensors", w.layer));
             let bytes = weights::open(&path)
                 .with_context(|| format!("missing routed expert {id} in block {}", w.layer))?;
-            expert(&Weights::read(&bytes, true, w.layer)?, Some(id), x, weight)?
+            expert(
+                compute,
+                &Weights::read(&bytes, true, w.layer)?,
+                Some(id),
+                x,
+                weight,
+            )?
         } else {
-            expert(w, Some(id), x, weight)?
+            expert(compute, w, Some(id), x, weight)?
         };
         for (acc, v) in sum.iter_mut().zip(values) {
             *acc += v;
         }
     }
-    for (acc, v) in sum.iter_mut().zip(expert(w, None, x, 1.)?) {
+    for (acc, v) in sum.iter_mut().zip(expert(compute, w, None, x, 1.)?) {
         *acc = bf(*acc + v);
     }
     Ok(sum)
@@ -149,6 +179,7 @@ fn feed_forward(
 
 struct Decoder<'a> {
     root: &'a Path,
+    compute: Compute<'a>,
     cache: attention::Cache,
     tokens: Vec<u32>,
 }
@@ -161,17 +192,22 @@ impl Decoder<'_> {
             let w = source.weights()?;
             for (pos, &token) in tokens.iter().enumerate() {
                 let x = embedding(self.root, &source, &w, token, pos)?;
-                self.cache.append(&w, &x, pos, true)?;
+                self.cache.append(self.compute, &w, &x, pos, true)?;
             }
         }
         let layer = previous.header.layer + 1;
         let source = Source::open_at(self.root, layer)?;
         let w = source.weights()?;
         for pos in 0..tokens.len() {
-            let residual =
-                apply_engram(self.root, &source, &previous.streams[pos], &tokens[..=pos])?;
+            let residual = apply_engram(
+                Compute::CPU,
+                self.root,
+                &source,
+                &previous.streams[pos],
+                &tokens[..=pos],
+            )?;
             let x = collapse(&residual, previous.next_pre[pos]);
-            self.cache.append(&w, &x, pos, true)?;
+            self.cache.append(self.compute, &w, &x, pos, true)?;
         }
         Ok(())
     }
@@ -183,21 +219,25 @@ impl Decoder<'_> {
         let residual = if layer == 0 {
             embedding(self.root, &source, &w, self.tokens[pos], pos)?.repeat(4)
         } else {
-            apply_engram(self.root, &source, streams, &self.tokens)?
+            apply_engram(self.compute, self.root, &source, streams, &self.tokens)?
         };
         let input = collapse(&residual, pre);
-        let a = projection::mixing(&w, "attn", &residual)?;
-        let attention = self.cache.append(&w, &input, pos, false)?;
+        let a = self.compute.mixing(&w, "attn", &residual)?;
+        let attention = self.cache.append(self.compute, &w, &input, pos, false)?;
         let residual = a.expand(&residual, &attention);
-        let f = projection::mixing(&w, "ffn", &residual)?;
+        let f = self.compute.mixing(&w, "ffn", &residual)?;
         let mut x = norm(
             &collapse(&residual, a.pre),
             &w.norm("ffn_norm.weight", WIDTH)?,
         );
-        let logits = dense(&w, "ffn.gate.weight", &x, 384)?;
-        let (experts, weights) = route(&logits, &w.floats("ffn.gate.bias", 384)?)?;
+        let logits = self.compute.dense(&w, "ffn.gate.weight", &x, 384)?;
+        let (experts, weights) = if let Some(dev) = self.compute.0 {
+            dev.route(&logits, &w.vector(dev, "ffn.gate.bias", 384)?)?
+        } else {
+            route(&logits, &w.floats("ffn.gate.bias", 384)?)?
+        };
         quantize(&mut x);
-        let y = feed_forward(self.root, &source, &w, &x, experts, weights)?;
+        let y = feed_forward(self.compute, self.root, &source, &w, &x, experts, weights)?;
         let streams = f.expand(&residual, &y);
         ensure!(
             streams.iter().chain(&f.pre).all(|v| v.is_finite()),
@@ -238,7 +278,13 @@ impl Decoder<'_> {
 
     fn step(&mut self, token: u32, capture: bool) -> Result<Step> {
         let (streams, pre, layers) = self.append(token, capture)?;
-        let prediction = head::predict(self.root, self.tokens.clone(), &streams, pre)?;
+        let prediction = head::predict(
+            self.root,
+            self.compute.0,
+            self.tokens.clone(),
+            &streams,
+            pre,
+        )?;
         Ok(Step { prediction, layers })
     }
 }
@@ -254,7 +300,33 @@ fn check_length(tokens: usize, limit: usize) -> Result<()> {
 /// A fresh decoder owns all attention state. The optional diagnostic trace
 /// captures only newly evaluated prediction steps, never the full prefix.
 pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> Result<Generation> {
+    generate(root, prompt, limit, capture, Compute::CPU)
+}
+
+/// Run the same greedy loop with device projections, attention and routing.
+/// Replay restores KV on the CPU. Both the initial and subsequent logits
+/// use the device, even when the caller requests just one prediction.
+pub fn decode_wgpu(
+    root: &Path,
+    prompt: Prompt<'_>,
+    limit: usize,
+    capture: bool,
+    dispatch_pause_ms: u16,
+) -> Result<Generation> {
+    let mut dev = Device::new()?;
+    dev.dispatch_pause_ms = dispatch_pause_ms;
+    generate(root, prompt, limit, capture, Compute(Some(&dev)))
+}
+
+fn generate(
+    root: &Path,
+    prompt: Prompt<'_>,
+    limit: usize,
+    capture: bool,
+    compute: Compute<'_>,
+) -> Result<Generation> {
     let mut decoder = Decoder {
+        compute,
         root,
         cache: attention::Cache::new(),
         tokens: Vec::new(),
@@ -265,11 +337,12 @@ pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> R
             let trace = BufReader::new(File::open(path)?);
             let prediction = if limit == 1 {
                 // No subsequent query will consume the cache.
-                head::predict_from_trace(root, trace)?
+                head::read_and_predict(root, trace, compute.0, None)?
             } else {
                 head::read_and_predict(
                     root,
                     trace,
+                    compute.0,
                     Some(&mut |block| {
                         check_length(block.header.tokens.len(), limit)?;
                         decoder.restore(block)
@@ -295,6 +368,7 @@ pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> R
         tokens: decoder.tokens.clone(),
         generated: Vec::new(),
         steps: Vec::new(),
+        wgpu: None,
     };
     loop {
         let token = step.prediction.next_token as u32;
@@ -303,6 +377,11 @@ pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> R
             result.steps.push(step);
         }
         if token == EOS || result.generated.len() == limit {
+            result.wgpu = compute.0.map(|dev| DeviceReport {
+                adapter: dev.gpu.name().into(),
+                dispatch_pause_ms: dev.dispatch_pause_ms,
+                dispatches: dev.dispatches.get(),
+            });
             return Ok(result);
         }
         step = decoder.step(token, capture)?;

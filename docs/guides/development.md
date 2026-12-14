@@ -51,7 +51,7 @@ fn two_token_example() -> Result<TokenTensor> {
 | `src/expert.rs` | Projection shape validation and independent FP64 reference |
 | `src/gpu/mod.rs` | Vulkan device selection and the public Burn expert layer |
 | `src/gpu/buffer.rs` | Shared storage allocation and bind group helpers for native models |
-| `src/deepseek/` | [DeepSeek block checks](deepseek.md), Safetensors loader, Engram hashing and packed WGSL projections |
+| `src/deepseek/` | [DeepSeek block checks and incremental decoding](deepseek.md), CPU reference, Safetensors loader, Engram hashing and packed WGSL projections |
 | `src/gpu/linear.rs` | Weight residency, Burn tensor layout and CubeCL dispatch |
 | `src/gpu/kernel.rs` | Packed dot products and portable workgroup reductions |
 | `src/models.rs` | Model identity, tokenizer compatibility and supported geometry |

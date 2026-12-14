@@ -7,7 +7,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 | Basalt entry | Native text generation | Architecture or remaining work |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | Planned | Larger Qwen4-style sparse attention, 512 experts and top-10 routing |
-| DeepSeek-V4.1-Flash | In development | [All 40 text blocks](deepseek.md) pass a four-token checkpoint replay with both Engram tables, shared compressed KV and independent index refreshes. The CPU decoder generates two tokens from IDs or a saved trace |
+| DeepSeek-V4.1-Flash | In development | [All 40 text blocks](deepseek.md) pass a four-token checkpoint replay with both Engram tables, shared compressed KV and independent index refreshes. [Incremental wgpu decoding](deepseek.md#incremental-results) matched both CPU predictions and all 40 new block outputs from a saved trace |
 | Qwen3.8-27B | [CLI](native.md#qwen38-27b) | 64 dense blocks, gated DeltaNet and causal attention |
 | Qwen4-35B-A3B | [CLI and console](native.md#native-qwen4-generation) | Sparse attention, per-layer embeddings, hyper-connections and optional DFlash 2 |
 | Qwen3.6-35B-A3B | [CLI and console](native.md#qwen35-and-qwen36) | Gated DeltaNet, full attention and mixed K-quant experts |
@@ -21,7 +21,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 
 ## Staging the remaining work
 
-1. **DeepSeek-V4.1-Flash.** Validate more prompts against the upstream model and port incremental decoding to wgpu with the CPU loop as a reference.
+1. **DeepSeek-V4.1-Flash.** Verify wgpu prefill and longer feedback loops against the CPU decoder. Compare additional prompts with the upstream model.
 2. **Dense and sliding-window attention.** Start with Gemma 4 12B. Validate its tokenizer, normalization, attention pattern and output logits before extending to 31B and 26B A4B.
 3. **Variable MoE geometry.** Generalize layer counts, expert counts, router selection and physical state ownership for Qwen3.8-Flash-Next and Inkling 2 Mini.
 4. **Compressed and latent attention.** Introduce the distinct attention and indexing kernels needed by Hy4, ERNIE and GLM. Validate each family separately.

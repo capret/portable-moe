@@ -193,11 +193,11 @@ fn score_index(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_ind
     }
     partial[head] = bf(max(0.,bf(sum))*x[4096u+head]);
     workgroupBarrier();
-    for (var i=16u; i>0u; i>>=1u) {
-        if (head<i) { partial[head] += partial[head+i]; }
-        workgroupBarrier();
+    if (head==0u) {
+        var total = 0.;
+        for (var i=0u; i<32u; i++) { total += partial[i]; }
+        out[group.x] = bf(total);
     }
-    if (head==0u) { out[group.x] = bf(partial[0]); }
 }
 
 // weights holds the current layer's local ring and 64 sinks.
@@ -207,7 +207,8 @@ const SINK_BASE = 128u * 512u;
 // Four adjacent values come from one FP4 word and one E4M3 scale.
 fn kv4(row:u32, d:u32) -> vec4f {
     if (row < op.x) {
-        let i = row*512u+d;
+        // op.w points at the oldest local row after a wrap.
+        let i = ((row+op.w)%128u)*512u+d;
         return bitcast<vec4f>(vec4u(weights[i],weights[i+1u],weights[i+2u],weights[i+3u]));
     }
     let id = aux[op.z + (row-op.x)];
@@ -288,43 +289,44 @@ fn attention_exp(x:f32) -> f32 {
     return ldexp(bitcast<f32>(bits + change), i32(n) >> 4u);
 }
 
-// Online softmax over 64-row tiles. Keep the running denominator in
-// FP32, rounding only the value-product numerators to BF16. The sink
-// joins the denominator once, after all local and compressed rows.
+// The CPU uses one peak for all 128 local and up to 512 selected
+// compressed rows. Keep their scores so a later tile cannot force a
+// rescale of already rounded BF16 probabilities.
+var<workgroup> scores:array<f32,640>;
 var<workgroup> probs:array<f32,64>;
 @compute @workgroup_size(128)
 fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
     let base = group.x*512u;
     let count = op.x + op.y;
-    var peak = -1.e30;
+    var local_peak = -1.e30;
+    for (var i=lane; i<count; i+=128u) {
+        let score = score_qk(base, i) * 0.04419417382415922; // 1/sqrt(512)
+        scores[i] = score;
+        local_peak = max(local_peak, score);
+    }
+    partial[lane] = local_peak;
+    workgroupBarrier();
+    for (var i=64u; i>0u; i>>=1u) {
+        if (lane<i) { partial[lane]=max(partial[lane],partial[lane+i]); }
+        workgroupBarrier();
+    }
+    let peak = partial[0];
+    workgroupBarrier();
     var denom = 0.;
     var values = vec4f(0.);
     for (var tile=0u; tile<count; tile+=64u) {
         let n = min(count-tile,64u);
-        var score = -1.e30;
-        if (lane<n) {
-            score = score_qk(base, tile+lane) * 0.04419417382415922; // 1/sqrt(512)
-        }
-        partial[lane] = score;
-        workgroupBarrier();
-        for (var i=32u; i>0u; i>>=1u) {
-            if (lane<i) { partial[lane]=max(partial[lane],partial[lane+i]); }
-            workgroupBarrier();
-        }
-        let next = max(peak,partial[0]);
-        let rescale = attention_exp(peak-next);
-        peak = next;
-        workgroupBarrier();
-        let w = select(0.,attention_exp(score-peak),lane<n);
+        var w = 0.;
+        if (lane<n) { w = attention_exp(scores[tile+lane]-peak); }
         if (lane<64u) { probs[lane]=bf(w); }
         partial[lane] = w;
         workgroupBarrier();
-        for (var i=32u; i>0u; i>>=1u) {
-            if (lane<i) { partial[lane]+=partial[lane+i]; }
+        // Adjacent pairs and a zero-padded tail match tile_sum on CPU.
+        for (var step=1u; step<64u; step*=2u) {
+            if (lane<64u && lane%(2u*step)==0u) { partial[lane]+=partial[lane+step]; }
             workgroupBarrier();
         }
-        denom = denom * rescale + partial[0];
-        values *= rescale;
+        denom += partial[0];
         for (var j=0u; j<n; j++) {
             values += probs[j] * kv4(tile+j,lane*4u);
         }

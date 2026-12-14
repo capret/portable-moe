@@ -1,6 +1,6 @@
-//! Last-position CPU check of the text head. The original BF16 matrix
-//! stays memory mapped. No adapter or GPU cache is needed to read a trace.
-use super::{BLOCKS, MAX_REPLAY, WIDTH, math, weights};
+//! Last-position text head. The CPU path reads the mapped BF16 matrix
+//! directly. The optional device sees only one chunk of rows at a time.
+use super::{BLOCKS, MAX_REPLAY, WIDTH, device::Device, math, weights};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
@@ -116,26 +116,32 @@ impl<'de> de::Visitor<'de> for Trace<'_> {
     }
 }
 
-fn project(matrix: &[u8], x: &[f32]) -> Result<(usize, Vec<f32>)> {
+fn project(dev: Option<&Device>, matrix: &[u8], x: &[f32]) -> Result<(usize, Vec<f32>)> {
     ensure!(
         !x.is_empty() && !matrix.is_empty() && matrix.len().is_multiple_of(x.len() * 2),
         "invalid vocabulary projection shape"
     );
     // BF16 inputs multiply exactly in FP32. Use a wide sum to compare
     // against the NumPy oracle independently of the host BLAS reduction.
-    let mut best = 0;
-    let mut logits = Vec::with_capacity(matrix.len() / (x.len() * 2));
-    for (i, row) in matrix.chunks_exact(x.len() * 2).enumerate() {
-        let score = row
-            .chunks_exact(2)
-            .zip(x)
-            .map(|(pair, &value)| {
-                let w = bf16::from_le_bytes([pair[0], pair[1]]).to_f32();
-                f64::from(w) * f64::from(value)
+    let logits = if let Some(dev) = dev {
+        dev.project_bf16("head.weight", matrix, x)?
+    } else {
+        matrix
+            .chunks_exact(x.len() * 2)
+            .map(|row| {
+                row.chunks_exact(2)
+                    .zip(x)
+                    .map(|(pair, &value)| {
+                        let w = bf16::from_le_bytes([pair[0], pair[1]]).to_f32();
+                        f64::from(w) * f64::from(value)
+                    })
+                    .sum::<f64>() as f32
             })
-            .sum::<f64>() as f32;
+            .collect()
+    };
+    let mut best = 0;
+    for (i, &score) in logits.iter().enumerate() {
         ensure!(score.is_finite(), "nonfinite logit at token {i}");
-        logits.push(score);
         if score > logits[best] {
             best = i;
         }
@@ -146,12 +152,13 @@ fn project(matrix: &[u8], x: &[f32]) -> Result<(usize, Vec<f32>)> {
 /// Compute greedy next-token scores from an existing full replay. As for
 /// the block weights, the original shard must stay immutable during use.
 pub fn predict_from_trace(root: &Path, trace: impl Read) -> Result<Prediction> {
-    read_and_predict(root, trace, None)
+    read_and_predict(root, trace, None, None)
 }
 
 pub(super) fn read_and_predict(
     root: &Path,
     trace: impl Read,
+    dev: Option<&Device>,
     restore: Option<Restore<'_>>,
 ) -> Result<Prediction> {
     use de::Deserializer;
@@ -161,11 +168,18 @@ pub(super) fn read_and_predict(
     block.validate()?;
     let tokens = block.header.tokens;
     let last = tokens.len() - 1;
-    predict(root, tokens, &block.streams[last], block.next_pre[last])
+    predict(
+        root,
+        dev,
+        tokens,
+        &block.streams[last],
+        block.next_pre[last],
+    )
 }
 
 pub(super) fn predict(
     root: &Path,
+    dev: Option<&Device>,
     tokens: Vec<u32>,
     streams: &[f32],
     pre: [f32; 4],
@@ -188,7 +202,7 @@ pub(super) fn predict(
         "invalid DeepSeek output tensors"
     );
     let x = math::norm(&hidden, &weights::bf16_values(norm.data()));
-    let (next_token, logits) = project(head.data(), &x)?;
+    let (next_token, logits) = project(dev, head.data(), &x)?;
     Ok(Prediction {
         model: weights::SOURCE,
         revision: weights::REVISION,
@@ -235,9 +249,9 @@ mod tests {
             .into_iter()
             .flat_map(|w| bf16::from_f32(w).to_le_bytes())
             .collect();
-        assert_eq!(project(&matrix, &[2., 1.])?, (1, vec![-3., 4., 4.]));
-        assert!(project(&matrix[1..], &[2., 1.]).is_err());
-        assert!(project(&matrix, &[f32::NAN, 1.]).is_err());
+        assert_eq!(project(None, &matrix, &[2., 1.])?, (1, vec![-3., 4., 4.]));
+        assert!(project(None, &matrix[1..], &[2., 1.]).is_err());
+        assert!(project(None, &matrix, &[f32::NAN, 1.]).is_err());
         Ok(())
     }
 }

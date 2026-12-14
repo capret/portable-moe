@@ -30,10 +30,12 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut ids = None;
     let mut output = None;
     let mut limit = 2;
+    let mut use_gpu = false;
+    let mut pause = None;
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "--help" | "-h") {
             println!(
-                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy CPU decoding. Resume a saved replay or prefill from IDs.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
+                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--backend cpu|wgpu] [--dispatch-pause-ms N] [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy decoding on CPU (default) or wgpu. Resume a saved replay or prefill from IDs.\n  wgpu waits 25 ms after each dispatch by default. Pass 0 to disable pacing.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
             );
             return Ok(());
         }
@@ -52,6 +54,18 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             }
             "--output" => output = Some(PathBuf::from(value)),
             "--max-new-tokens" => limit = value.parse()?,
+            "--backend" => {
+                use_gpu = match value.as_str() {
+                    "wgpu" => true,
+                    "cpu" => false,
+                    _ => return Err("--backend expects cpu or wgpu".into()),
+                }
+            }
+            "--dispatch-pause-ms" => {
+                pause = Some(value.parse::<u16>().map_err(
+                    |_| "--dispatch-pause-ms expects a whole number from 0 through 65535",
+                )?)
+            }
             "--dir" => dir = PathBuf::from(value),
             _ => return Err(format!("unknown deepseek-decode option {flag}").into()),
         }
@@ -62,14 +76,23 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
         _ => return Err("provide exactly one of --input or --ids".into()),
     };
     check_output(output.as_deref())?;
-    let generation = deepseek::decode(&dir, prompt, limit, output.is_some())?;
+    let generation = if use_gpu {
+        deepseek::decode_wgpu(&dir, prompt, limit, output.is_some(), pause.unwrap_or(25))?
+    } else {
+        if pause.is_some() {
+            return Err("--dispatch-pause-ms requires --backend wgpu".into());
+        }
+        deepseek::decode(&dir, prompt, limit, output.is_some())?
+    };
     if let Some(path) = output {
         save(&path, &generation)?;
     }
-    println!(
-        "{}",
-        serde_json::json!({"tokens":generation.tokens,"generated":generation.generated})
-    );
+    let mut summary =
+        serde_json::json!({"tokens":generation.tokens,"generated":generation.generated});
+    if let Some(report) = generation.wgpu {
+        summary["wgpu"] = serde_json::to_value(report)?;
+    }
+    println!("{summary}");
     Ok(())
 }
 
@@ -162,6 +185,27 @@ mod tests {
         let error = run(["--output", "Cargo.toml", "--layers", "0"]
             .map(String::from)
             .into_iter())
+        .unwrap_err();
+        assert!(error.to_string().contains("output already exists"));
+    }
+
+    #[test]
+    fn decode_rejects_bad_backend_and_pacing_without_opening_a_device() {
+        for (flag, value, msg) in [
+            ("--backend", "other", "expects cpu or wgpu"),
+            ("--dispatch-pause-ms", "-1", "whole number"),
+            ("--dispatch-pause-ms", "65536", "whole number"),
+            ("--dispatch-pause-ms", "25", "requires --backend wgpu"),
+        ] {
+            let error =
+                decode(["--ids", "0", flag, value].map(String::from).into_iter()).unwrap_err();
+            assert!(error.to_string().contains(msg));
+        }
+        let error = decode(
+            ["--backend", "wgpu", "--output", "Cargo.toml", "--ids", "0"]
+                .map(String::from)
+                .into_iter(),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("output already exists"));
     }

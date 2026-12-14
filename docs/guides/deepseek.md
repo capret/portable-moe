@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Model coverage](models.md) · [Rust implementation](../../src/deepseek/)
 
-`deepseek-block` runs all 40 blocks (0–39) of the [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. `deepseek-head` uses that saved trace and the checkpoint’s output weights to predict one next token on the CPU. `deepseek-decode` runs a greedy CPU loop from a trace or token IDs. The GPU path is still a block diagnostic. DeepSeek serving and GPU decoding remain open.
+`deepseek-block` runs all 40 blocks (0–39) of the [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. `deepseek-head` uses that saved trace and the checkpoint’s output weights to predict one next token on the CPU. `deepseek-decode` runs greedy incremental decoding on CPU or wgpu from a trace or token IDs. The sliced checkpoint supports one fixed continuation. DeepSeek serving remains open.
 
 ## Run the check
 
@@ -37,9 +37,9 @@ The [Rust head](../../src/deepseek/head.rs) checks the layer order, model revisi
 
 For the four-token fixture, the greedy prediction is token `513`, which the pinned tokenizer decodes to a space followed by `by`. Its logit is 22.19428. All 129,280 FP32 logits match the ordered NumPy calculation starting from the input embeddings. A separate FP32 BLAS projection using the same normalized vector selects the same ID, with a relative L2 difference of 1.31 × 10⁻⁷ from the wide projection. This is one raw continuation of `Hello world!`, without a chat template.
 
-### Incremental CPU decoding
+### Incremental decoding
 
-The [Rust decoder](../../src/deepseek/cpu/) runs one token at a time on a single CPU thread. It never opens a Vulkan device. Choose either a saved 40-block trace or a sequence of token IDs. The following commands use the fixed four-token prompt and generate two tokens.
+The [Rust decoder](../../src/deepseek/incremental/) runs one token at a time. The default `--backend cpu` uses a single CPU thread and opens no adapter. Choose either a saved 40-block trace or a sequence of token IDs. The following commands use the fixed four-token prompt and generate two tokens.
 
 Prepare the files once. The first command downloads the base fixture. The head adds 1.32 GB and the decoding extension adds 2.37 GB, for about 25.39 GB in total. Existing files are checked against the pinned SHA-256 manifest.
 
@@ -65,8 +65,8 @@ Both modes emit `[513, 14980]`, the raw continuation ` by admin`. The first pred
 
 - The supplemental files contain the embedding for ID 513, 24 hashed rows in each Engram table and 126 additional expert slices. The model chooses its own tokens and routes at runtime. The slices cover only this example. Other prompts or longer continuations require additional weights. Original complete shards remain untested.
 - Each layer keeps its last 128 local rows. KV owners keep their compressed rows, index keys and any unfinished pair. The CPU cache retains decoded FP4 values. Each index refresh uses the current query only. When every position fits within the 512-entry selection, the ordered prefix is known without computing the scores.
-- Projection code reads packed weights directly from memory maps, with FP64 accumulation for the long dots. The attention denominator sums adjacent pairs in FP32. Engram computes its two mean squares in FP32 before applying the reciprocal standard deviations to the wide signed dot.
-- The diagnostic limit is 1,026 evaluated positions, including the input. Omit `--output` to return just the IDs and avoid retaining per-step logits and intermediate activations. The optional JSON grows by several MB per generated token.
+- CPU projections read packed weights directly from memory maps, with FP64 accumulation for the long dots. The attention denominator sums adjacent pairs in FP32. Engram computes its two mean squares in FP32 before applying the reciprocal standard deviations to the wide signed dot.
+- The diagnostic limit is 1,026 evaluated positions, including the input. Omit `--output` to avoid retaining per-step logits and intermediate activations. The optional JSON grows by several MB per generated token.
 
 Check a saved result with an independent full causal pass. The NumPy checker computes all positions from the embeddings and verifies each greedy choice against that prefix. It compares the new positions’ attention, residual streams, mixing coefficients, expert IDs and weights in every block. It also checks all 129,280 logits per step. A trace-based first step only has logits because the prompt was already evaluated.
 
@@ -75,6 +75,19 @@ python tools/check_deepseek_block.py --decode artifacts/deepseek41/from-ids.json
 ```
 
 On the fixed prompt, both CPU paths returned the same 258,560 FP32 scores across two predictions. The 40 blocks evaluated after feeding back ID 513 matched the full five-position NumPy pass on all reported arrays. This result covers one feedback step. It does not establish longer generation quality or agreement with upstream inference.
+
+### Incremental wgpu decoding
+
+For the smallest two-prediction GPU check, reuse the **same** saved replay and CPU result as above. The first prediction runs the vocabulary head. The second feeds ID 513 through all 40 blocks, then runs the head again. The checker reads only the two result files and requires equality at FP32 precision, including nonwinning logits.
+
+```sh
+cargo run --release --locked -- deepseek-decode --backend wgpu --input artifacts/deepseek41/replay.json --max-new-tokens 2 --dispatch-pause-ms 25 --output artifacts/deepseek41/wgpu.json
+python tools/check_deepseek_block.py --decode artifacts/deepseek41/wgpu.json --cpu-reference artifacts/deepseek41/resumed.json
+```
+
+- **Workload.** The decoder waits for readback after each dispatch and sleeps for 25 ms by default on wgpu. `--dispatch-pause-ms 0` disables the wait between dispatches. Pacing reduces sustained activity without enforcing a power or temperature limit. The JSON summary includes the adapter, dispatch count and pause. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
+- **Persistent state.** Rust reconstructs prefix KV once on CPU from the replay and writes it to the device. Each block appends one row to its own ring and reads in chronological order after wraparound. Blocks 2, 8, 14 and 20 own separate [device buffers](../../src/deepseek/incremental/resident.rs) for packed KV, index keys and the current selection. Index refreshes update IDs in place. Unfinished pairs stay on the host. A one-prediction replay skips cache construction.
+- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs lookups, normalization, rotary transforms, compression, nonlinearities, residual mixing, expert accumulation and greedy selection. The device receives up to 1,024 rows of a matrix per dispatch, at most 10 MiB of weights. Weights are streamed again for each position. Synchronous readbacks and repeated uploads make this a correctness check.
 
 ## Execution
 
@@ -87,10 +100,10 @@ The implementation follows the official [model](https://huggingface.co/deepseek-
 | [Rust host](../../src/deepseek/math.rs) | RMS normalization, rotary positions, activation rounding, clamped SwiGLU and four-stream mixing with 20 Sinkhorn iterations. Each sublayer passes its input mixing coefficients to the next |
 | [Engram](../../src/deepseek/engram.rs) | Hash two-, three- and four-token sequences in blocks 1 and 14. Read 96 rows from each 101 GB table for this replay. Compute four keys and one value in five GPU projections and gate each residual stream |
 | [Compressed attention](../../src/deepseek/compression.rs) | Blocks 2, 8 and 14 pool pairs with learned channel gates. Block 20 projects one latent per token. Rotate the normalized latent at its first token using YaRN. Pack 512 values into 256 bytes of E2M1 and 32 bytes of E4M3 scales |
-| Index selection | Score each available key with 32 query heads using FP4-rounded values. Keep at most 512 entries, sorted by position. The shader reads selected packed rows and the local window in 64-row tiles with one online softmax |
-| Expert cache | Size the cache from the adapter memory budget after loading one block. When telemetry is unavailable, allow six experts. Load on demand and evict the least recently used expert first |
+| Index selection | Score each available key with 32 query heads using FP4-rounded values. Keep at most 512 entries, sorted by position. The shader reads selected packed rows and the local window in 64-row tiles using one softmax maximum across all tiles |
+| Expert cache in `deepseek-block` | Size the cache from the adapter memory budget after loading one block. When telemetry is unavailable, allow six experts. Load on demand and evict the least recently used expert first |
 
-This diagnostic reads intermediate results back to the host between GPU passes. The elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
+Both GPU paths read intermediate results back to the host between GPU passes. In `deepseek-block` the elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
 
 ### Two Engram tables
 
@@ -100,15 +113,15 @@ Blocks 1 and 14 share the normalized token map. Each table has its own hash mult
 
 The [WGSL reduction](../../src/deepseek/block.wgsl) handles packed FP8 and MXFP4 projections, query/key scores, stream projections and router logits. It finds the largest exponent, aligns products in a 48-bit window and sums three signed base-65,536 digits in 32-bit accumulators. The maximum width is 20,480 terms, so even 20,480 × 65,535 fits in a signed 32-bit integer. Bits below the alignment window are discarded.
 
-Packed projections and attention scores cancel opposing terms in integer arithmetic and round the resulting sum to FP32 using ties to even. Both local and compressed keys use this path. For stream mixing and routing the shader returns five words per row and [Rust](../../src/deepseek/device.rs) reconstructs the sum in FP64. This approach reads operands twice. It trades work for accuracy and uses no GPU FP64, subgroup operations or vendor extensions.
+Packed projections and attention scores cancel opposing terms in integer arithmetic and round the resulting sum to FP32 using ties to even. Both local and compressed keys use this path. For stream mixing, routing and the incremental BF16 projections the shader returns five words per row and [Rust](../../src/deepseek/device.rs) reconstructs the sum in FP64. This approach reads operands twice. It trades work for accuracy and uses no GPU FP64, subgroup operations or vendor extensions.
 
 Attention uses a portable FP32 exponential for both the tile weights and the learned sink. It splits the input into multiples of ln(2)/16 and a small remainder. A 16-entry table, a polynomial and a correction in units of the last place reduce rounding error. [A two-row regression test](../../src/deepseek/compression.rs) reproduces a BF16 midpoint from block 28. An error of one FP32 step in the sink weight changes the rounded attention result and can change the next FP8 projection.
 
 ## Compressed history and index refreshes
 
-The [shared GPU buffer](../../src/deepseek/shared.rs) holds 288-byte compressed KV rows and one list of 32-bit position IDs per query. Local windows and attention sinks stay private to each block. For query offset `p` the first `floor((p+1)/ratio)` compressed rows are visible.
+In `deepseek-block`, the [shared GPU buffer](../../src/deepseek/shared.rs) holds 288-byte compressed KV rows and one list of 32-bit position IDs per query. Local windows and attention sinks stay private to each block. For query offset `p` the first `floor((p+1)/ratio)` compressed rows are visible.
 
-The `shared_attention` report identifies the KV owner as `source_layer` and the owner of the current position lists as `index_source_layer`. Each indexer chooses up to 512 positions in ascending position order. The next blocks consume its lists until the next refresh.
+The `deepseek-block` report `shared_attention` identifies the KV owner as `source_layer` and the owner of the current position lists as `index_source_layer`. Each indexer chooses up to 512 positions in ascending position order. The next blocks consume its lists until the next refresh.
 
 | Text blocks | KV source | Ratio | Index source | Four-token KV and index uploads |
 | --- | ---: | ---: | ---: | ---: |
@@ -129,13 +142,29 @@ Blocks 8 and 14 reuse the allocation once the previous group finishes. Block 20 
 1. Block 20 scores all visible rows and uses its own top 512 for attention. Separately, it groups positions by eights and scores each group by its maximum. It retains the newest group, including a partial group, and fills the remaining slots with the highest scores up to a total of 2,048 groups. Ties favor earlier IDs.
 2. Blocks 24, 28, 32 and 36 use their own query and weighting projections against block 20’s keys. The GPU scores the causal prefix. Rust restricts selection to block 20’s candidate groups and ranks the eligible positions by the new scores. Positions remain relative to the original KV rows. Each refresh hides stale lists until the new indexer finishes that query.
 
-For the first 512 rows the sorted list always contains the complete prefix, so a refresh skips those writes. Each query beyond that prefix replaces just its 512 IDs (2,048 bytes) and leaves all KV rows and keys in place.
+For the first 512 rows the sorted list always contains the complete prefix, so the block replay skips those refresh writes. Each query beyond that prefix replaces just its 512 IDs (2,048 bytes) and leaves all KV rows and keys in place.
 
-The JSON trace stores `compressed` at each KV source and `indices` and `index_scores` at every index source. Scores cover the visible positions before filtering. Only block 20 exports `index_keys` and `candidate_blocks` for independent checks.
+The block replay JSON stores `compressed` at each KV source and `indices` and `index_scores` at every index source. Scores cover the visible positions before filtering. Only block 20 exports `index_keys` and `candidate_blocks` for independent checks.
 
 ## Validation on the Radeon RX 9070 XT
 
-The saved 40-block replay used wgpu over Vulkan on this adapter. The incremental decoding checks use the CPU. The shared Engram gate now uses pairwise FP32 mean squares. A new GPU run with that change is still pending.
+### Incremental results
+
+One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT completed 5,512 compute dispatches with a 25 ms pause after each one. Both the Rust CPU and wgpu decoders produced `[513, 14980]` (` by admin`). The CPU trace also matched the independent full five-position NumPy calculation.
+
+| Comparison with Rust CPU | Values checked | Differences |
+| --- | ---: | ---: |
+| Vocabulary logits across two predictions | 258,560 | 0 |
+| Attention outputs after feeding back ID 513 | 204,800 | 0 |
+| Residual streams | 819,200 | 0 |
+| Ordered expert IDs and routing weights | 240 IDs and 240 weights | 0 |
+| Mixing coefficients passed to the next block | 160 | 0 |
+
+The first prediction used the saved prompt streams. Only the second exercised a new token through all 40 blocks, including both Engram tables. This verifies one incremental step after CPU cache restoration. GPU prefill from IDs, repeated feedback, window wraparound and sparse selection beyond 512 rows still need end-to-end checks. The pauses make these timings unsuitable for throughput comparisons.
+
+### Block replay results
+
+The saved four-token replay below predates the current Engram and attention reductions. The incremental check exercised those changes at position four. The full prompt has yet to be rerun with them.
 
 A one-token replay reproduced the first position of the four-token trace in all 40 blocks. The [extended GPU test](../../src/deepseek/mod.rs) additionally compares a three-token prefix and an 18 MiB single-expert cache against automatic sizing. It rebuilds the source and, when needed, its independent indexer in a fresh cache for each of the 34 blocks that reuse KV. The expected additional transfer is 31,528 bytes of shared KV and position IDs. The full 40-block stress test remains unverified.
 
@@ -144,7 +173,7 @@ The checkpoint replay accepts up to 1,026 tokens. The measured run uses four. [S
 - At 513 rows, changing the final top-512 list excludes the first KV row. Reading the earliest query still retrieves that row from the same buffer. Only the last position list is rewritten.
 - At 16,385 rows, block 20’s candidate budget drops a complete group while retaining the newest partial group. The next query scores the dropped group highest, yet none of those positions reaches the final selection.
 
-To exercise only the two-row rounding case, select its individual Vulkan test. The separate `deepseek_block_replay` test performs multiple full passes and can sustain a high GPU load. The CLI pause option applies only to `deepseek-block`.
+To exercise only the two-row rounding case, select its individual Vulkan test. The separate `deepseek_block_replay` test performs multiple full passes and can sustain a high GPU load. The CLI pause option applies to `deepseek-block` and wgpu `deepseek-decode`. It does not affect these Rust tests.
 
 ```sh
 cargo test --release --locked --lib deepseek_attention_sink_bf16_tie -- --ignored --test-threads=1
@@ -175,7 +204,7 @@ The check at the top of the guide uses three options.
 - `--wide-qk` sums CPU query/key dots in FP64 and rounds to FP32 before scaling. Other long projections and the ordered RMS reduction also use wide CPU accumulation by default.
 - `--exact` additionally requires all reported numerical arrays to match after parsing the JSON back to FP32. The normal checks still require exact ordered expert IDs, positions and candidate groups, plus a relative L2 limit of 0.5% per token. JSON decimal formatting can produce a small nonzero relative error even when the FP32 values agree.
 
-On the RX 9070 XT all 40 blocks pass in one chain. All 960 ordered expert IDs and weights, 640 next mixing coefficients, 819,200 attention values and 3,276,800 residual stream values agree at FP32 precision. Compressed rows, index scores, top positions and candidate groups also agree. The independent reference takes no intermediate GPU outputs as inputs.
+In the saved RX 9070 XT replay all 40 blocks passed in one chain. All 960 ordered expert IDs and weights, 640 next mixing coefficients, 819,200 attention values and 3,276,800 residual stream values agree at FP32 precision. Compressed rows, index scores, top positions and candidate groups also agree. The independent reference takes no intermediate GPU outputs as inputs.
 
 The comparison is specific to the four-token checkpoint replay and this reference arithmetic. It does not establish equivalence to a full upstream run. The original NumPy arithmetic remains available. With wide query/key sums, its isolated checks pass on all 40 blocks. Its chained run first exceeds the 0.5% limit at block 3, with maximum relative L2 errors of 2.36% for attention and 1.13% for residual streams. The different order of normalization and scaling, BLAS reductions and rounded scalar functions can change a BF16 tie and subsequently the FP8 inputs of an entire group. The second command below is expected to report this failure.
 
@@ -186,4 +215,4 @@ python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json -
 
 ## Remaining work
 
-Compare the greedy sequence with the upstream model and test more prompts. Port the incremental cache lifecycle to wgpu and verify it against the CPU loop. GPU performance, long-context validation, serving, vision and DSpark remain open.
+Compare the greedy sequence with the upstream model and test more prompts. Verify wgpu prefill from IDs and longer feedback loops against the CPU decoder. GPU performance, long-context validation, serving, vision and DSpark remain open.
