@@ -1,6 +1,8 @@
 //! Token-major decoding with a CPU reference and an optional wgpu device.
-//! Both paths map one block and one routed expert at a time.
+//! Both paths map one text block at a time. The CPU visits experts serially.
+//! The device path overlaps reads of up to six selected experts.
 mod attention;
+mod prefetch;
 mod projection;
 mod resident;
 use super::{
@@ -13,7 +15,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use projection::Compute;
 use serde::Serialize;
-use std::{fs::File, io::BufReader, path::Path};
+use std::{fs::File, io::BufReader, path::Path, time::Instant};
 
 const EOS: u32 = 1;
 
@@ -27,8 +29,33 @@ pub struct Generation {
     pub tokens: Vec<u32>,
     pub generated: Vec<u32>,
     steps: Vec<Step>,
+    pub timing: Timing,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wgpu: Option<DeviceReport>,
+}
+
+/// Wall time from the start of model execution. Adapter and pipeline
+/// initialization, JSON serialization and process shutdown are excluded.
+#[derive(Default, Serialize)]
+pub struct Timing {
+    pub first_prediction_ms: f64,
+    pub decode_ms: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tokens_per_second: Option<f64>,
+    /// Host time including waits, across newly evaluated positions only.
+    pub stages: Stages,
+}
+
+#[derive(Default, Serialize)]
+pub struct Stages {
+    pub attention_ms: f64,
+    pub routing_ms: f64,
+    pub experts_ms: f64,
+    pub head_ms: f64,
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.
 }
 
 #[derive(Serialize)]
@@ -137,7 +164,7 @@ fn cpu_expert(w: &Weights<'_>, id: Option<usize>, x: &[f32], weight: f32) -> Res
 }
 
 fn feed_forward(
-    compute: Compute<'_>,
+    gpu: Option<(&Device, &prefetch::Readers)>,
     root: &Path,
     source: &Source,
     w: &Weights<'_>,
@@ -145,10 +172,12 @@ fn feed_forward(
     (ids, weights): ([usize; 6], [f32; 6]),
     (f, residual): (&math::Coefficients, &[f32]),
 ) -> Result<Vec<f32>> {
-    let mut device = compute.0.map(|dev| dev.experts(x)).transpose()?;
-    let mut sum = vec![0.; WIDTH];
     let mut order = std::array::from_fn::<_, 6, _>(|i| (ids[i], weights[i]));
     order.sort_by_key(|&(id, _)| id);
+    if let Some((dev, readers)) = gpu {
+        return readers.run(dev, (root, source), w, x, order, f);
+    }
+    let mut sum = vec![0.; WIDTH];
     for (id, weight) in order {
         let bytes;
         let slice;
@@ -161,16 +190,9 @@ fn feed_forward(
         } else {
             w
         };
-        if let Some(gpu) = &mut device {
-            gpu.routed(expert, id, weight)?;
-        } else {
-            for (acc, v) in sum.iter_mut().zip(cpu_expert(expert, Some(id), x, weight)?) {
-                *acc += v;
-            }
+        for (acc, v) in sum.iter_mut().zip(cpu_expert(expert, Some(id), x, weight)?) {
+            *acc += v;
         }
-    }
-    if let Some(gpu) = device {
-        return gpu.finish(w, f);
     }
     for (acc, v) in sum.iter_mut().zip(cpu_expert(w, None, x, 1.)?) {
         *acc = bf(*acc + v);
@@ -179,6 +201,8 @@ fn feed_forward(
 }
 
 struct Decoder<'a> {
+    stages: Stages,
+    readers: Option<prefetch::Readers>,
     root: &'a Path,
     compute: Compute<'a>,
     cache: attention::Cache,
@@ -214,6 +238,7 @@ impl Decoder<'_> {
     }
 
     fn layer(&mut self, layer: usize, streams: &[f32], pre: [f32; 4]) -> Result<LayerOutput> {
+        let start = Instant::now();
         let source = Source::open_at(self.root, layer)?;
         let w = source.weights()?;
         let pos = self.tokens.len() - 1;
@@ -236,6 +261,8 @@ impl Decoder<'_> {
             );
             (attention, residual, x)
         };
+        self.stages.attention_ms += ms(start);
+        let start = Instant::now();
         let f = self.compute.mixing(&w, "ffn", &residual)?;
         let logits = self.compute.dense(&w, "ffn.gate.weight", &x, 384)?;
         let (experts, weights) = if let Some(dev) = self.compute.0 {
@@ -244,8 +271,10 @@ impl Decoder<'_> {
             route(&logits, &w.floats("ffn.gate.bias", 384)?)?
         };
         quantize(&mut x);
+        self.stages.routing_ms += ms(start);
+        let start = Instant::now();
         let streams = feed_forward(
-            self.compute,
+            self.compute.0.zip(self.readers.as_ref()),
             self.root,
             &source,
             &w,
@@ -253,6 +282,7 @@ impl Decoder<'_> {
             (experts, weights),
             (&f, &residual),
         )?;
+        self.stages.experts_ms += ms(start);
         ensure!(
             streams.iter().chain(&f.pre).all(|v| v.is_finite()),
             "nonfinite stream"
@@ -271,6 +301,11 @@ impl Decoder<'_> {
         token: u32,
         capture: bool,
     ) -> Result<(Vec<f32>, [f32; 4], Vec<LayerOutput>)> {
+        if let Some(dev) = self.compute.0 {
+            dev.weights
+                .borrow_mut()
+                .next_position(dev.gpu.memory_budget());
+        }
         self.tokens.push(token);
         let mut streams = Vec::new();
         let mut pre = [1., 0., 0., 0.];
@@ -292,6 +327,7 @@ impl Decoder<'_> {
 
     fn step(&mut self, token: u32, capture: bool) -> Result<Step> {
         let (streams, pre, layers) = self.append(token, capture)?;
+        let start = Instant::now();
         let prediction = head::predict(
             self.root,
             self.compute.0,
@@ -299,6 +335,7 @@ impl Decoder<'_> {
             &streams,
             pre,
         )?;
+        self.stages.head_ms += ms(start);
         Ok(Step { prediction, layers })
     }
 }
@@ -379,7 +416,10 @@ fn generate(
     capture: bool,
     compute: Compute<'_>,
 ) -> Result<Generation> {
+    let start = Instant::now();
     let mut decoder = Decoder {
+        stages: Stages::default(),
+        readers: compute.0.map(|_| prefetch::Readers::new()).transpose()?,
         compute,
         root,
         cache: attention::Cache::new(),
@@ -420,6 +460,10 @@ fn generate(
         generated: Vec::new(),
         steps: Vec::new(),
         wgpu: None,
+        timing: Timing {
+            first_prediction_ms: ms(start),
+            ..Default::default()
+        },
     };
     loop {
         let token = step.prediction.next_token as u32;
@@ -434,9 +478,18 @@ fn generate(
                 work: dev.work.get(),
                 weights: dev.weights.borrow().stats,
             });
+            let timing = &mut result.timing;
+            timing.stages = decoder.stages;
+            let total: f64 = timing.decode_ms.iter().sum();
+            if total > 0. && compute.0.is_none_or(|dev| dev.dispatch_pause_ms == 0) {
+                timing.decode_tokens_per_second =
+                    Some(timing.decode_ms.len() as f64 * 1000. / total);
+            }
             return Ok(result);
         }
+        let start = Instant::now();
         step = decoder.step(token, capture)?;
+        result.timing.decode_ms.push(ms(start));
     }
 }
 

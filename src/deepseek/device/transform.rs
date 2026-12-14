@@ -144,7 +144,7 @@ impl<'a> Pass<'a> {
         let cols = chunk.key.shape[1];
         self.terms += rows * cols;
         self.bytes += chunk.data.len() + chunk.scales.map_or(0, <[u8]>::len);
-        let m = self.dev.weight(chunk.key, chunk.data, chunk.scales)?;
+        let m = self.dev.projection_weight(chunk, self.jobs)?;
         self.dispatch(
             &self.dev.fixed,
             [input, &m.data, &m.scales, out],

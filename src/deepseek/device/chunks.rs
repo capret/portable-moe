@@ -38,6 +38,22 @@ impl<'a> Packed<'a> {
         })
     }
 
+    // Copy the original packed bytes from a mapped shard on a reader
+    // thread. The caller owns the buffer through the last queue upload.
+    pub fn stage(self, dst: &mut [u8]) -> Packed<'_> {
+        let (data, scales) = dst.split_at_mut(self.data.len());
+        data.copy_from_slice(self.data);
+        scales.copy_from_slice(self.scales);
+        Packed {
+            layer: self.layer,
+            name: self.name,
+            cols: self.cols,
+            routed: self.routed,
+            data,
+            scales,
+        }
+    }
+
     pub fn chunk(&self, first: usize, count: usize) -> Chunk<'_> {
         let cols = self.cols;
         let (stride, tile, bits) = if self.routed {
@@ -157,7 +173,7 @@ impl Device {
                     break;
                 }
                 let chunk = chunks.next().unwrap();
-                matrices.push(self.weight(chunk.key, chunk.data, chunk.scales)?);
+                matrices.push(self.projection_weight(chunk, batch.chunks)?);
                 batch.record(rows, cols, bytes);
             }
             ensure!(batch.chunks > 0, "projection chunk exceeds batch limit");

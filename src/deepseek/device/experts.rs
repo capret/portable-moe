@@ -1,11 +1,12 @@
 //! Incremental MoE. Keep the activation, gate/up projections and ordered
 //! expert sum on the device. The shared expert passes the sum directly to stream expansion.
-use super::{CHUNK, Device, Packed, chunks::Chunk, try_storage};
+use super::{CHUNK, Device, Matrix, Packed, try_storage};
 use crate::deepseek::{WIDTH, math, weights::Weights};
 use anyhow::{Result, ensure};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder};
 
-const HIDDEN: usize = 2304;
+pub const HIDDEN: usize = 2304;
+pub const EXPERT_BYTES: usize = WIDTH * HIDDEN / 32 * 17 * 3;
 const PAIR_ROWS: usize = 768;
 const PROJECT: u32 = 2;
 const ADD: u32 = 3;
@@ -39,7 +40,7 @@ impl Scratch {
         Ok(Self {
             gate: try_storage(gpu, "expert gate", HIDDEN * 4)?,
             up: try_storage(gpu, "expert up", HIDDEN * 4)?,
-            hidden: try_storage(gpu, "expert FP8 activation", HIDDEN * 4)?,
+            hidden: try_storage(gpu, "expert FP8 activation", (2 * HIDDEN + HIDDEN / 32) * 4)?,
             silu: dev.upload(
                 "BF16 gate to FP32 SiLU",
                 bytemuck::cast_slice(&silu_table()),
@@ -63,6 +64,26 @@ pub struct Experts<'a> {
     previous: Option<usize>,
 }
 
+// Quantization has already rounded each group to a power-of-two grid.
+// Even at the top of the E4M3 range, a group spans at most 17 binary
+// places below its largest exponent. Append the exact integer coordinates
+// used by routed experts. The shared FP8 expert reads the original floats.
+fn expert_input(input: &[f32]) -> Vec<f32> {
+    let n = input.len();
+    let mut values = vec![0.; 2 * n + n / 32];
+    values[..n].copy_from_slice(input);
+    for (i, tile) in input.chunks_exact(32).enumerate() {
+        let peak = tile.iter().fold(1e-4f32, |v, t| v.max(t.abs()));
+        let e = (peak.to_bits() >> 23) - 17;
+        let unit = f32::from_bits(e << 23);
+        for (j, &v) in tile.iter().enumerate() {
+            values[n + i * 32 + j] = v / unit;
+        }
+        values[2 * n + i] = e as f32 - 127.;
+    }
+    values
+}
+
 impl Device {
     pub fn experts(&self, input: &[f32]) -> Result<Experts<'_>> {
         ensure!(
@@ -77,7 +98,7 @@ impl Device {
         }
         self.gpu
             .queue
-            .write_buffer(&self.input, 0, bytemuck::cast_slice(input));
+            .write_buffer(&self.input, 0, bytemuck::cast_slice(&expert_input(input)));
         Ok(Experts {
             dev: self,
             scratch: self.experts.get().unwrap(),
@@ -87,8 +108,39 @@ impl Device {
     }
 }
 
+pub enum Part<'a> {
+    File(Packed<'a>),
+    Cached(Matrix),
+}
+
+impl<'a> Packed<'a> {
+    pub fn expert(w: &Weights<'a>, id: Option<usize>) -> Result<[Self; 3]> {
+        let name = id.map_or_else(
+            || "ffn.shared_experts".into(),
+            |i| format!("ffn.experts.{i}"),
+        );
+        let load = |part, shape| Self::load(w, &format!("{name}.w{part}"), shape, id.is_some());
+        Ok([
+            load(1, [HIDDEN, WIDTH])?,
+            load(3, [HIDDEN, WIDTH])?,
+            load(2, [WIDTH, HIDDEN])?,
+        ])
+    }
+}
+
 impl Experts<'_> {
-    pub fn routed(&mut self, w: &Weights<'_>, id: usize, weight: f32) -> Result<()> {
+    pub fn resident(&self, layer: usize, id: usize) -> Option<[Part<'static>; 3]> {
+        if self.dev.dispatch_pause_ms != 0 {
+            return None;
+        }
+        self.dev
+            .weights
+            .borrow_mut()
+            .expert(layer, id)
+            .map(|values| values.map(Part::Cached))
+    }
+
+    pub fn routed(&mut self, id: usize, weight: f32, matrices: [Part<'_>; 3]) -> Result<()> {
         ensure!(
             self.count < 6
                 && id < 384
@@ -96,7 +148,7 @@ impl Experts<'_> {
                 && weight.is_finite(),
             "invalid ordered expert"
         );
-        self.run(w, &format!("ffn.experts.{id}"), None, weight)?;
+        self.run(matrices, None, weight)?;
         self.previous = Some(id);
         self.count += 1;
         Ok(())
@@ -104,23 +156,22 @@ impl Experts<'_> {
 
     pub fn finish(self, w: &Weights<'_>, f: &math::Coefficients) -> Result<Vec<f32>> {
         ensure!(self.count == 6, "missing routed expert");
-        self.run(w, "ffn.shared_experts", Some(f), 1.)
+        self.run(Packed::expert(w, None)?.map(Part::File), Some(f), 1.)
     }
 
     fn run(
         &self,
-        w: &Weights<'_>,
-        name: &str,
+        [gate, up, down]: [Part<'_>; 3],
         finish: Option<&math::Coefficients>,
         weight: f32,
     ) -> Result<Vec<f32>> {
         let routed = finish.is_none();
-        let gate = Packed::load(w, &format!("{name}.w1"), [HIDDEN, WIDTH], routed)?;
-        let up = Packed::load(w, &format!("{name}.w3"), [HIDDEN, WIDTH], routed)?;
-        let down = Packed::load(w, &format!("{name}.w2"), [WIDTH, HIDDEN], routed)?;
         let paced = self.dev.dispatch_pause_ms != 0;
         // A pair of 768-row projections fits the paced work limit.
         let step = if paced { PAIR_ROWS } else { HIDDEN };
+        // A complete FP4 matrix is only 5.98 MiB including scales.
+        let whole = routed && !paced;
+        let pair_rows = if whole { HIDDEN } else { PAIR_ROWS };
         for base in (0..HIDDEN).step_by(step) {
             let mut batch = Batch::new(self);
             if self.count == 0 && base == 0 {
@@ -128,15 +179,15 @@ impl Experts<'_> {
                     .enc
                     .clear_buffer(&self.dev.output, 0, Some((WIDTH * 4) as u64));
             }
-            for row in (base..base + step).step_by(PAIR_ROWS) {
+            for row in (base..base + step).step_by(pair_rows) {
                 batch.project(
-                    gate.chunk(row, PAIR_ROWS),
+                    (&gate, row, pair_rows),
                     &self.dev.input,
                     &self.scratch.gate,
                     PROJECT,
                 )?;
                 batch.project(
-                    up.chunk(row, PAIR_ROWS),
+                    (&up, row, pair_rows),
                     &self.dev.input,
                     &self.scratch.up,
                     PROJECT,
@@ -150,12 +201,13 @@ impl Experts<'_> {
         // Preserve separate projection dispatches and their scale tile
         // boundaries. The last batch returns the four updated streams.
         let step = if paced { 3 * CHUNK } else { WIDTH };
+        let down_rows = if whole { WIDTH } else { CHUNK };
         for base in (0..WIDTH).step_by(step) {
             let mut batch = Batch::new(self);
             let end = WIDTH.min(base + step);
-            for row in (base..end).step_by(CHUNK) {
+            for row in (base..end).step_by(down_rows) {
                 batch.project(
-                    down.chunk(row, CHUNK),
+                    (&down, row, down_rows),
                     &self.scratch.hidden,
                     &self.dev.output,
                     if routed { ADD } else { FINISH },
@@ -208,19 +260,38 @@ impl<'a> Batch<'a> {
 
     fn project(
         &mut self,
-        chunk: Chunk<'_>,
+        (part, first, rows): (&Part<'_>, usize, usize),
         input: &Buffer,
         output: &Buffer,
         mode: u32,
     ) -> Result<()> {
-        let [rows, cols] = chunk.key.shape;
+        let m = match part {
+            Part::File(packed) => self
+                .dev
+                .projection_weight(packed.chunk(first, rows), self.jobs)?,
+            Part::Cached(m) => {
+                ensure!(
+                    first == 0 && rows == m.rows,
+                    "unexpected cached projection range"
+                );
+                m.clone()
+            }
+        };
+        let cols = m.cols;
         self.terms += rows * cols;
-        self.bytes += chunk.data.len() + chunk.scales.map_or(0, <[u8]>::len);
-        let params = self.constants([cols as u32, chunk.key.first as u32, chunk.key.bits, mode]);
-        let m = self.dev.weight(chunk.key, chunk.data, chunk.scales)?;
+        self.bytes += if m.bits == 4 {
+            rows * cols / 32 * 17
+        } else {
+            rows * cols + rows * cols / 1024
+        };
+        let params = self.constants([cols as u32, first as u32, m.bits, mode]);
         self.dev.encode(
             &mut self.enc,
-            &self.dev.fixed,
+            if m.bits == 4 {
+                &self.dev.expert_fp4
+            } else {
+                &self.dev.fixed
+            },
             [input, &m.data, &m.scales, output, params],
             rows,
         );
@@ -228,7 +299,7 @@ impl<'a> Batch<'a> {
     }
 
     fn activate(&mut self, weight: f32) {
-        let params = self.constants([weight.to_bits(), 0, 0, 0]);
+        let params = self.constants([weight.to_bits(), HIDDEN as u32, 0, 0]);
         let s = self.scratch;
         self.dev.encode(
             &mut self.enc,
@@ -316,6 +387,38 @@ mod tests {
                 quantize_group(&mut row);
                 assert_eq!(row, expected);
             }
+        }
+    }
+
+    #[test]
+    fn integer_tiles_preserve_quantized_activations_and_fp4_signs() {
+        let mut x = [0.; 96];
+        for (i, v) in x[32..].iter_mut().enumerate() {
+            *v = (i as f32 - 18.5) * if i < 32 { 0.0000008 } else { 9.75 };
+        }
+        math::quantize(&mut x);
+        let packed = expert_input(&x);
+        assert_eq!(&packed[..x.len()], &x);
+        for tile in 0..3 {
+            let unit = 2f32.powi(packed[2 * x.len() + tile] as i32);
+            let mut sum = 0;
+            let mut reference = 0.;
+            for j in 0..32 {
+                let i = 32 * tile + j;
+                let q = packed[x.len() + i];
+                assert_eq!(q.fract(), 0.);
+                assert!(q.abs() <= 262144.);
+                assert_eq!(q * unit, x[i]);
+                let code = (j * 7) % 16;
+                let m = ((0xc8643210u32 >> (4 * (code & 7))) & 15) as i32;
+                sum += (q as i32) * if code & 8 == 0 { m } else { -m };
+                let v = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][code & 7];
+                reference += f64::from(x[i]) * if code & 8 == 0 { v } else { -v };
+            }
+            assert_eq!(reference, f64::from(sum) * f64::from(unit) * 0.5);
+        }
+        const {
+            assert!(WIDTH / 32 <= 3 * 64 && HIDDEN / 32 <= 3 * 64);
         }
     }
 

@@ -211,7 +211,13 @@ fn expert_activation(@builtin(global_invocation_id) id:vec3u,
     let up = clamp(bitcast<f32>(weights[i]), -10., 10.);
     let product = silu * up;
     let v = bf(product * bitcast<f32>(op.x));
-    out[i] = quantize32(v, lane);
+    let q = quantize32(v, lane);
+    out[i] = q;
+    // The reduction in quantize32 leaves the group maximum in partial[0].
+    // Append integer units for the subsequent routed FP4 down projection.
+    let e = exponent(bitcast<u32>(partial[0])) - 17u;
+    out[op.y + i] = q / bitcast<f32>(e << 23u);
+    if (lane == 0u) { out[2u * op.y + i / 32u] = f32(e) - 127.; }
 }
 
 fn quantize32(v:f32,lane:u32)->f32 {
@@ -338,6 +344,43 @@ fn attention_exp(x:f32) -> f32 {
     return ldexp(bitcast<f32>(bits + change), i32(n) >> 4u);
 }
 
+// Some backends lower division to multiplication by a rounded reciprocal.
+// Only quotients near a BF16 midpoint can disagree after rounding. Recover
+// the correctly rounded FP32 quotient there, including a midpoint tie.
+// For normalized operands the remainder is always below 2^24, so doubling
+// it needs no 64-bit operations.
+fn attention_quotient(numerator: f32, denominator: f32) -> f32 {
+    let approx = numerator / denominator;
+    let tail = bitcast<u32>(approx) & 0xffffu;
+    if (tail < 0x7ff8u || tail > 0x8008u) { return bf(approx); }
+    let a = bitcast<u32>(numerator);
+    let b = bitcast<u32>(denominator);
+    let ea = (a >> 23u) & 255u;
+    let eb = (b >> 23u) & 255u;
+    var power = i32(ea) - i32(eb) + 127;
+    var dividend = significand(a);
+    let divisor = significand(b);
+    if (dividend < divisor) {
+        dividend <<= 1u;
+        power -= 1;
+    }
+    if (ea == 0u || eb == 0u || ea == 255u || eb == 255u || power <= 0 || power >= 255) {
+        return bf(approx);
+    }
+    var rem = dividend - divisor;
+    var fraction = 0u;
+    for (var i = 0u; i < 23u; i++) {
+        rem <<= 1u;
+        let take = rem >= divisor;
+        fraction = (fraction << 1u) | select(0u, 1u, take);
+        rem -= select(0u, divisor, take);
+    }
+    let twice = rem << 1u;
+    let up = twice > divisor || (twice == divisor && (fraction & 1u) != 0u);
+    let bits = (a & 0x80000000u) | (u32(power) << 23u) | fraction;
+    return bf(bitcast<f32>(bits + select(0u, 1u, up)));
+}
+
 // The CPU uses one peak for all 128 local and up to 512 selected
 // compressed rows. Keep their scores so a later tile cannot force a
 // rescale of already rounded BF16 probabilities.
@@ -383,7 +426,7 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
     }
     denom += attention_exp(bitcast<f32>(weights[SINK_BASE+group.x])-peak);
     for (var k=0u; k<4u; k++) {
-        out[base+lane*4u+k] = bf(values[k]/denom);
+        out[base+lane*4u+k] = attention_quotient(values[k], denom);
     }
 }
 

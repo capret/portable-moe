@@ -15,6 +15,34 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(check is None, "requires the DeepSeek reference dependencies")
 class DeepSeekReferenceTests(unittest.TestCase):
+    def test_ordered_engram_cancels_in_wide_precision(self):
+        np = check.np
+        x = np.ones((1, 4, 5120), dtype=np.float32)
+        weight = np.zeros((4, 5120), dtype=np.float32)
+        weight[:, :3] = [2**25, 1, -(2**25)]
+        with patch.object(check, "ORDERED", True):
+            result = check.engram_gate(x, x, weight, x[:, :1])
+        # The signed dot is one. Losing that unit before cancellation
+        # would move the updated stream to a different BF16 value.
+        self.assertTrue(np.all(result == np.float32(1.53125)))
+
+    def test_ordered_attention_odd_tail_is_independent_of_masked_columns(self):
+        np = check.np
+        # This seven-key case crosses a BF16 midpoint if summed left to right.
+        scores = np.array([0., -1.671031, -0.26192284, -2.6171327, -4.828451,
+                           -3.634891, -1.6323767], dtype=np.float32)
+        for gap in [0, 1, 5, 64]:
+            visible = np.ones(7 + gap, dtype=bool)
+            visible[3:3 + gap] = False
+            row = np.full(len(visible), 99., dtype=np.float32)
+            row[visible] = scores
+            values = np.zeros((len(visible), 1), dtype=np.float32)
+            values[0] = 1.
+            with patch.object(check, "ORDERED", True):
+                output = check.ordered_attention(row[None, None, :], visible[None, :],
+                                                 values, np.array([-100.], dtype=np.float32))
+            self.assertEqual(output.item(), 0.44140625)
+
     def test_decode_checks_token_feedback_and_requires_all_new_layers(self):
         tokens = list(check.TOKENS)
         steps = [dict(tokens=tokens, next_token=42, layers=[]),
@@ -61,6 +89,17 @@ class DeepSeekReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CPU reference"):
                 check.compare_decoders(gpu, gpu)
 
+    def test_timing_counts_only_feedback_and_excludes_pacing(self):
+        timing = dict(first_prediction_ms=9000., decode_ms=[250., 750.])
+        check.check_timing(timing | dict(decode_tokens_per_second=2.), 3, False)
+        check.check_timing(timing, 3, True)
+        check.check_timing(timing | dict(decode_ms=[]), 1, False)
+        for rate, paced in [(3., False), (2., True), (0.3, False)]:
+            with self.assertRaisesRegex(ValueError, "decode rate"):
+                check.check_timing(timing | dict(decode_tokens_per_second=rate), 3, paced)
+        with self.assertRaisesRegex(ValueError, "decode timings"):
+            check.check_timing(timing, 2, False)
+
     def test_decode_work_checks_cache_and_paced_batch_bounds(self):
         weights = dict(budget_bytes=256, resident_bytes=128, uploaded_bytes=512,
                        hits=2, reused_bytes=256)
@@ -80,7 +119,9 @@ class DeepSeekReferenceTests(unittest.TestCase):
                             dict(peak_projection_terms=9 * 1024**2)]:
                 with self.assertRaisesRegex(ValueError, "batch counters"):
                     check.check_decode_work(report | invalid)
-            for invalid in [dict(budget_bytes=96), dict(hits=0), dict(resident_bytes=0)]:
+            for invalid in [dict(budget_bytes=96), dict(hits=0), dict(resident_bytes=0),
+                            dict(expert_uploaded_bytes=513), dict(expert_reused_bytes=257),
+                            dict(expert_resident_bytes=129), dict(expert_file_skips=1)]:
                 with self.assertRaisesRegex(ValueError, "cache counters"):
                     check.check_decode_work(report | {"weights": weights | invalid})
             check.check_decode_work(report | {"dispatch_pause_ms": 0, "peak_batch_dispatches": 6,

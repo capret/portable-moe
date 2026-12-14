@@ -36,7 +36,7 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "--help" | "-h") {
             println!(
-                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--backend cpu|wgpu] [--weight-cache-mib N] [--dispatch-pause-ms N] [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy decoding on CPU (default) or wgpu. Resume a saved replay or prefill from IDs.\n  wgpu budgets 25 ms per dispatch and sleeps after each batch. Pass 0 to disable pacing.\n  --weight-cache-mib caps adaptive GPU weight retention. Pass 0 to stream all weights.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  --output records logits and new block outputs for numerical checks."
+                "portable-moe deepseek-decode (--input REPLAY.json | --ids 0,19923,2058,3) [--backend cpu|wgpu] [--weight-cache-mib N] [--dispatch-pause-ms N] [--max-new-tokens N] [--dir PATH] [--output FILE.json]\n  Greedy decoding on CPU (default) or wgpu. Resume a saved replay or prefill from IDs.\n  wgpu budgets 25 ms per dispatch and sleeps after each batch. Pass 0 to disable pacing.\n  --weight-cache-mib caps adaptive GPU weight retention. Pass 0 to stream all weights.\n  The default two predictions require the optional --head-only and --decode-only weights.\n  The JSON summary reports first prediction and feedback timings. Disable pacing to measure decode rate.\n  --output records logits and new block outputs for numerical checks."
             );
             return Ok(());
         }
@@ -105,8 +105,11 @@ pub(super) fn decode(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     if let Some(path) = output {
         save(&path, &generation)?;
     }
-    let mut summary =
-        serde_json::json!({"tokens":generation.tokens,"generated":generation.generated});
+    let mut summary = serde_json::json!({
+        "tokens": generation.tokens,
+        "generated": generation.generated,
+        "timing": generation.timing,
+    });
     if let Some(report) = generation.wgpu {
         summary["wgpu"] = serde_json::to_value(report)?;
     }

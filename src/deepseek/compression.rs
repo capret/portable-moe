@@ -509,6 +509,31 @@ mod tests {
 
     #[test]
     #[ignore = "Vulkan"]
+    fn deepseek_attention_division_bf16_tie() -> Result<()> {
+        // A real quotient from block 39, head 8. One visible row and a
+        // sink recreate the same numerator and denominator as 16 rows.
+        let dev = Device::new()?;
+        let sink = f32::from_bits(0xbf3b8775);
+        let denom = 1. + super::super::math::exp32(sink);
+        assert_eq!(denom.to_bits(), 0x3fbd8734);
+        let kv = dev.local_window(&[sink; 64])?;
+        let mut row = [0.; HEAD];
+        for (i, v) in row.iter_mut().enumerate() {
+            let n = f32::from_bits(0x3e9f8b50 + (i as u32 % 5) - 2);
+            *v = if i % 2 == 0 { -n } else { n };
+        }
+        assert_ne!(bf(row[2] / denom), bf(row[2] * denom.recip()));
+        dev.gpu
+            .queue
+            .write_buffer(&kv, 0, bytemuck::cast_slice(&row));
+        let out = dev.attend(&vec![0.; 64 * HEAD], &kv, 1, None)?;
+        let expected = row.map(|n| bf(n / denom));
+        assert!(out.chunks_exact(HEAD).all(|y| y == expected));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan"]
     fn deepseek_attention_sink_bf16_tie() -> Result<()> {
         // Two scores from block 28 put the normalized value exactly halfway
         // between BF16 neighbors. One extra ulp on the sink breaks the tie.

@@ -66,48 +66,57 @@ EXPERTS = (
     (14, 27, 44, 58, 70, 94, 99, 106, 120, 130, 149, 155, 173, 174, 197, 215, 221, 268, 302, 322, 329, 343),
 )
 # Additional inputs and previously absent expert slices for the greedy fixture.
-DECODE_INPUTS = (513,)
-DECODE_EXPERTS = (
-    (41, 111, 318),
-    (120, 318, 343),
-    (18, 27),
-    (53, 271, 359),
-    (38, 51),
-    (104, 225, 293),
-    (10, 82, 184),
-    (73, 194, 320, 359),
-    (139, 171, 247),
-    (20, 318),
-    (126,),
-    (171, 284),
-    (148, 245, 383),
-    (7, 332, 357),
-    (4, 195),
-    (49, 212, 357),
-    (121, 148),
-    (69, 172, 207),
-    (39, 59, 344),
-    (3, 251),
-    (16, 81, 224),
-    (227, 255, 298, 356),
-    (198,),
-    (206, 247),
-    (23, 28, 130, 143),
-    (5, 170, 362),
-    (19, 121, 131, 201),
-    (108, 211, 297, 366),
-    (64, 119, 211),
-    (54, 100, 109, 116, 342),
-    (21, 66, 120, 177, 258, 275),
-    (144, 156, 199, 323),
-    (98, 292),
-    (174, 201, 234, 257),
-    (31, 319, 334),
-    (22, 55, 154, 231, 242, 273),
-    (14, 71, 135, 315, 348),
-    (163, 298, 325, 328),
-    (24, 33, 55, 56, 97),
-    (20, 334),
+DECODE_INPUTS = (513, 14980, 369, 3122)
+# Each input adds only the previously absent expert IDs, in layer order.
+DECODE_GROUPS = (
+    (  # 513
+        (41, 111, 318), (120, 318, 343), (18, 27), (53, 271, 359),
+        (38, 51), (104, 225, 293), (10, 82, 184), (73, 194, 320, 359),
+        (139, 171, 247), (20, 318), (126,), (171, 284),
+        (148, 245, 383), (7, 332, 357), (4, 195), (49, 212, 357),
+        (121, 148), (69, 172, 207), (39, 59, 344), (3, 251),
+        (16, 81, 224), (227, 255, 298, 356), (198,), (206, 247),
+        (23, 28, 130, 143), (5, 170, 362), (19, 121, 131, 201), (108, 211, 297, 366),
+        (64, 119, 211), (54, 100, 109, 116, 342), (21, 66, 120, 177, 258, 275), (144, 156, 199, 323),
+        (98, 292), (174, 201, 234, 257), (31, 319, 334), (22, 55, 154, 231, 242, 273),
+        (14, 71, 135, 315, 348), (163, 298, 325, 328), (24, 33, 55, 56, 97), (20, 334),
+    ),
+    (  # 14980
+        (66, 258), (8, 143, 367), (98, 181), (39, 290),
+        (68, 124, 355), (88, 137, 380), (304,), (90, 101, 198, 309),
+        (203, 278), (189, 366), (66,), (60, 187),
+        (97, 352, 369), (196, 329), (178,), (90, 148, 205),
+        (235, 238, 310), (331,), (191, 365), (0, 350, 361),
+        (58, 369), (186, 239, 348), (301,), (115, 155, 243, 260),
+        (35, 221, 382), (309, 344), (), (359,),
+        (235, 334, 354), (263, 302), (61, 164, 232), (58, 250),
+        (65,), (19, 81), (27, 156, 232, 237), (11, 64, 232, 383),
+        (28, 62, 367), (28, 31, 112, 174, 243), (23, 70, 71, 123, 139, 159), (8, 144, 250, 349),
+    ),
+    (  # 369
+        (73, 115, 273, 356), (333, 340), (132,), (102, 180),
+        (90, 137, 220, 337), (312, 342), (301,), (38, 319),
+        (13,), (190, 198), (141, 275), (32, 186, 234, 352),
+        (350, 361), (134, 172, 184), (), (32, 292, 311, 324),
+        (134, 140, 266), (79, 304), (94, 309), (56, 269, 343),
+        (1, 44, 95), (167, 172, 178, 342), (227,), (34, 173, 183, 236),
+        (266, 296), (221, 230, 234), (164, 308, 355, 374), (99, 273),
+        (29, 260, 289), (345,), (83, 106, 241, 300), (145, 180),
+        (), (75, 94, 137), (16, 130, 331), (130, 247),
+        (58, 253, 268), (60, 142, 311), (87, 149, 251, 346), (1, 83, 331, 351, 356, 362),
+    ),
+    (  # 3122
+        (269, 288), (55, 104, 114), (86, 184), (76, 190),
+        (), (120, 253), (51, 245), (24, 231),
+        (25, 206, 250), (170,), (), (301,),
+        (113, 201, 370), (236, 335), (7,), (2, 246, 248, 249, 266),
+        (), (), (247, 293), (123, 207, 230),
+        (), (55, 56, 292), (341, 353), (5, 14, 287),
+        (277, 311), (47,), (237, 264, 266, 362, 377), (133, 308, 327, 371),
+        (3, 34, 69, 94), (37, 252, 366), (36, 127, 342, 380), (124, 213, 255, 261, 267),
+        (60, 103, 128, 274), (46, 61, 298, 314, 340), (101, 245, 337), (50, 68, 277, 325, 340),
+        (74, 108, 242, 342, 343), (36, 38, 46, 194, 259, 295), (25, 58, 189, 323, 350, 352), (13, 21, 49, 133, 306, 370),
+    ),
 )
 # Text layer -> (original table shard, row count), in prime allocation order.
 ENGRAM = {1: (47, 384006168), 14: (48, 384016682)}
@@ -324,9 +333,17 @@ def fetch_expert(directory, layer, expert, workers):
     write_slice(output, tensors, workers, layer)
 
 
-def fetch_decode(directory, workers):
+def decode_experts(predictions):
+    if not 2 <= predictions <= len(DECODE_INPUTS) + 1:
+        raise ValueError("unsupported fixture length")
+    return tuple(tuple(sorted(i for group in layer for i in group))
+                 for layer in zip(*DECODE_GROUPS[:predictions - 1]))
+
+
+def fetch_decode(directory, workers, predictions=2):
+    required = decode_experts(predictions)
     # The CPU and GPU execution paths never import these fixture IDs.
-    for pos, token in enumerate(DECODE_INPUTS, len(TOKENS)):
+    for pos, token in enumerate(DECODE_INPUTS[:predictions - 1], len(TOKENS)):
         prefix = (TOKENS + DECODE_INPUTS)[:pos + 1]
         for layer in (0, *ENGRAM):
             output = directory / f"extra-{layer}-{pos}.safetensors"
@@ -339,7 +356,7 @@ def fetch_decode(directory, workers):
             else:
                 tensors = list(engram_tensors(directory, layer, prefix))
             write_slice(output, tensors, workers, layer)
-    for layer, experts in enumerate(DECODE_EXPERTS):
+    for layer, experts in enumerate(required):
         for expert in experts:
             fetch_expert(directory, layer, expert, workers)
 
@@ -348,6 +365,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
+    parser.add_argument("--decode-tokens", type=int, choices=range(2, len(DECODE_INPUTS) + 2),
+                        help="Number of greedy predictions to prepare with --decode-only (default 2)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--base-only", action="store_true")
     mode.add_argument("--decode-only", action="store_true",
@@ -356,9 +375,11 @@ def main():
                       help="Download just the optional final RMS norm and vocabulary projection")
     parser.add_argument("--layers", type=int, choices=range(1, len(EXPERTS) + 1), default=len(EXPERTS))
     args = parser.parse_args()
+    if args.decode_tokens is not None and not args.decode_only:
+        parser.error("--decode-tokens requires --decode-only")
     args.dir.mkdir(parents=True, exist_ok=True)
     if args.decode_only:
-        fetch_decode(args.dir, args.workers)
+        fetch_decode(args.dir, args.workers, args.decode_tokens or 2)
         print("Verified DeepSeek decoding slices in", args.dir)
         return
     if args.head_only:

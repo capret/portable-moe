@@ -28,14 +28,17 @@ class DeepSeekFixtureTests(unittest.TestCase):
     def test_manifest_covers_each_routed_expert_and_table(self):
         names = {"engram-1.safetensors", "engram-14.safetensors", "engram-map.bin", fetch.HEAD_FILE}
         self.assertEqual(len(fetch.EXPERTS), 40)
-        self.assertEqual(len(fetch.DECODE_EXPERTS), len(fetch.EXPERTS))
+        self.assertEqual(len(fetch.DECODE_GROUPS), len(fetch.DECODE_INPUTS))
+        for group in fetch.DECODE_GROUPS:
+            self.assertEqual(len(group), len(fetch.EXPERTS))
+        supplemental = fetch.decode_experts(1 + len(fetch.DECODE_INPUTS))
         for pos, token in enumerate(fetch.DECODE_INPUTS, len(fetch.TOKENS)):
             self.assertTrue(0 <= token < 129280)
             names.update(f"extra-{layer}-{pos}.safetensors" for layer in (0, *fetch.ENGRAM))
         for layer, experts in enumerate(fetch.EXPERTS):
             names.add(f"block-{layer}.safetensors")
             self.assertEqual(list(experts), sorted(set(experts)))
-            extra = fetch.DECODE_EXPERTS[layer]
+            extra = supplemental[layer]
             self.assertEqual(list(extra), sorted(set(extra) - set(experts)))
             self.assertTrue(all(0 <= i < 384 for i in experts + extra))
             names.update(f"expert-{layer}-{i}.safetensors" for i in experts + extra)
@@ -49,11 +52,18 @@ class DeepSeekFixtureTests(unittest.TestCase):
             names = [f"extra-{i}-{p}.safetensors" for i in (0, *fetch.ENGRAM)
                      for p in range(len(fetch.TOKENS), len(fetch.TOKENS) + len(fetch.DECODE_INPUTS))]
             names.extend(f"expert-{i}-{expert}.safetensors"
-                         for i, ids in enumerate(fetch.DECODE_EXPERTS) for expert in ids)
+                         for i, ids in enumerate(fetch.decode_experts(1 + len(fetch.DECODE_INPUTS)))
+                         for expert in ids)
             for name in names:
                 (root / name).touch()
             fetch.fetch_decode(root, 1)
+            self.assertEqual(verify.call_count, 3 + 126)
+            verify.reset_mock()
+            fetch.fetch_decode(root, 1, 1 + len(fetch.DECODE_INPUTS))
             self.assertCountEqual(names, [call.args[0].name for call in verify.call_args_list])
+            for length in [1, 2 + len(fetch.DECODE_INPUTS)]:
+                with self.assertRaisesRegex(ValueError, "fixture length"):
+                    fetch.fetch_decode(root, 1, length)
 
     def test_second_engram_shard_uses_its_own_row_count_and_offsets(self):
         name = "layers.14.engram.embed.weight"

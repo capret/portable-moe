@@ -11,6 +11,7 @@ use crate::gpu::{
 use anyhow::{Result, ensure};
 pub(super) use cache::{Cache as WeightCache, Key, WeightStats};
 pub(super) use chunks::Packed;
+pub(super) use experts::{EXPERT_BYTES, Part};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     time::Duration,
@@ -23,7 +24,9 @@ pub(super) const CHUNK: usize = 1024;
 const SHADER: &str = concat!(
     include_str!("block.wgsl"),
     "\n",
-    include_str!("transform.wgsl")
+    include_str!("transform.wgsl"),
+    "\n",
+    include_str!("expert_fp4.wgsl")
 );
 const MAX_VALUES: usize = 64 * 512;
 const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
@@ -43,6 +46,8 @@ pub struct Work {
     pub readback_bytes: u64,
     pub peak_batch_dispatches: usize,
     pub peak_projection_terms: usize,
+    pub staging_bytes: u64,
+    pub staging_reuses: u64,
 }
 
 pub struct Device {
@@ -50,9 +55,15 @@ pub struct Device {
     pub(super) dispatch_pause_ms: u16,
     pub(super) work: Cell<Work>,
     pub(super) weights: RefCell<WeightCache<Matrix>>,
+    // Only ephemeral projection chunks may use these slots. Each job
+    // in an encoder owns a distinct pair until the queue submission.
+    staging: RefCell<Vec<[Option<Buffer>; 2]>>,
+    belt: RefCell<wgpu::util::StagingBelt>,
+    copies: RefCell<Option<CommandEncoder>>,
     layout: BindGroupLayout,
     projection: ComputePipeline,
     fixed: ComputePipeline,
+    expert_fp4: ComputePipeline,
     window: ComputePipeline,
     index: ComputePipeline,
     router: ComputePipeline,
@@ -123,9 +134,13 @@ impl Device {
             dispatch_pause_ms: 0,
             work: Cell::default(),
             weights: RefCell::new(WeightCache::new(None, None, false, false)),
+            staging: RefCell::default(),
+            belt: RefCell::new(wgpu::util::StagingBelt::new(dev.clone(), 8 << 20)),
+            copies: RefCell::default(),
             layout,
             projection: pipeline("project"),
             fixed: pipeline("project_fixed"),
+            expert_fp4: pipeline("expert_fp4"),
             window: pipeline("window"),
             index: pipeline("score_index"),
             router: pipeline("route"),
@@ -198,9 +213,77 @@ impl Device {
         let bytes = (data.len() + scales.map_or(0, <[u8]>::len)) as u64;
         let shape = key.shape;
         let bits = key.bits;
-        self.weights.borrow_mut().get_or_upload(key, bytes, || {
+        self.weights.borrow_mut().get_or_upload(key, bytes, |_| {
             self.matrix("DeepSeek weight", shape, bits, data, scales)
         })
+    }
+
+    // Refill a slot only after submitting the previous batch. All transfer
+    // commands precede the batch's compute commands on the same queue.
+    // Cached matrices must never alias a streaming slot.
+    fn projection_weight(&self, chunk: chunks::Chunk<'_>, job: usize) -> Result<Matrix> {
+        let chunks::Chunk { key, data, scales } = chunk;
+        let bytes = (data.len() + scales.map_or(0, <[u8]>::len)) as u64;
+        let [rows, cols] = key.shape;
+        let bits = key.bits;
+        self.weights
+            .borrow_mut()
+            .get_or_upload(key, bytes, |retain| {
+                if retain {
+                    return self.matrix("DeepSeek weight", [rows, cols], bits, data, scales);
+                }
+                ensure!(job < 8, "too many streamed projections in a batch");
+                let mut slots = self.staging.borrow_mut();
+                if slots.len() <= job {
+                    slots.resize_with(job + 1, Default::default);
+                }
+                let [values, factors] = &mut slots[job];
+                let data = self.stage(values, data)?;
+                let scales = match scales {
+                    Some(raw) => self.stage(factors, raw)?,
+                    None => self.empty.clone(),
+                };
+                Ok(Matrix {
+                    data,
+                    scales,
+                    rows,
+                    cols,
+                    bits,
+                })
+            })
+    }
+
+    fn stage(&self, slot: &mut Option<Buffer>, data: &[u8]) -> Result<Buffer> {
+        let mut work = self.work.get();
+        let size = data.len() as u64;
+        let buf = if let Some(buf) = slot.as_ref().filter(|b| b.size() >= size) {
+            ensure!(
+                size > 0 && size.is_multiple_of(4),
+                "invalid streamed weight size"
+            );
+            let mut copies = self.copies.borrow_mut();
+            let encoder = copies.get_or_insert_with(|| {
+                self.gpu
+                    .raw_device
+                    .create_command_encoder(&Default::default())
+            });
+            let mut view = self.belt.borrow_mut().write_buffer(
+                encoder,
+                buf,
+                0,
+                BufferSize::new(size).unwrap(),
+            );
+            view.slice(..).copy_from_slice(data);
+            work.staging_reuses += 1;
+            buf.clone()
+        } else {
+            let buf = self.upload("DeepSeek streamed weight", data)?;
+            work.staging_bytes += size - slot.as_ref().map_or(0, Buffer::size);
+            *slot = Some(buf.clone());
+            buf
+        };
+        self.work.set(work);
+        Ok(buf)
     }
 
     fn run(
@@ -292,7 +375,14 @@ impl Device {
     // ordering handles dependencies. Pacing still drains every batch
     // before sleeping, even if there is no mapped output.
     fn submit(&self, enc: CommandEncoder, dispatches: usize, bytes: u64) -> Result<Vec<f32>> {
-        self.gpu.queue.submit([enc.finish()]);
+        if let Some(copies) = self.copies.borrow_mut().take() {
+            let mut belt = self.belt.borrow_mut();
+            belt.finish();
+            self.gpu.queue.submit([copies.finish(), enc.finish()]);
+            belt.recall();
+        } else {
+            self.gpu.queue.submit([enc.finish()]);
+        }
         let dev = &self.gpu.raw_device;
         let values = if bytes != 0 {
             let slice = self.readback.slice(..bytes);

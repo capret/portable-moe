@@ -204,6 +204,29 @@ def query_key_scores(q, kv):
     return q @ kv.T
 
 
+def ordered_attention(scores, mask, kv, sink):
+    """Sum only visible keys, in causal order, with 64-column reduction tiles."""
+    result = np.empty((*scores.shape[:2], kv.shape[1]), dtype=np.float32)
+    for i, visible in enumerate(mask):
+        logits = scores[i][:, visible]
+        peak = logits.max(-1, keepdims=True)
+        weights = activation_exp(logits - peak)
+        denominator = np.zeros_like(peak)
+        for start in range(0, weights.shape[1], 64):
+            tile = weights[:, start:start + 64]
+            while tile.shape[1] > 1:
+                if tile.shape[1] % 2:
+                    tile = np.pad(tile, ((0, 0), (0, 1)))
+                tile = tile[:, ::2] + tile[:, 1::2]
+            denominator += tile
+        denominator += activation_exp(sink[:, None] - peak)
+        values = np.zeros_like(result[i])
+        for prob, row in zip(bf(weights).T, kv[visible]):
+            values += prob[:, None] * row
+        result[i] = bf(values / denominator)
+    return result
+
+
 def attention(t, x, layer, shared):
     source = source_layer(layer)
     compressed = source is not None
@@ -233,11 +256,15 @@ def attention(t, x, layer, shared):
     # model.py passes head_dim**-0.5 to sparse_attn. kernel.py multiplies
     # the FP32 scores by this scale before rounding softmax weights to BF16.
     scores = query_key_scores(q, kv) * np.float32(q.shape[-1] ** -0.5)
-    scores = np.where(mask[:, None, :], scores, -np.inf)
-    peak = scores.max(-1, keepdims=True)
-    weights = np.exp(scores - peak)
-    denom = weights.sum(-1, keepdims=True) + np.exp(t["attn.attn_sink"][:, None] - peak)
-    out = rotate(bf((bf(weights) @ kv) / denom), -1, compressed).reshape(len(x), -1)
+    if ORDERED:
+        output = ordered_attention(scores, mask, kv, t["attn.attn_sink"])
+    else:
+        scores = np.where(mask[:, None, :], scores, -np.inf)
+        peak = scores.max(-1, keepdims=True)
+        weights = np.exp(scores - peak)
+        denom = weights.sum(-1, keepdims=True) + np.exp(t["attn.attn_sink"][:, None] - peak)
+        output = bf((bf(weights) @ kv) / denom)
+    out = rotate(output, -1, compressed).reshape(len(x), -1)
     return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8)), details, shared
 
 
@@ -320,12 +347,26 @@ def engram(directory, layer, x, tokens=TOKENS):
     kv = linear(t, "engram.wkv", bf(np.stack(embedding).reshape(len(x), -1)))
     keys = kv[:, :-5120].reshape(x.shape)
     weight = t["engram.q_weight"].astype(np.float32) * t["engram.k_weight"].astype(np.float32)
+    return engram_gate(x, keys, weight, kv[:, None, -5120:])
+
+
+def engram_gate(x, keys, weight, value):
+    if ORDERED:
+        # The two RMS reductions stay in FP32. The signed dot uses
+        # wide accumulation before multiplying the two reciprocals.
+        dot = (x * weight * keys).sum(-1, dtype=np.float64).astype(np.float32)
+        inv_x, inv_k = (1 / np.sqrt((v * v).mean(-1) + 1e-20) for v in (x, keys))
+        dot *= inv_x * inv_k
+        dot *= 1 / np.sqrt(np.float32(5120))
+        logit = np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)
+        gate = 1 / (1 + activation_exp(-logit))
+        return bf(x + gate[:, :, None] * value)
     dot = (x * weight * keys).sum(-1)
     for v in (x, keys):
         dot /= np.sqrt((v*v).mean(-1) + 1e-20)
     dot /= np.sqrt(np.float32(5120))
     gate = np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)
-    return bf(x + kv[:, None, -5120:] / (1 + np.exp(-gate[:, :, None])))
+    return bf(x + value / (1 + np.exp(-gate[:, :, None])))
 
 
 def block_input(directory, t, layer, previous, tokens=TOKENS):
@@ -545,6 +586,22 @@ def compare_head(actual, expected, *, exact, tokens=TOKENS):
         raise ValueError("vocabulary score mismatch")
 
 
+def check_timing(timing, predictions, paced):
+    """A resumed first prediction is not a feedback step. Never count it in the rate."""
+    first = timing["first_prediction_ms"]
+    steps = timing["decode_ms"]
+    if (len(steps) != predictions - 1 or not np.isfinite([first, *steps]).all()
+            or first < 0 or any(ms < 0 for ms in steps)):
+        raise ValueError("invalid decode timings")
+    rate = timing.get("decode_tokens_per_second")
+    total = sum(steps)
+    if paced or total == 0:
+        if rate is not None:
+            raise ValueError("unexpected decode rate")
+    elif rate is None or not np.isclose(rate, len(steps) * 1000 / total, rtol=1e-9, atol=0):
+        raise ValueError("inconsistent decode rate")
+
+
 def decode_inputs(trace, prompt=TOKENS):
     """Use the emitted IDs as inputs, then check every greedy choice independently."""
     generated = trace["generated"]
@@ -552,6 +609,8 @@ def decode_inputs(trace, prompt=TOKENS):
             or any(type(t) is not int or not 0 <= t < 129280 for t in generated)
             or 1 in generated[:-1]):
         raise ValueError("invalid greedy sequence")
+    if "timing" in trace:
+        check_timing(trace["timing"], len(generated), trace.get("wgpu", {}).get("dispatch_pause_ms", 0))
     tokens = list(prompt)
     for i, (token, step) in enumerate(zip(generated, trace["steps"])):
         if step["tokens"] != tokens or step["next_token"] != token:
@@ -592,7 +651,12 @@ def check_decode_work(report):
     uploaded = weights["uploaded_bytes"]
     reused = weights["reused_bytes"]
     resident = weights["resident_bytes"]
+    expert_bytes = 3 * 2304 * 5120 // 32 * 17
     if not (0 <= resident <= min(uploaded, weights["budget_bytes"]) and uploaded > 0
+            and 0 <= weights.get("expert_resident_bytes", 0) <= resident
+            and 0 <= weights.get("expert_uploaded_bytes", 0) <= uploaded
+            and 0 <= weights.get("expert_file_skips", 0) * expert_bytes
+            <= weights.get("expert_reused_bytes", 0) <= reused
             and reused >= 0 and weights["hits"] >= 0
             and bool(weights["hits"]) == bool(reused) and (resident or not reused)):
         raise ValueError("inconsistent weight cache counters")
@@ -687,7 +751,7 @@ def main():
     args = parser.parse_args()
     ORDERED = args.ordered
     if ORDERED:
-        print("Ordered FP32 mixing and expert operations")
+        print("Ordered attention, Engram, mixing and expert operations")
     WIDE_QK = args.wide_qk
     if WIDE_QK:
         print("Attention QK reduction in FP64")
