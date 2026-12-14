@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
-//! layers and the first two groups sharing compressed KV and index selections.
+//! layers and the first three groups sharing compressed KV and index selections.
 mod compression;
 mod device;
 mod engram;
@@ -20,7 +20,7 @@ const WINDOW: usize = 128;
 // Include the first query with more completed pairs than the indexer
 // can select. The replay keeps full intermediate tensors for comparison.
 const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
-pub const BLOCKS: usize = 14;
+pub const BLOCKS: usize = 20;
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
@@ -240,7 +240,7 @@ pub struct Output {
     pub compression: Option<compression::Trace>,
 }
 
-/// Run through the first two compressed groups. All source files
+/// Run through the first three compressed groups. All source files
 /// must stay immutable until this returns. One layer's weights reside on
 /// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
@@ -336,7 +336,11 @@ fn run_block(
         attention.push(output);
         let f = ffn_mix.compute(dev, &residual)?;
         let mut x = norm(&collapse(&residual, a.pre), &ffn_norm);
-        let logits = dev.project(&router, &x)?;
+        let logits: Vec<f32> = dev
+            .project_control(&router, &x)?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
         let (ids, probs) = dev.route(&logits, &bias)?;
         experts.push(ids);
         weights.push(probs);
@@ -429,10 +433,11 @@ mod tests {
                 [222, 44, 90, 284, 353, 202],
             ],
         ];
-        // The two source traces outlive the reused GPU buffer.
+        // The three source traces outlive the reused GPU buffer.
         assert_ne!(auto[2].compression, auto[8].compression);
+        assert_ne!(auto[8].compression, auto[14].compression);
         let short = run(root, &REPLAY[..3], None, BLOCKS)?;
-        for source in [2, 8] {
+        for source in [2, 8, 14] {
             let trace = auto[source].compression.as_ref().unwrap();
             assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
             assert_eq!(trace.compressed.len(), 2);
@@ -479,7 +484,7 @@ mod tests {
                 a.report.cache.loads as u64 * Expert::BYTES
             );
         }
-        assert_eq!(uploaded, 2 * 592);
+        assert_eq!(uploaded, 3 * 592);
 
         // Control: discard all cached state before each consumer, then
         // recompute the source from its original input. This
@@ -534,6 +539,16 @@ mod tests {
         let (ids, weights) = dev.route(&[0.; 384], &buf)?;
         assert_eq!(ids, [382, 0, 1, 2, 3, 4]);
         assert!(weights.iter().all(|v| (*v - 0.25).abs() < 1e-6));
+
+        // log(1+exp(x)) in FP32 rounds these two to the same value.
+        // Preserve the larger score instead of breaking a false tie by ID.
+        let no_bias = dev.upload("no bias", bytemuck::cast_slice(&[0f32; 384]))?;
+        let mut close = [-20.; 384];
+        close[..5].fill(1.);
+        close[5] = -6.;
+        close[6] = -5.99999;
+        let (ordered, _) = dev.route(&close, &no_bias)?;
+        assert_eq!(ordered, [0, 1, 2, 3, 4, 6]);
 
         // Equal logits including the sink. Verify the inactive tail, a
         // full window, then replacement of the first position at wrap.

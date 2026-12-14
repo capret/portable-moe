@@ -22,7 +22,7 @@ REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
 BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 TOKENS = (0, 19923, 2058, 3)  # BOS, Hello, space + world, !
-# Union of the NumPy oracle's 24 choices per block. The Rust router sees all 384 candidates.
+# Union of observed CPU and GPU routes for this replay. The runtime scores all 384.
 EXPERTS = (
     (104, 124, 152, 155, 198, 206, 209, 215, 231, 236, 242, 250, 254, 256, 275, 277, 340),
     (7, 36, 49, 73, 78, 80, 101, 105, 144, 194, 227, 310, 334, 348, 349, 355, 362, 369, 382),
@@ -30,15 +30,23 @@ EXPERTS = (
     (54, 65, 100, 123, 141, 178, 200, 205, 222, 232, 247, 256, 270, 273, 282, 307, 330, 332, 343, 368, 378),
     (16, 19, 44, 59, 67, 112, 127, 139, 178, 188, 193, 255, 287, 306, 317, 325, 343, 358),
     (5, 37, 44, 51, 55, 83, 95, 98, 109, 150, 160, 169, 176, 211, 226, 237, 262, 304, 345),
-    (37, 58, 61, 75, 111, 130, 243, 257, 258, 259, 298, 318, 322, 323, 339, 359, 368),
+    (37, 58, 61, 75, 111, 130, 243, 257, 258, 259, 298, 318, 322, 323, 339, 359, 368, 376),
     (4, 6, 13, 30, 35, 51, 72, 81, 141, 171, 189, 211, 213, 250, 294, 304, 336, 357),
     (84, 89, 112, 113, 157, 213, 237, 270, 294, 299, 301, 302, 304, 314, 322, 331, 333, 349, 350, 361, 373),
-    (23, 25, 35, 46, 63, 66, 80, 93, 105, 108, 171, 209, 221, 224, 303, 306),
+    (23, 25, 35, 46, 63, 66, 80, 83, 93, 105, 108, 171, 209, 221, 224, 303, 306),
     (32, 36, 43, 102, 112, 136, 203, 211, 239, 266, 269, 281, 292, 323, 328, 332, 352, 354, 359),
     (13, 14, 30, 31, 68, 79, 89, 128, 165, 167, 174, 213, 226, 240, 241, 264, 270, 295, 343, 367),
-    (23, 71, 83, 122, 128, 132, 133, 144, 153, 154, 202, 271, 305, 313, 318, 324, 364, 374),
+    (23, 55, 71, 83, 122, 128, 132, 133, 144, 153, 154, 202, 271, 305, 313, 318, 324, 364, 374),
     (38, 67, 75, 96, 108, 111, 123, 125, 182, 211, 221, 226, 233, 300, 313, 331, 354, 375),
+    (12, 33, 88, 96, 118, 150, 169, 172, 187, 199, 221, 223, 266, 274, 276, 291, 297, 320, 363, 379, 380),
+    (19, 39, 70, 83, 85, 89, 109, 143, 194, 197, 221, 229, 242, 258, 291, 294, 318, 355, 371),
+    (3, 6, 21, 23, 29, 95, 117, 118, 160, 175, 188, 191, 202, 209, 250, 284, 347, 375, 378),
+    (0, 9, 40, 43, 78, 108, 146, 152, 212, 265, 274, 311, 329, 356, 357, 378, 379),
+    (18, 108, 123, 147, 148, 220, 231, 307, 312, 314, 325, 343, 350, 354, 359, 375),
+    (5, 14, 32, 39, 98, 99, 100, 103, 130, 137, 147, 148, 188, 227, 259, 313, 325, 362, 367, 370),
 )
+# Text layer -> (original table shard, row count), in prime allocation order.
+ENGRAM = {1: (47, 384006168), 14: (48, 384016682)}
 CHUNK = 8 << 20
 
 
@@ -139,6 +147,12 @@ def write_slice(path, tensors, workers, layer):
 def token_map(directory):
     """Normalize the pinned tokenizer once for the Rust runtime."""
     import numpy as np
+
+    output = directory / "engram-map.bin"
+    if output.exists():
+        verify(output)
+        return np.fromfile(output, dtype="<u4")
+
     from tokenizers import Tokenizer, normalizers
 
     path = directory / "tokenizer.json"
@@ -165,7 +179,6 @@ def token_map(directory):
         vocab[i] = keys.setdefault(key, len(keys))
     if len(vocab) != 129280 or len(keys) != 99092:
         raise ValueError(f"unexpected Engram vocabulary {len(vocab)} -> {len(keys)}")
-    output = directory / "engram-map.bin"
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
         temp = Path(file.name)
         file.write(vocab.tobytes())
@@ -177,14 +190,15 @@ def token_map(directory):
     return vocab
 
 
-def engram_rows(vocab):
-    """Generate the 24 disjoint bucket indices per token for layer 1."""
+def engram_rows(vocab, layer):
+    """The second table continues the prime sequence but starts at row zero."""
     import numpy as np
-    rng = np.random.default_rng(10007)
+    slot = list(ENGRAM).index(layer)
+    rng = np.random.default_rng(10007 * layer)
     factors = 2 * rng.integers(0, (2**63 - 1) // 99092 // 2, 4, dtype=np.int64) + 1
-    primes = [n for n in range(16000001, 16001000, 2)
-              if all(n % i for i in range(3, isqrt(n) + 1, 2))][:24]
-    if sum(primes) != 384006168:
+    primes = [n for n in range(16000001, 16002000, 2)
+              if all(n % i for i in range(3, isqrt(n) + 1, 2))][24 * slot:24 * (slot + 1)]
+    if sum(primes) != ENGRAM[layer][1]:
         raise ValueError("bad Engram table geometry")
     ids = np.pad(vocab[list(TOKENS)], (3, 0), constant_values=vocab[2])
     history = np.lib.stride_tricks.sliding_window_view(ids, 4)[:, ::-1]
@@ -192,21 +206,24 @@ def engram_rows(vocab):
     return np.repeat(hashes, 8, axis=1) % primes + np.cumsum([0, *primes[:-1]])
 
 
-def engram_tensors(directory):
-    rows = sorted(set(engram_rows(token_map(directory)).ravel().tolist()))
-    base, layout = header(47)
+def engram_tensors(directory, layer):
+    shard, row_count = ENGRAM[layer]
+    rows = sorted(set(engram_rows(token_map(directory), layer).ravel().tolist()))
+    base, layout = header(shard)
     for key in layout:
+        if not key.startswith(f"layers.{layer}.engram."):
+            continue
         if ".embed." not in key:
-            yield tensor(47, base, layout, key)
+            yield tensor(shard, base, layout, key)
             continue
         entry = layout[key]
         start, end = entry["data_offsets"]
         count, width = entry["shape"]
-        if count != 384006168 or width not in (8, 256) or end - start != count * width:
+        if count != row_count or width not in (8, 256) or end - start != count * width:
             raise ValueError("unexpected Engram table")
         for i in rows:
             name = key.replace(".embed.", f".embed.{i}.")
-            yield name, entry["dtype"], [width], 47, base + start + i * width, width
+            yield name, entry["dtype"], [width], shard, base + start + i * width, width
 
 
 def main():
@@ -230,10 +247,10 @@ def main():
                 emb_base, emb = header(2)
                 tensors.extend(tensor(2, emb_base, emb, "embed.weight", t) for t in TOKENS)
             write_slice(output, tensors, args.workers, layer)
-        if layer == 1:
-            output = args.dir / "engram-1.safetensors"
+        if layer in ENGRAM:
+            output = args.dir / f"engram-{layer}.safetensors"
             if not output.exists():
-                write_slice(output, list(engram_tensors(args.dir)), args.workers, layer)
+                write_slice(output, list(engram_tensors(args.dir, layer)), args.workers, layer)
             else:
                 verify(output)
                 if (args.dir / "engram-map.bin").exists():

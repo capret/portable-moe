@@ -68,6 +68,81 @@ fn project(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     if(lane==0u){out[group.x]=partial[0];}
 }
 
+// A BF16 activation (8 significant bits) times a BF16 or FP32 weight
+// (at most 24 bits) has an exact u32 mantissa product. Align to the
+// largest exponent in the row, then sum three signed base-65536 digits.
+// At most 20480 terms contribute to any digit, so i32 cannot overflow.
+// Integer reductions avoid floating point reassociation across backends.
+var<workgroup> powers:array<u32,64>;
+var<workgroup> digits:array<vec3i,64>;
+
+fn exponent(bits:u32) -> u32 {
+    return max(1u, (bits >> 23u) & 255u);
+}
+
+fn significand(bits:u32) -> u32 {
+    return (bits & 0x7fffffu) | select(0u, 0x800000u, (bits & 0x7f800000u) != 0u);
+}
+
+fn aligned(m:u32, delta:u32) -> vec3i {
+    // Shifts in WGSL wrap at 32, so explicitly mask out empty digits.
+    let lo = select(m >> ((delta-16u)&31u), m << ((16u-delta)&31u), delta<16u);
+    let mid = m >> (delta&31u);
+    let hi = m >> ((16u+delta)&31u);
+    return vec3i(vec3u(select(0u, lo & 65535u, delta<48u),
+                       select(0u, mid & 65535u, delta<32u),
+                       select(0u, hi, delta<16u)));
+}
+
+@compute @workgroup_size(64)
+fn project_control(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+    var peak = 0u;
+    for (var k=4u*lane; k<op.x; k+=256u) {
+        let w = bitcast<vec4u>(weight4(group.x,k));
+        for (var j=0u; j<4u; j++) {
+            let a = bitcast<u32>(x[k+j]);
+            if (significand(a)!=0u && significand(w[j])!=0u) {
+                peak = max(peak, exponent(a)+exponent(w[j]));
+            }
+        }
+    }
+    powers[lane] = peak;
+    workgroupBarrier();
+    for (var s=32u; s>0u; s>>=1u) {
+        if (lane<s) { powers[lane]=max(powers[lane],powers[lane+s]); }
+        workgroupBarrier();
+    }
+    peak = powers[0];
+    var sum = vec3i(0);
+    for (var k=4u*lane; k<op.x; k+=256u) {
+        let w = bitcast<vec4u>(weight4(group.x,k));
+        for (var j=0u; j<4u; j++) {
+            let a = bitcast<u32>(x[k+j]);
+            let m = (significand(a)>>16u) * significand(w[j]);
+            let d = aligned(m, peak - exponent(a) - exponent(w[j]));
+            sum += select(d, -d, ((a^w[j])>>31u)!=0u);
+        }
+    }
+    digits[lane]=sum;
+    workgroupBarrier();
+    for (var s=32u; s>0u; s>>=1u) {
+        if (lane<s) { digits[lane]+=digits[lane+s]; }
+        workgroupBarrier();
+    }
+    if (lane==0u) {
+        // Carry in signed arithmetic. Each output digit fits exactly in f32.
+        let a = digits[0];
+        let mid = a.y + (a.x >> 16u);
+        let hi = a.z + (mid >> 16u);
+        let i = 5u*group.x;
+        out[i] = f32(hi >> 16u);
+        out[i+1u] = f32(hi & 65535);
+        out[i+2u] = f32(mid & 65535);
+        out[i+3u] = f32(a.x & 65535);
+        out[i+4u] = f32(peak);
+    }
+}
+
 // Each position has one key, shared by 32 query heads. The tail of
 // the input holds the learned per-head weights including 1/sqrt(32*128).
 @compute @workgroup_size(32)
@@ -186,10 +261,13 @@ fn winner(a:u32,b:u32)->u32 {
 fn route(@builtin(local_invocation_index) lane:u32){
     for(var i=lane;i<384u;i+=128u){
         let v=x[i];
-        // log(1+exp(v)) loses precision for strongly negative inputs.
-        let a=exp(-abs(v));
-        let soft=max(v,0.)+select(log(1.+a),a*(1.-0.5*a),a<0.001);
-        let s=sqrt(soft);
+        // Evaluate log1p(a) without cancellation near zero using the
+        // first three terms of 2*atanh(a/(2+a)), with t < 1/17.
+        let a = exp(-abs(v));
+        let t = a/(2.+a);
+        let small = 2.*t*(1.+t*t*(1./3.+t*t/5.));
+        let soft = max(v,0.) + select(log(1.+a), small, a<0.125);
+        let s = sqrt(soft);
         rank[i]=s+bitcast<f32>(weights[i]);
     }
     workgroupBarrier();

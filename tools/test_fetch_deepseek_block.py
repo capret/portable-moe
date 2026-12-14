@@ -9,8 +9,8 @@ import fetch_deepseek_block as fetch
 
 class DeepSeekFixtureTests(unittest.TestCase):
     def test_manifest_covers_each_routed_expert_and_table(self):
-        names = {"engram-1.safetensors", "engram-map.bin"}
-        self.assertEqual(len(fetch.EXPERTS), 14)
+        names = {"engram-1.safetensors", "engram-14.safetensors", "engram-map.bin"}
+        self.assertEqual(len(fetch.EXPERTS), 20)
         for layer, experts in enumerate(fetch.EXPERTS):
             names.add(f"block-{layer}.safetensors")
             self.assertEqual(list(experts), sorted(set(experts)))
@@ -18,6 +18,23 @@ class DeepSeekFixtureTests(unittest.TestCase):
             names.update(f"expert-{layer}-{i}.safetensors" for i in experts)
         hashes = Path(fetch.__file__).with_name("deepseek41.sha256").read_text()
         self.assertCountEqual(names, [line.split()[1] for line in hashes.splitlines()])
+
+    def test_second_engram_shard_uses_its_own_row_count_and_offsets(self):
+        name = "layers.14.engram.embed.weight"
+        count = 384016682
+        layout = {name: {"shape": [count, 256], "dtype": "F8_E4M3",
+                         "data_offsets": [16, 16 + count * 256]}}
+        with patch.object(fetch, "token_map") as vocab, patch.object(fetch, "engram_rows") as rows, \
+                patch.object(fetch, "header", return_value=(512, layout)) as header:
+            rows.return_value.ravel.return_value.tolist.return_value = [count - 1]
+            tensors = list(fetch.engram_tensors(Path("."), 14))
+            header.assert_called_once_with(48)
+            rows.assert_called_once_with(vocab.return_value, 14)
+            self.assertEqual(tensors, [(f"layers.14.engram.embed.{count-1}.weight",
+                                        "F8_E4M3", [256], 48, 528 + (count-1)*256, 256)])
+            layout[name]["shape"][0] = 384006168
+            with self.assertRaisesRegex(ValueError, "unexpected Engram table"):
+                list(fetch.engram_tensors(Path("."), 14))
 
     def test_reject_whole_shard_or_unrelated_range_before_reading_body(self):
         with patch.object(fetch, "urlopen") as request:

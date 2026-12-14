@@ -13,7 +13,6 @@ use std::{fs::File, path::Path};
 pub const SOURCE: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 pub const REVISION: &str = "08c8657f02291e11b6f6b63e0e16014f8e748518";
 const EMBED: &str = "model-00002-of-00048.safetensors";
-const ENGRAM: &str = "model-00047-of-00048.safetensors";
 
 pub struct Source {
     block: Mmap,
@@ -41,13 +40,14 @@ impl Source {
         let embed = (!sliced && layer == 0)
             .then(|| open(&root.join(EMBED)))
             .transpose()?;
-        let engram = (layer == 1)
-            .then(|| {
-                open(&root.join(if sliced {
-                    "engram-1.safetensors"
+        let engram = super::engram::layout(layer)
+            .map(|layout| {
+                let file = if sliced {
+                    root.join(format!("engram-{layer}.safetensors"))
                 } else {
-                    ENGRAM
-                }))
+                    root.join(layout.shard)
+                };
+                open(&file)
             })
             .transpose()?;
         Ok(Self {
@@ -147,8 +147,10 @@ impl<'a> Weights<'a> {
     }
 
     pub fn engram_row(&self, index: usize, scale: bool) -> Result<&'a [u8]> {
-        const ROWS: usize = 384006168;
-        ensure!(index < ROWS, "invalid Engram row");
+        let rows = super::engram::layout(self.layer)
+            .context("unknown Engram layer")?
+            .row_count();
+        ensure!(index < rows, "invalid Engram row");
         let (key, width, dtype) = if scale {
             ("scale", 8, Dtype::F8_E8M0)
         } else {
@@ -160,7 +162,7 @@ impl<'a> Weights<'a> {
                     format!("missing or invalid Engram row {index} in the replay fixture")
                 })
         } else {
-            let table = self.bytes(&format!("engram.embed.{key}"), &[ROWS, width], dtype)?;
+            let table = self.bytes(&format!("engram.embed.{key}"), &[rows, width], dtype)?;
             Ok(&table[index * width..][..width])
         }
     }
@@ -271,5 +273,87 @@ impl Expert {
         let bytes = open(&root.join(format!("expert-{layer}-{id}.safetensors")))
             .with_context(|| format!("missing routed expert {id} in block {layer}. Check the replay inputs and checkpoint files"))?;
         Self::load(dev, &Weights::read(&bytes, true, layer)?, Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek::{DEFAULT_DIR, REPLAY};
+
+    #[test]
+    #[ignore = "Vulkan"]
+    fn deepseek_signed_reduction_preserves_cancellation() -> Result<()> {
+        let dev = Device::new()?;
+        let mut row = vec![1f32; 4 * WIDTH];
+        row[0] = 2f32.powi(28);
+        row[1] = 0.;
+        row[2] = -row[0];
+        row[3] = -2.5;
+        let expected = (row.len() - 4) as f64 - 2.5;
+        let mut x = vec![1.; row.len()];
+        let raw: Vec<_> = row.iter().copied().chain(row.iter().map(|v| -v)).collect();
+        let m = dev.matrix(
+            "signed cancellation",
+            [2, row.len()],
+            32,
+            bytemuck::cast_slice(&raw),
+            None,
+        )?;
+        assert_eq!(dev.project_control(&m, &x)?, [expected, -expected]);
+        x.fill(0.);
+        assert_eq!(dev.project_control(&m, &x)?, [0., 0.]);
+        x[0] = 1.0001;
+        assert!(dev.project_control(&m, &x).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
+    fn deepseek_control_projection_accuracy() -> Result<()> {
+        let dev = Device::new()?;
+        let source = Source::open_at(Path::new(DEFAULT_DIR), 0)?;
+        let w = source.weights()?;
+        // Pin the inputs for both reductions. Later activations would
+        // otherwise include errors from previous sublayers.
+        for (name, rows, cols, dtype) in [
+            ("hc_attn_fn", 24, 4 * WIDTH, Dtype::F32),
+            ("hc_ffn_fn", 24, 4 * WIDTH, Dtype::F32),
+            ("ffn.gate.weight", 384, WIDTH, Dtype::BF16),
+        ] {
+            let matrix = w.unscaled(&dev, name, [rows, cols], dtype)?;
+            let raw = w.bytes(name, &[rows, cols], dtype)?;
+            let weights = if dtype == Dtype::BF16 {
+                bf16_values(raw)
+            } else {
+                raw.chunks_exact(4)
+                    .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                    .collect()
+            };
+            let (mut baseline, mut accurate, mut norm) = (0., 0., 0.);
+            for token in REPLAY {
+                let x = source.embedding(&w, token)?.repeat(cols / WIDTH);
+                let plain = dev.project(&matrix, &x)?;
+                let control = dev.project_control(&matrix, &x)?;
+                for (i, row) in weights.chunks_exact(cols).enumerate() {
+                    let dot: f64 = row
+                        .iter()
+                        .zip(&x)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum();
+                    baseline += (dot - f64::from(plain[i])).powi(2);
+                    accurate += (dot - control[i]).powi(2);
+                    norm += dot * dot;
+                }
+            }
+            let before = (baseline / norm).sqrt();
+            let after = (accurate / norm).sqrt();
+            eprintln!("{name} relative L2 vs FP64, ordinary {before:e}, fixed point {after:e}");
+            assert!(
+                after < 1e-8 && after <= before,
+                "{name} relative L2 {after:e}"
+            );
+        }
+        Ok(())
     }
 }

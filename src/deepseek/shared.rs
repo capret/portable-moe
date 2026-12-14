@@ -1,4 +1,4 @@
-//! One replay owns a single compressed buffer across both source
+//! One replay owns a single compressed buffer across all three source
 //! groups. The local ring and attention sinks remain private.
 //! All indices are relative to the compressed rows, independent of window length.
 use super::{
@@ -11,13 +11,14 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::ops::Range;
 
-// The first two compressed groups share both KV and index ownership.
-// Later groups need separate scheduling for Engram and candidate selection.
+// The first three compressed groups share both KV and index ownership.
+// Later groups need separate scheduling for index sources and candidate selection.
 pub fn source_for(layer: usize) -> Result<Option<usize>> {
     match layer {
         0..=1 => Ok(None),
         2..=7 => Ok(Some(2)),
         8..=13 => Ok(Some(8)),
+        14..=19 => Ok(Some(14)),
         _ => anyhow::bail!("unsupported DeepSeek layer {layer}"),
     }
 }
@@ -203,11 +204,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_schedule_stops_before_second_engram() -> Result<()> {
+    fn source_schedule_stops_before_candidate_selection() -> Result<()> {
         for (i, owner) in [None, None]
             .into_iter()
             .chain([Some(2); 6])
             .chain([Some(8); 6])
+            .chain([Some(14); 6])
             .enumerate()
         {
             assert_eq!(source_for(i)?, owner);

@@ -15,6 +15,19 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(check is None, "requires the DeepSeek reference dependencies")
 class DeepSeekReferenceTests(unittest.TestCase):
+    def test_engram_table_selection_and_hashes(self):
+        np = check.np
+        vocab = np.arange(129280, dtype=np.int64)
+        vocab[list(check.TOKENS)] = [0, 15844, 1751, 3]
+        for layer, expected in [(1, [5702652, 131476717, 380066193]),
+                                (14, [14361964, 132225184, 372375971])]:
+            ids = check.engram_rows(vocab, layer)
+            np.testing.assert_array_equal(ids[0, [0, 8, 23]], expected)
+            self.assertEqual(len(np.unique(ids)), 96)
+            self.assertLess(ids.max(), check.ENGRAM[layer][1])
+        with self.assertRaises(ValueError):
+            check.engram_rows(vocab, 13)
+
     def test_history_is_causal_and_relative_to_the_shared_rows(self):
         mask = check.selected_mask([[], [0], [0], [0, 1]], 2)
         check.np.testing.assert_array_equal(mask, [[0, 0], [1, 0], [1, 0], [1, 1]])
@@ -26,8 +39,8 @@ class DeepSeekReferenceTests(unittest.TestCase):
 
     def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
         reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
-                        tokens=check.TOKENS) for i in range(14)]
-        for source in (2, 8):
+                        tokens=check.TOKENS) for i in range(20)]
+        for source in (2, 8, 14):
             for i in range(source, source + 6):
                 reports[i]["shared_attention"] = dict(source_layer=source, kv_rows=2, index_entries=4,
                                                        uploaded_bytes=592 if i == source else 0)
@@ -46,17 +59,17 @@ class DeepSeekReferenceTests(unittest.TestCase):
             check.check_shared_reports(reports)
 
     def test_isolated_input_uses_the_correct_group(self):
-        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(14)]
-        for i in (2, 8):
+        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(20)]
+        for i in (2, 8, 14):
             reports[i].update(compressed=[[i]], indices=[[0]])
-        for i in (2, 8):
+        for i in (2, 8, 14):
             self.assertNotIn("shared", check.replay_input(reports, i))
             for layer in range(i + 1, i + 6):
                 rows, ids = check.replay_input(reports, layer)["shared"]
                 self.assertEqual(rows.tolist(), [[i]])
                 self.assertEqual(ids, [[0]])
         with self.assertRaises(ValueError):
-            check.source_layer(14)
+            check.source_layer(20)
 
     def test_drift_probes_vary_one_input_at_a_time(self):
         gpu = {"streams": 1, "next_pre": 2, "shared": 3}
@@ -88,6 +101,18 @@ class DeepSeekReferenceTests(unittest.TestCase):
         self.assertEqual(replay.call_args.args[1], 0)
         np.testing.assert_array_equal(replay.call_args.args[4], gpu["weights"])
         self.assertEqual(replay.call_args.args[5:], previous["ffn"])
+
+    def test_wide_qk_returns_rounded_fp32_scores(self):
+        np = check.np
+        q = np.ones((1, 2, 512), dtype=np.float32)
+        kv = np.zeros((2, 512), dtype=np.float32)
+        kv[0, :3] = [2**27, 1, -(2**27)]
+        kv[1, :2] = [2**27, 1]
+        np.testing.assert_array_equal(check.query_key_scores(q, kv), q @ kv.T)
+        with patch.object(check, "WIDE_QK", True):
+            scores = check.query_key_scores(q, kv)
+        self.assertEqual(scores.dtype, np.float32)
+        np.testing.assert_array_equal(scores, [[[1, 2**27], [1, 2**27]]])
 
     def test_minimum_error_bounds(self):
         gap = check.reference_gap([[0], [1], [-1], [4]], [[0], [1], [1], [5]])

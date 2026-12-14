@@ -14,6 +14,7 @@ pub struct Device {
     pub gpu: &'static Gpu,
     layout: BindGroupLayout,
     projection: ComputePipeline,
+    control: ComputePipeline,
     window: ComputePipeline,
     index: ComputePipeline,
     router: ComputePipeline,
@@ -77,6 +78,7 @@ impl Device {
             gpu,
             layout,
             projection: pipeline("project"),
+            control: pipeline("project_control"),
             window: pipeline("window"),
             index: pipeline("score_index"),
             router: pipeline("route"),
@@ -212,6 +214,34 @@ impl Device {
             [m.cols as u32, (m.rows / groups) as u32, m.bits, 0],
             [m.rows, m.rows],
         )
+    }
+
+    // Only unscaled stream-mixing and routing matrices use this path.
+    // Reconstruct the signed integer before applying the shared exponent.
+    pub fn project_control(&self, m: &Matrix, x: &[f32]) -> Result<Vec<f64>> {
+        ensure!(
+            matches!(m.bits, 16 | 32)
+                && x.len() == m.cols
+                && m.cols.is_multiple_of(4)
+                && m.cols <= 4 * super::WIDTH
+                && x.iter().all(|v| v.is_finite() && v.to_bits() & 65535 == 0),
+            "expected an unscaled matrix and one BF16 input vector"
+        );
+        let values = self.run(
+            &self.control,
+            x,
+            [&m.data, &m.scales],
+            [m.cols as u32, m.rows as u32, m.bits, 0],
+            [m.rows, 5 * m.rows],
+        )?;
+        Ok(values
+            .chunks_exact(5)
+            .map(|row| {
+                let mantissa = row[..4].iter().fold(0i64, |n, &v| n * 65536 + v as i64);
+                // Two exponent biases, 7 + 23 fraction bits, 16 alignment bits.
+                mantissa as f64 * 2f64.powi(row[4] as i32 - (254 + 30 + 16))
+            })
+            .collect())
     }
 
     pub fn index_scores(&self, query: &[f32], keys: &Buffer, count: usize) -> Result<Vec<f32>> {

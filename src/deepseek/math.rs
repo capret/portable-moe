@@ -41,8 +41,12 @@ pub fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
 }
 
 pub fn inv_rms(x: &[f32]) -> f32 {
+    wide_inv_rms(x) as f32
+}
+
+fn wide_inv_rms(x: &[f32]) -> f64 {
     let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64;
-    ((mean + 1e-20).sqrt().recip()) as f32
+    (mean + 1e-20).sqrt().recip()
 }
 
 // The reference rounds each 32-element group to E4M3 with an E8M0
@@ -127,11 +131,11 @@ impl Mixing {
         })
     }
     pub fn compute(&self, dev: &Device, streams: &[f32]) -> Result<Coefficients> {
-        let mut logits = dev.project(&self.projection, streams)?;
-        let inv = inv_rms(streams);
-        for (i, v) in logits.iter_mut().enumerate() {
-            *v = *v * inv * self.scale[(i / 4).min(2)] + self.base[i];
-        }
+        let dot = dev.project_control(&self.projection, streams)?;
+        let inv = wide_inv_rms(streams);
+        let logits: [f32; 24] = std::array::from_fn(|i| {
+            (dot[i] * inv) as f32 * self.scale[(i / 4).min(2)] + self.base[i]
+        });
         Ok(Coefficients::from_logits(&logits))
     }
 }

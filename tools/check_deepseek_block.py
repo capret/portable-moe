@@ -11,23 +11,24 @@ import struct
 import ml_dtypes as ml
 import numpy as np
 
-from fetch_deepseek_block import TOKENS, REVISION, REPO, engram_rows
+from fetch_deepseek_block import ENGRAM, TOKENS, REVISION, REPO, engram_rows
 
 # Accumulate long dot products in double precision to avoid dependency
 # on the host BLAS reduction order. Keep layer boundaries in model dtypes.
 ACCUM = np.float64
 PAIRWISE_MIX = False
+WIDE_QK = False
 TOLERANCE = 0.005
-LAYERS = 14
+LAYERS = 20
 
 
 def source_layer(layer):
-    """Pinned text backbone, through the second ratio-two group."""
+    """Pinned text backbone, through the third ratio-two group."""
     if not 0 <= layer < LAYERS:
         raise ValueError(f"unsupported block {layer}")
     if layer < 2:
         return None
-    return 2 if layer < 8 else 8
+    return 2 + 6 * ((layer - 2) // 6)
 
 
 def read(path):
@@ -144,6 +145,14 @@ def selected_mask(indices, n):
     return mask
 
 
+def query_key_scores(q, kv):
+    # Keep the FP32 scaling, softmax and value product identical. Only
+    # vary the 512-term dot so a change at a BF16 midpoint is observable.
+    if WIDE_QK:
+        return (q.astype(np.float64) @ kv.astype(np.float64).T).astype(np.float32)
+    return q @ kv.T
+
+
 def attention(t, x, layer, shared):
     source = source_layer(layer)
     compressed = source is not None
@@ -166,7 +175,7 @@ def attention(t, x, layer, shared):
         mask = np.concatenate((mask, selected_mask(indices, len(extra))), axis=1)
     # model.py passes head_dim**-0.5 to sparse_attn. kernel.py multiplies
     # the FP32 scores by this scale before rounding softmax weights to BF16.
-    scores = (q @ kv.T) * np.float32(q.shape[-1] ** -0.5)
+    scores = query_key_scores(q, kv) * np.float32(q.shape[-1] ** -0.5)
     scores = np.where(mask[:, None, :], scores, -np.inf)
     peak = scores.max(-1, keepdims=True)
     weights = np.exp(scores - peak)
@@ -207,9 +216,9 @@ def mixes(t, key, streams):
     return pre, post, comb
 
 
-def engram(directory, x):
-    t = read(directory / "engram-1.safetensors")
-    ids = engram_rows(np.fromfile(directory / "engram-map.bin", dtype="<u4"))
+def engram(directory, layer, x):
+    t = read(directory / f"engram-{layer}.safetensors")
+    ids = engram_rows(np.fromfile(directory / "engram-map.bin", dtype="<u4"), layer)
     embedding = []
     for index in ids.flat:
         key = f"engram.embed.{index}."
@@ -232,8 +241,8 @@ def block_input(directory, t, layer, previous):
         streams = np.repeat(emb[:, None, :], 4, axis=1)
     else:
         streams = previous["streams"]
-        if layer == 1:
-            streams = engram(directory, streams)
+        if layer in ENGRAM:
+            streams = engram(directory, layer, streams)
         emb = bf((streams * previous["next_pre"][:, :, None]).sum(1))
     return streams, emb
 
@@ -404,7 +413,7 @@ def relative_l2(got, expected):
 
 
 def main():
-    global ACCUM, PAIRWISE_MIX
+    global ACCUM, PAIRWISE_MIX, WIDE_QK
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
@@ -417,11 +426,16 @@ def main():
                         help="seed the reference once with the GPU inputs of this block")
     parser.add_argument("--isolate", action="store_true",
                         help="start each block from the preceding Rust output")
+    parser.add_argument("--wide-qk", action="store_true",
+                        help="accumulate query/key dots in FP64, then round to FP32 before scaling")
     parser.add_argument("--diagnose", action="store_true",
                         help="at the first chained failure substitute each CPU input separately")
     parser.add_argument("--compare-references", action="store_true",
                         help="compare the chosen FP32 reference with FP64 without GPU output")
     args = parser.parse_args()
+    WIDE_QK = args.wide_qk
+    if WIDE_QK:
+        print("Attention QK reduction in FP64")
     if args.diagnose and (not args.output or args.isolate or args.routes_only):
         parser.error("--diagnose requires a chained comparison with --output")
     if args.compare_references:
