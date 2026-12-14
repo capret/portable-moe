@@ -50,6 +50,8 @@ fn two_token_example() -> Result<TokenTensor> {
 | `src/quant.rs` | Symmetric INT4 encoding, block scales and CPU unpacking |
 | `src/expert.rs` | Projection shape validation and independent FP64 reference |
 | `src/gpu/mod.rs` | Vulkan device selection and the public Burn expert layer |
+| `src/gpu/buffer.rs` | Shared storage allocation and bind group helpers for native models |
+| `src/deepseek/` | [DeepSeek block checks](deepseek.md), Safetensors loader, Engram hashing and packed WGSL projections |
 | `src/gpu/linear.rs` | Weight residency, Burn tensor layout and CubeCL dispatch |
 | `src/gpu/kernel.rs` | Packed dot products and portable workgroup reductions |
 | `src/models.rs` | Model identity, tokenizer compatibility and supported geometry |
@@ -82,6 +84,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python -m unittest discover -s tools
 cargo test --release --locked --test vulkan -- --ignored --nocapture
+# DeepSeek attention and routing on synthetic data. See deepseek.md for real weights.
+cargo test --release --locked --lib deepseek_window_and_router -- --ignored
 # Qwen3.8 packed rows need Vulkan. The second command also needs the pinned GGUF.
 cargo test --release --locked --lib packed_dense_rows_match_host -- --ignored
 cargo test --release --locked --lib qwen38_text -- --ignored

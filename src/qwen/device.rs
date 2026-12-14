@@ -739,18 +739,7 @@ impl Dispatch {
     }
 }
 
-pub(super) fn binding(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
+pub(super) use crate::gpu::buffer::{binding, storage};
 
 impl DeviceGraph {
     pub fn session_group(&self, state: &Buffer) -> Option<&[Buffer]> {
@@ -1534,15 +1523,6 @@ impl DeviceGraph {
             usage: BufferUsages::STORAGE,
         })
     }
-}
-
-pub(super) fn storage(device: &Device, label: &str, bytes: usize) -> Buffer {
-    device.create_buffer(&BufferDescriptor {
-        label: Some(label),
-        size: bytes as u64,
-        mapped_at_creation: false,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-    })
 }
 
 fn bind_op(

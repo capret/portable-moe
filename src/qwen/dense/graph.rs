@@ -1,8 +1,8 @@
 //! Compile once and replay one causal token per command buffer. Large
 //! matrices are split on complete rows to fit the adapter's binding limit.
-use super::super::device::{binding, storage};
 use super::plan::*;
 use crate::gpu::Gpu;
+use crate::gpu::buffer::{binding, storage, try_storage};
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use wgpu::{util::DeviceExt, *};
@@ -21,17 +21,6 @@ struct Compiler<'a> {
     pipeline_layout: PipelineLayout,
     module: ShaderModule,
     pipelines: HashMap<(&'static str, u32), ComputePipeline>,
-}
-
-fn try_storage(dev: &Device, label: &str, bytes: usize) -> Result<Buffer> {
-    let scope = dev.push_error_scope(ErrorFilter::OutOfMemory);
-    let buf = storage(dev, label, bytes);
-    if let Some(error) = cubecl::future::block_on(scope.pop()) {
-        anyhow::bail!(
-            "cannot allocate {bytes} bytes for {label}: {error}. Reduce the token budget or free GPU memory"
-        );
-    }
-    Ok(buf)
 }
 
 fn tile_rows(limit: u64, max_groups: u32, row_bytes: usize) -> Result<usize> {

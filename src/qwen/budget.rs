@@ -63,7 +63,7 @@ impl SlotCount {
 
     pub(super) fn reserve(self, explicit: Option<u32>, budget: Option<MemoryBudget>) -> u32 {
         explicit.unwrap_or_else(|| match (self, budget) {
-            (Self::Adaptive, Some(b)) => (b.heap_bytes / (8 * MIB)).clamp(512, 4096) as u32,
+            (Self::Adaptive, Some(b)) => b.reserve_mib(),
             _ => DEFAULT_RESERVE,
         })
     }

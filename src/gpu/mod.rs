@@ -1,5 +1,6 @@
 //! Burn tensors on the native wgpu/Vulkan backend.
 
+pub(crate) mod buffer;
 mod kernel;
 mod linear;
 #[cfg(windows)]
@@ -28,6 +29,12 @@ pub struct MemoryBudget {
 }
 
 impl MemoryBudget {
+    /// Leave a fraction of the adapter heap for the driver, the desktop
+    /// and transient graph allocations. Shared by native model families.
+    pub(crate) fn reserve_mib(self) -> u32 {
+        (self.heap_bytes / (8 << 20)).clamp(512, 4096) as u32
+    }
+
     pub fn available(self) -> u64 {
         let process = self
             .budget_bytes

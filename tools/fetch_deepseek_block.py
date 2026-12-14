@@ -1,0 +1,247 @@
+"""Download DeepSeek-V4.1-Flash-1017 replay fixtures using HTTP ranges.
+
+The fixture stores the original tensor names, dtypes and bytes. Only token and Engram
+embeddings are sliced into named rows. No CUDA installation or model code runs.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import hashlib
+import json
+import os
+from math import isqrt
+import re
+from pathlib import Path
+import struct
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
+BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
+TOKENS = (0, 19923, 2058, 3)  # BOS, Hello, space + world, !
+# Union of the NumPy oracle's 24 choices per block. The Rust router sees all 384 candidates.
+EXPERTS = (
+    (104, 124, 152, 155, 198, 206, 209, 215, 231, 236, 242, 250, 254, 256, 275, 277, 340),
+    (7, 36, 49, 73, 78, 80, 101, 105, 144, 194, 227, 310, 334, 348, 349, 355, 362, 369, 382),
+)
+CHUNK = 8 << 20
+
+
+def verify(path, name=None):
+    """Check fixture bytes before publishing a download or reusing it offline."""
+    manifest = Path(__file__).with_name("deepseek41.sha256")
+    expected = {n: digest for digest, n in
+                (line.split() for line in manifest.read_text().splitlines())}
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(CHUNK), b""):
+            sha.update(block)
+    if sha.hexdigest() != expected[name or path.name]:
+        raise ValueError(f"SHA-256 mismatch for {name or path}. Check the file before retrying.")
+
+
+def read_range(shard, start, size):
+    end = start + size - 1
+    if size < 1 or size > CHUNK or start < 0:
+        raise ValueError("invalid byte range")
+    for retry in range(5):
+        req = Request(f"{BASE}/model-{shard:05d}-of-00048.safetensors?s={start}-{end}&r={retry}",
+                      headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
+        try:
+            with urlopen(req, timeout=75) as r:
+                if r.status != 206 or not r.headers.get("Content-Range", "").startswith(
+                        f"bytes {start}-{end}/"):
+                    raise ValueError("server did not honor the requested byte range")
+                data = r.read(size + 1)
+                if len(data) != size:
+                    raise OSError("short read")
+                return data
+        except OSError:
+            if retry == 4:
+                raise
+            time.sleep(2 ** retry)
+
+
+@lru_cache(maxsize=4)
+def header(shard):
+    prefix = read_range(shard, 0, 512 << 10)
+    size, = struct.unpack_from("<Q", prefix)
+    if not 0 < size <= len(prefix) - 8:
+        raise ValueError("unexpected tensor header size")
+    return 8 + size, json.loads(prefix[8:8 + size])
+
+
+def tensor(shard, base, layout, name, token=None):
+    entry = layout[name]
+    start, end = entry["data_offsets"]
+    shape = entry["shape"]
+    if token is not None:
+        if shape != [129280, 5120] or entry["dtype"] != "BF16" or end - start != 129280 * 10240:
+            raise ValueError("unexpected token embedding geometry")
+        shape = [5120]
+        name = f"embed.{token}.weight"
+        start += token * 10240
+        end = start + 10240
+    if not 0 < end - start <= 160 << 20:
+        raise ValueError(f"unexpected tensor size for {name}")
+    return name, entry["dtype"], shape, shard, base + start, end - start
+
+
+def write_slice(path, tensors, workers, layer):
+    meta = {"__metadata__": {"source": REPO, "revision": REVISION, "layer": str(layer)}}
+    jobs = []
+    offset = 0
+    for name, dtype, shape, shard, pos, size in sorted(tensors):
+        meta[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+        for i in range(0, size, CHUNK):
+            jobs.append((offset + i, shard, pos + i, min(CHUNK, size - i)))
+        offset += size
+    encoded = json.dumps(meta, separators=(",", ":")).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        file.write(struct.pack("<Q", len(encoded)) + encoded)
+        file.truncate(8 + len(encoded) + offset)
+
+    def download(job):
+        out, shard, pos, count = job
+        data = read_range(shard, pos, count)
+        with temp.open("r+b") as f:
+            f.seek(8 + len(encoded) + out)
+            f.write(data)
+
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            list(pool.map(download, jobs))
+        verify(temp, path.name)
+        os.replace(temp, path)
+        print(f"{path}  {offset:,} tensor bytes", flush=True)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def token_map(directory):
+    """Normalize the pinned tokenizer once for the Rust runtime."""
+    import numpy as np
+    from tokenizers import Tokenizer, normalizers
+
+    path = directory / "tokenizer.json"
+    if path.exists():
+        data = path.read_bytes()
+    else:
+        with urlopen(f"{BASE}/tokenizer.json", timeout=75) as r:
+            data = r.read(8 << 20)
+    if hashlib.sha256(data).hexdigest() != "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b":
+        raise ValueError("unexpected tokenizer")
+    if not path.exists():
+        path.write_bytes(data)
+    tok = Tokenizer.from_file(str(path))
+    normal = normalizers.Sequence([normalizers.NFKC(), normalizers.NFD(),
+                                   normalizers.StripAccents(), normalizers.Lowercase()])
+    keys = {}
+    vocab = np.empty(tok.get_vocab_size(), dtype="<u4")
+    for i in range(len(vocab)):
+        raw = tok.decode([i], skip_special_tokens=False)
+        key = re.sub(r"[ \t\r\n]+", " ", normal.normalize_str(raw))
+        key = key if key == " " else key.strip() or raw
+        if "\ufffd" in raw:
+            key = tok.id_to_token(i)
+        vocab[i] = keys.setdefault(key, len(keys))
+    if len(vocab) != 129280 or len(keys) != 99092:
+        raise ValueError(f"unexpected Engram vocabulary {len(vocab)} -> {len(keys)}")
+    output = directory / "engram-map.bin"
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+        temp = Path(file.name)
+        file.write(vocab.tobytes())
+    try:
+        verify(temp, output.name)
+        os.replace(temp, output)
+    finally:
+        temp.unlink(missing_ok=True)
+    return vocab
+
+
+def engram_rows(vocab):
+    """Generate the 24 disjoint bucket indices per token for layer 1."""
+    import numpy as np
+    rng = np.random.default_rng(10007)
+    factors = 2 * rng.integers(0, (2**63 - 1) // 99092 // 2, 4, dtype=np.int64) + 1
+    primes = [n for n in range(16000001, 16001000, 2)
+              if all(n % i for i in range(3, isqrt(n) + 1, 2))][:24]
+    if sum(primes) != 384006168:
+        raise ValueError("bad Engram table geometry")
+    ids = np.pad(vocab[list(TOKENS)], (3, 0), constant_values=vocab[2])
+    history = np.lib.stride_tricks.sliding_window_view(ids, 4)[:, ::-1]
+    hashes = np.bitwise_xor.accumulate(history * factors, axis=1)[:, 1:]
+    return np.repeat(hashes, 8, axis=1) % primes + np.cumsum([0, *primes[:-1]])
+
+
+def engram_tensors(directory):
+    rows = sorted(set(engram_rows(token_map(directory)).ravel().tolist()))
+    base, layout = header(47)
+    for key in layout:
+        if ".embed." not in key:
+            yield tensor(47, base, layout, key)
+            continue
+        entry = layout[key]
+        start, end = entry["data_offsets"]
+        count, width = entry["shape"]
+        if count != 384006168 or width not in (8, 256) or end - start != count * width:
+            raise ValueError("unexpected Engram table")
+        for i in rows:
+            name = key.replace(".embed.", f".embed.{i}.")
+            yield name, entry["dtype"], [width], 47, base + start + i * width, width
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
+    parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
+    parser.add_argument("--base-only", action="store_true")
+    parser.add_argument("--layers", type=int, choices=(1, 2), default=2)
+    args = parser.parse_args()
+    args.dir.mkdir(parents=True, exist_ok=True)
+    for layer in range(args.layers):
+        shard = 3 + layer
+        output = args.dir / f"block-{layer}.safetensors"
+        if output.exists():
+            verify(output)
+        else:
+            base, layout = header(shard)
+            tensors = [tensor(shard, base, layout, key) for key in layout
+                       if key.startswith(f"layers.{layer}.") and ".experts." not in key]
+            if layer == 0:
+                emb_base, emb = header(2)
+                tensors.extend(tensor(2, emb_base, emb, "embed.weight", t) for t in TOKENS)
+            write_slice(output, tensors, args.workers, layer)
+        if layer == 1:
+            output = args.dir / "engram-1.safetensors"
+            if not output.exists():
+                write_slice(output, list(engram_tensors(args.dir)), args.workers, layer)
+            else:
+                verify(output)
+                if (args.dir / "engram-map.bin").exists():
+                    verify(args.dir / "engram-map.bin")
+                else:
+                    token_map(args.dir)
+        if args.base_only:
+            continue
+        for expert in EXPERTS[layer]:
+            output = args.dir / f"expert-{layer}-{expert}.safetensors"
+            if output.exists():
+                verify(output)
+            else:
+                base, layout = header(shard)
+                prefix = f"layers.{layer}.ffn.experts.{expert}."
+                tensors = [tensor(shard, base, layout, prefix + w + "." + part)
+                           for w in ("w1", "w2", "w3") for part in ("weight", "scale")]
+                write_slice(output, tensors, args.workers, layer)
+    print(f"Verified DeepSeek checkpoint slices in {args.dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,242 @@
+//! Portable FP32 workgroups. Only the weights and their original scales
+//! are resident. The host drives the dependency chain for this block check.
+use crate::gpu::{
+    Gpu,
+    buffer::{binding, try_storage},
+};
+use anyhow::{Result, ensure};
+use wgpu::*;
+
+const MAX_VALUES: usize = 64 * 512;
+
+pub struct Device {
+    pub gpu: &'static Gpu,
+    layout: BindGroupLayout,
+    projection: ComputePipeline,
+    window: ComputePipeline,
+    router: ComputePipeline,
+    input: Buffer,
+    output: Buffer,
+    params: Buffer,
+    readback: Buffer,
+    empty: Buffer,
+}
+
+pub struct Matrix {
+    data: Buffer,
+    scales: Buffer,
+    cols: usize,
+    rows: usize,
+    bits: u32,
+}
+
+impl Device {
+    pub fn new() -> Result<Self> {
+        let gpu = Gpu::open();
+        let dev = &gpu.raw_device;
+        let layout = dev.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("DeepSeek block"),
+            entries: &[
+                binding(0, BufferBindingType::Storage { read_only: true }),
+                binding(1, BufferBindingType::Storage { read_only: true }),
+                binding(2, BufferBindingType::Storage { read_only: true }),
+                binding(3, BufferBindingType::Storage { read_only: false }),
+                binding(4, BufferBindingType::Uniform),
+            ],
+        });
+        let pl = dev.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = dev.create_shader_module(ShaderModuleDescriptor {
+            label: Some("DeepSeek block"),
+            source: ShaderSource::Wgsl(include_str!("block.wgsl").into()),
+        });
+        let pipeline = |entry: &str| {
+            dev.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let buffer = |label: &str, size: u64, usage| {
+            dev.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Ok(Self {
+            gpu,
+            layout,
+            projection: pipeline("project"),
+            window: pipeline("window"),
+            router: pipeline("route"),
+            input: try_storage(dev, "block input", MAX_VALUES * 4)?,
+            output: try_storage(dev, "block output", MAX_VALUES * 4)?,
+            params: buffer(
+                "block params",
+                16,
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            ),
+            readback: buffer(
+                "block readback",
+                (MAX_VALUES * 4) as u64,
+                BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            ),
+            empty: try_storage(dev, "empty scale", 4)?,
+        })
+    }
+
+    pub fn upload(&self, name: &str, data: &[u8]) -> Result<Buffer> {
+        let dev = &self.gpu.raw_device;
+        let limits = dev.limits();
+        ensure!(
+            !data.is_empty()
+                && data.len().is_multiple_of(4)
+                && (data.len() as u64)
+                    <= limits
+                        .max_buffer_size
+                        .min(limits.max_storage_buffer_binding_size),
+            "{name} does not fit a storage binding"
+        );
+        let buf = try_storage(dev, name, data.len())?;
+        let scope = dev.push_error_scope(ErrorFilter::OutOfMemory);
+        self.gpu.queue.write_buffer(&buf, 0, data);
+        if let Some(err) = cubecl::future::block_on(scope.pop()) {
+            anyhow::bail!("uploading {name}: {err}");
+        }
+        Ok(buf)
+    }
+
+    pub fn matrix(
+        &self,
+        name: &str,
+        shape: [usize; 2],
+        bits: u32,
+        data: &[u8],
+        scales: Option<&[u8]>,
+    ) -> Result<Matrix> {
+        let [rows, cols] = shape;
+        let data = self.upload(name, data)?;
+        let scales = match scales {
+            Some(raw) => self.upload(name, raw)?,
+            None => self.empty.clone(),
+        };
+        Ok(Matrix {
+            data,
+            scales,
+            rows,
+            cols,
+            bits,
+        })
+    }
+
+    fn run(
+        &self,
+        pipeline: &ComputePipeline,
+        x: &[f32],
+        buffers: [&Buffer; 2],
+        args: [u32; 4],
+        grid: [usize; 2],
+    ) -> Result<Vec<f32>> {
+        let [groups, count] = grid;
+        ensure!(
+            x.len() <= MAX_VALUES && count <= MAX_VALUES && groups <= 65535,
+            "invalid block dimensions"
+        );
+        let dev = &self.gpu.raw_device;
+        let queue = &self.gpu.queue;
+        queue.write_buffer(&self.input, 0, bytemuck::cast_slice(x));
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&args));
+        let bindings = [
+            &self.input,
+            buffers[0],
+            buffers[1],
+            &self.output,
+            &self.params,
+        ];
+        let group = dev.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[0, 1, 2, 3, 4].map(|binding| BindGroupEntry {
+                binding,
+                resource: bindings[binding as usize].as_entire_binding(),
+            }),
+        });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(groups as u32, 1, 1);
+        }
+        let bytes = (count * 4) as u64;
+        enc.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, bytes);
+        queue.submit([enc.finish()]);
+        let slice = self.readback.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        dev.poll(PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        self.readback.unmap();
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "nonfinite result in DeepSeek block"
+        );
+        Ok(values)
+    }
+
+    pub fn project(&self, m: &Matrix, x: &[f32]) -> Result<Vec<f32>> {
+        ensure!(
+            !x.is_empty() && x.len().is_multiple_of(m.cols),
+            "projection input width mismatch"
+        );
+        let groups = x.len() / m.cols;
+        ensure!(m.rows.is_multiple_of(groups), "invalid projection groups");
+        self.run(
+            &self.projection,
+            x,
+            [&m.data, &m.scales],
+            [m.cols as u32, (m.rows / groups) as u32, m.bits, 0],
+            [m.rows, m.rows],
+        )
+    }
+
+    pub fn attend(&self, q: &[f32], kv: &Buffer, sink: &Buffer, count: usize) -> Result<Vec<f32>> {
+        ensure!(
+            q.len() == MAX_VALUES && (1..=128).contains(&count),
+            "invalid attention window"
+        );
+        self.run(
+            &self.window,
+            q,
+            [kv, sink],
+            [count as u32, 0, 0, 0],
+            [64, MAX_VALUES],
+        )
+    }
+
+    pub fn route(&self, logits: &[f32], bias: &Buffer) -> Result<([usize; 6], [f32; 6])> {
+        ensure!(logits.len() == 384, "expected all 384 router logits");
+        let r = self.run(&self.router, logits, [bias, &self.empty], [0; 4], [1, 12])?;
+        let ids = std::array::from_fn(|i| r[i] as usize);
+        let weights = std::array::from_fn(|i| r[6 + i]);
+        ensure!(
+            ids.iter()
+                .enumerate()
+                .all(|(i, id)| *id < 384 && !ids[..i].contains(id))
+                && (weights.iter().sum::<f32>() - 1.5).abs() < 1e-5,
+            "invalid DeepSeek routing result"
+        );
+        Ok((ids, weights))
+    }
+}
