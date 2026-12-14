@@ -1,5 +1,6 @@
-//! DeepSeek-V4.1-Flash-1017 text blocks 0 and 1. Checkpoint-backed
-//! validation of the sliding-window layers before compressed attention.
+//! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of local
+//! attention and the first ratio-two compressed attention layer.
+mod compression;
 mod device;
 mod engram;
 mod math;
@@ -8,7 +9,7 @@ mod weights;
 use crate::gpu::buffer::try_storage;
 use anyhow::{Context, Result, ensure};
 use device::{Device, Matrix};
-use math::{Mixing, bf, collapse, norm, project, quantize, rotate};
+use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
 use safetensors::Dtype;
 use serde::Serialize;
 use std::{collections::VecDeque, path::Path, time::Instant};
@@ -16,10 +17,15 @@ use weights::{Expert, Source, Weights};
 
 const WIDTH: usize = 5120;
 const WINDOW: usize = 128;
+// Include the first query with more completed pairs than the indexer
+// can select. The replay keeps full intermediate tensors for comparison.
+const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
 struct Attention {
+    rope: Rotary,
+    compression: Option<compression::Compressor>,
     query_a: Matrix,
     query_b: Matrix,
     kv: Matrix,
@@ -33,8 +39,18 @@ struct Attention {
 }
 
 impl Attention {
-    fn load(dev: &Device, w: &Weights<'_>) -> Result<Self> {
+    fn load(dev: &Device, w: &Weights<'_>, tokens: usize) -> Result<Self> {
+        let compressed = w.layer == 2;
+        let bytes = if compressed {
+            compression::storage_bytes(tokens)
+        } else {
+            WINDOW * 512 * 4
+        };
         Ok(Self {
+            rope: Rotary::new(compressed),
+            compression: compressed
+                .then(|| compression::Compressor::load(dev, w, tokens))
+                .transpose()?,
             query_a: w.packed(dev, "attn.wq_a", [1280, WIDTH], false)?,
             query_b: w.packed(dev, "attn.wq_b", [64 * 512, 1280], false)?,
             kv: w.packed(dev, "attn.wkv", [512, WIDTH], false)?,
@@ -44,27 +60,38 @@ impl Attention {
             query_norm: w.norm("attn.q_norm.weight", 1280)?,
             kv_norm: w.norm("attn.kv_norm.weight", 512)?,
             sink: w.vector(dev, "attn.attn_sink", 64)?,
-            window: try_storage(&dev.gpu.raw_device, "DeepSeek window", WINDOW * 512 * 4)?,
+            window: try_storage(&dev.gpu.raw_device, "DeepSeek window", bytes)?,
         })
     }
 
-    fn step(&self, dev: &Device, embedding: &[f32], pos: usize) -> Result<Vec<f32>> {
+    fn step(&mut self, dev: &Device, embedding: &[f32], pos: usize) -> Result<Vec<f32>> {
         let mut x = norm(embedding, &self.input_norm);
+        let unquantized = self.compression.as_ref().map(|_| x.clone());
         quantize(&mut x);
         let mut latent = norm(&project(dev, &self.query_a, &x)?, &self.query_norm);
         quantize(&mut latent);
         let mut q = project(dev, &self.query_b, &latent)?;
-        rotate(&mut q, pos, false);
+        self.rope.rotate::<512>(&mut q, pos, false);
         let mut kv = norm(&project(dev, &self.kv, &x)?, &self.kv_norm);
-        rotate(&mut kv, pos, false);
+        self.rope.rotate::<512>(&mut kv, pos, false);
         quantize(&mut kv);
         dev.gpu.queue.write_buffer(
             &self.window,
             ((pos % WINDOW) * 512 * 4) as u64,
             bytemuck::cast_slice(&kv),
         );
-        let mut value = dev.attend(&q, &self.window, &self.sink, (pos + 1).min(WINDOW))?;
-        rotate(&mut value, pos, true);
+        let extras = if let (Some(c), Some(raw)) = (&mut self.compression, unquantized) {
+            c.step(dev, &self.window, &self.rope, &raw, &latent)?
+        } else {
+            0
+        };
+        let mut value = dev.attend(
+            &q,
+            &self.window,
+            &self.sink,
+            [(pos + 1).min(WINDOW), extras],
+        )?;
+        self.rope.rotate::<512>(&mut value, pos, true);
         quantize(&mut value);
         // Eight groups each project 4096 values to 1024 channels.
         let mut grouped = project(dev, &self.output_a, &value)?;
@@ -177,9 +204,11 @@ pub struct Output {
     pub attention: Vec<Vec<f32>>,
     pub next_pre: Vec<[f32; 4]>,
     pub streams: Vec<Vec<f32>>,
+    #[serde(flatten)]
+    pub compression: Option<compression::Trace>,
 }
 
-/// Run the first one or two blocks over token IDs. All source files
+/// Run up to three blocks over token IDs. All source files
 /// must stay immutable until this returns. Only one layer resides on GPU.
 pub fn run(
     root: &Path,
@@ -188,12 +217,12 @@ pub fn run(
     layers: usize,
 ) -> Result<Vec<Output>> {
     ensure!(
-        (1..=2).contains(&layers),
-        "expected one or two DeepSeek blocks"
+        (1..=3).contains(&layers),
+        "expected one to three DeepSeek blocks"
     );
     ensure!(
-        !tokens.is_empty() && tokens.len() <= WINDOW + 1 && tokens.iter().all(|&id| id < 129280),
-        "expected 1..=129 token IDs below 129280 for a block check"
+        !tokens.is_empty() && tokens.len() <= MAX_REPLAY && tokens.iter().all(|&id| id < 129280),
+        "expected 1..={MAX_REPLAY} token IDs below 129280 for a block check"
     );
     let dev = Device::new()?;
     let mut outputs = Vec::with_capacity(layers);
@@ -222,7 +251,7 @@ fn run_block(
         .transpose()?;
     let attn_mix = Mixing::load(dev, &w, "attn")?;
     let ffn_mix = Mixing::load(dev, &w, "ffn")?;
-    let attn = Attention::load(dev, &w)?;
+    let mut attn = Attention::load(dev, &w, tokens.len())?;
     let ffn_norm = w.norm("ffn_norm.weight", WIDTH)?;
     let router = w.unscaled(dev, "ffn.gate.weight", [384, WIDTH], Dtype::BF16)?;
     let bias = w.vector(dev, "ffn.gate.bias", 384)?;
@@ -236,8 +265,12 @@ fn run_block(
     let start = Instant::now();
     for (pos, &token) in tokens.iter().enumerate() {
         let (residual, input) = match (previous, &engram) {
-            (Some(p), Some(table)) => {
-                let residual = table.apply(dev, pos, &p.streams[pos])?;
+            (Some(p), table) => {
+                let residual = if let Some(table) = table {
+                    table.apply(dev, pos, &p.streams[pos])?
+                } else {
+                    p.streams[pos].clone()
+                };
                 let x = collapse(&residual, p.next_pre[pos]);
                 (residual, x)
             }
@@ -293,6 +326,7 @@ fn run_block(
     };
     Ok(Output {
         report,
+        compression: attn.compression.map(|c| c.trace),
         attention,
         next_pre,
         streams,
@@ -309,7 +343,7 @@ mod tests {
             (&[][..], 1),
             (&[129280][..], 2),
             (&REPLAY[..], 0),
-            (&REPLAY[..], 3),
+            (&REPLAY[..], 4),
         ] {
             assert!(run(Path::new(DEFAULT_DIR), tokens, None, layers).is_err());
         }
@@ -319,8 +353,8 @@ mod tests {
     #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
     fn deepseek_block_replay() -> Result<()> {
         let root = Path::new(DEFAULT_DIR);
-        let auto = run(root, &REPLAY, None, 2)?;
-        let limited = run(root, &REPLAY, Some(18), 2)?;
+        let auto = run(root, &REPLAY, None, 3)?;
+        let limited = run(root, &REPLAY, Some(18), 3)?;
         let expected = [
             [
                 [250, 215, 104, 209, 236, 275],
@@ -334,12 +368,29 @@ mod tests {
                 [382, 78, 227, 101, 194, 348],
                 [382, 227, 78, 73, 36, 7],
             ],
+            [
+                [222, 323, 217, 365, 85, 102],
+                [222, 348, 284, 353, 90, 218],
+                [222, 353, 228, 348, 313, 218],
+                [222, 44, 90, 284, 353, 202],
+            ],
         ];
-        for layer in 0..2 {
+        let trace = auto[2].compression.as_ref().unwrap();
+        assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
+        assert_eq!(trace.compressed.len(), 2);
+        // An incomplete pair must stay invisible. Removing the final
+        // token cannot change any earlier local or compressed result.
+        let short = run(root, &REPLAY[..3], None, 3)?;
+        let prefix = short[2].compression.as_ref().unwrap();
+        assert_eq!(prefix.compressed, trace.compressed[..1]);
+        assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+        assert_eq!(short[2].streams, auto[2].streams[..3]);
+        for layer in 0..3 {
             let (a, b) = (&auto[layer], &limited[layer]);
             assert_eq!(a.report.experts, expected[layer]);
             assert_eq!(a.report.experts, b.report.experts);
             assert_eq!(a.report.weights, b.report.weights);
+            assert_eq!(a.compression, b.compression);
             assert_eq!(a.next_pre, b.next_pre);
             assert_eq!(a.attention, b.attention);
             assert_eq!(a.streams, b.streams);
@@ -373,13 +424,13 @@ mod tests {
         let sink = dev.upload("test sink", bytemuck::cast_slice(&[0f32; 64]))?;
         let query = vec![0.; 64 * 512];
         for n in [1, 4, WINDOW] {
-            let output = dev.attend(&query, &kv, &sink, n)?;
+            let output = dev.attend(&query, &kv, &sink, [n, 0])?;
             assert!(output.iter().all(|v| *v == 1.));
         }
         dev.gpu
             .queue
             .write_buffer(&kv, 0, bytemuck::cast_slice(&[0f32; 512]));
-        let output = dev.attend(&query, &kv, &sink, WINDOW)?;
+        let output = dev.attend(&query, &kv, &sink, [WINDOW, 0])?;
         assert!(output.iter().all(|v| *v == bf(127. / 129.)));
         Ok(())
     }

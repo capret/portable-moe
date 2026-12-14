@@ -26,6 +26,7 @@ TOKENS = (0, 19923, 2058, 3)  # BOS, Hello, space + world, !
 EXPERTS = (
     (104, 124, 152, 155, 198, 206, 209, 215, 231, 236, 242, 250, 254, 256, 275, 277, 340),
     (7, 36, 49, 73, 78, 80, 101, 105, 144, 194, 227, 310, 334, 348, 349, 355, 362, 369, 382),
+    (44, 85, 90, 102, 202, 217, 218, 222, 228, 284, 313, 323, 348, 353, 365),
 )
 CHUNK = 8 << 20
 
@@ -202,7 +203,7 @@ def main():
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
     parser.add_argument("--base-only", action="store_true")
-    parser.add_argument("--layers", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--layers", type=int, choices=(1, 2, 3), default=3)
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
     for layer in range(args.layers):

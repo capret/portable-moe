@@ -12,6 +12,29 @@ pub fn bf(v: f32) -> f32 {
     bf16::from_f32(v).to_f32()
 }
 
+pub fn fp8(code: u8) -> f32 {
+    let e = u32::from((code >> 3) & 15);
+    let m = u32::from(code & 7);
+    let v = if e == 0 {
+        m as f32 / 512.
+    } else {
+        f32::from_bits(((e + 120) << 23) | (m << 20))
+    };
+    if code & 128 == 0 { v } else { -v }
+}
+
+// The GPU already returned these logits. Re-evaluate only the six
+// winning softplus scores in f64, without ranking bias. One FP32 ULP in
+// the multiplier can flip a BF16 SwiGLU tie before FP8 quantization.
+pub fn routing_weights(logits: [f32; 6]) -> [f32; 6] {
+    let scores = logits.map(|v| {
+        let x = f64::from(v);
+        (x.max(0.) + (-x.abs()).exp().ln_1p()).sqrt()
+    });
+    let scale = 1.5 / (scores.iter().sum::<f64>() + 1e-20);
+    scores.map(|s| (s * scale) as f32)
+}
+
 pub fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
     let inv = inv_rms(x);
     x.iter().zip(weight).map(|(v, w)| bf(v * inv * w)).collect()
@@ -47,14 +70,38 @@ pub fn project(dev: &Device, m: &Matrix, input: &[f32]) -> Result<Vec<f32>> {
     Ok(y)
 }
 
-pub fn rotate(heads: &mut [f32], pos: usize, inverse: bool) {
-    for (i, freq) in (0..32).map(|i| (i, 10000f32.powf(-(i as f32) / 32.))) {
-        let (s, c) = (pos as f32 * freq * if inverse { -1. } else { 1. }).sin_cos();
-        for head in heads.chunks_exact_mut(512) {
-            let j = 448 + i * 2;
-            let (a, b) = (head[j], head[j + 1]);
-            head[j] = bf(a * c - b * s);
-            head[j + 1] = bf(a * s + b * c);
+/// DeepSeek uses the base RoPE for local-only layers and YaRN for
+/// every head (including index heads) in a compressed layer.
+pub struct Rotary([f32; 32]);
+
+impl Rotary {
+    pub fn new(compressed: bool) -> Self {
+        let base: f32 = if compressed { 160000. } else { 10000. };
+        let boundary =
+            |turns: f32| 32. * (65536. / (turns * std::f32::consts::TAU)).ln() / base.ln();
+        let lo = boundary(32.).floor();
+        let hi = boundary(1.).ceil();
+        Self(std::array::from_fn(|i| {
+            let f = base.powf(i as f32 / 32.).recip();
+            if !compressed {
+                return f;
+            }
+            let ramp = ((i as f32 - lo) / (hi - lo)).clamp(0., 1.);
+            f * (1. - ramp + ramp / 16.)
+        }))
+    }
+
+    pub fn rotate<const D: usize>(&self, heads: &mut [f32], pos: usize, inverse: bool) {
+        debug_assert!(D >= 64 && heads.len().is_multiple_of(D));
+        let t = if inverse { -(pos as f32) } else { pos as f32 };
+        for (i, &f) in self.0.iter().enumerate() {
+            let (s, c) = (t * f).sin_cos();
+            for head in heads.chunks_exact_mut(D) {
+                let j = D - 64 + i * 2;
+                let (a, b) = (head[j], head[j + 1]);
+                head[j] = bf(a * c - b * s);
+                head[j + 1] = bf(a * s + b * c);
+            }
         }
     }
 }
@@ -143,6 +190,20 @@ pub fn collapse(streams: &[f32], pre: [f32; 4]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn router_normalizes_before_rounding() {
+        let p = routing_weights([
+            5.2559395, -1.5109043, -1.5234767, -1.4752216, -1.4949062, -1.5097584,
+        ]);
+        assert_eq!(p[3], 0.15012145);
+        assert_eq!(routing_weights([1000.; 6]), [0.25; 6]);
+        assert!(
+            routing_weights([-30., -12., 0., 2., 20., 1000.])
+                .windows(2)
+                .all(|p| p[0] < p[1])
+        );
+    }
+
     #[test]
     fn fp8_rounding_uses_even_ties_and_separate_group_scales() {
         let mut x = [0.; 64];

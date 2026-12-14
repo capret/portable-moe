@@ -10,12 +10,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut dir = PathBuf::from(deepseek::DEFAULT_DIR);
     let mut output = None;
     let mut cache = None;
-    let mut layers = 2;
+    let mut layers = 3;
     let mut ids = deepseek::REPLAY.to_vec();
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "--help" | "-h") {
             println!(
-                "portable-moe deepseek-block [--layers 1|2] [--dir PATH] [--expert-cache-mib N] [--ids 0,19923,2058,3] [--output FILE.json]\n  Checks the first two DeepSeek-V4.1-Flash-1017 blocks by default. Run tools/fetch_deepseek_block.py for the weights.\n  The default input is BOS followed by Hello world! The fixture only covers this replay.\n  --output saves all four streams and attention values for the independent numerical check."
+                "portable-moe deepseek-block [--layers 1|2|3] [--dir PATH] [--expert-cache-mib N] [--ids 0,19923,2058,3] [--output FILE.json]\n  Checks the first three DeepSeek-V4.1-Flash-1017 blocks by default. Run tools/fetch_deepseek_block.py for the weights.\n  The default input is BOS followed by Hello world! The fixture only covers this replay.\n  --output saves all four streams and attention values for the independent numerical check."
             );
             return Ok(());
         }

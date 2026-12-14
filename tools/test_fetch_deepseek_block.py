@@ -9,7 +9,7 @@ import fetch_deepseek_block as fetch
 
 class DeepSeekFixtureTests(unittest.TestCase):
     def test_manifest_covers_each_routed_expert_and_table(self):
-        names = {"block-0.safetensors", "block-1.safetensors",
+        names = {"block-0.safetensors", "block-1.safetensors", "block-2.safetensors",
                  "engram-1.safetensors", "engram-map.bin"}
         for layer, experts in enumerate(fetch.EXPERTS):
             names.update(f"expert-{layer}-{i}.safetensors" for i in experts)

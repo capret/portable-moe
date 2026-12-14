@@ -3,7 +3,7 @@
 use super::{
     WIDTH,
     device::{Device, Matrix},
-    math::{bf, inv_rms, project, quantize},
+    math::{bf, fp8, inv_rms, project, quantize},
     weights::Weights,
 };
 use anyhow::{Context, Result, ensure};
@@ -36,17 +36,6 @@ fn rows(tokens: &[u32], pad: u32) -> [usize; 24] {
         offset += BUCKETS[i];
         row as usize
     })
-}
-
-fn fp8(code: u8) -> f32 {
-    let e = u32::from((code >> 3) & 15);
-    let m = u32::from(code & 7);
-    let v = if e == 0 {
-        m as f32 / 512.
-    } else {
-        f32::from_bits(((e + 120) << 23) | (m << 20))
-    };
-    if code & 128 == 0 { v } else { -v }
 }
 
 pub struct Engram<'a> {
@@ -96,12 +85,13 @@ impl<'a> Engram<'a> {
         let mut updated = Vec::with_capacity(4 * WIDTH);
         for (i, stream) in streams.chunks_exact(WIDTH).enumerate() {
             let key = project(dev, &self.projection[i], &input)?;
+            // Accumulate the signed products in a wider register. A
+            // serial f32 reduction can perturb an entire residual stream.
             let dot = (0..WIDTH)
-                .map(|j| stream[j] * self.scale[i * WIDTH + j] * key[j])
-                .sum::<f32>()
-                * inv_rms(stream)
-                * inv_rms(&key)
-                / (WIDTH as f32).sqrt();
+                .map(|j| f64::from(stream[j] * self.scale[i * WIDTH + j] * key[j]))
+                .sum::<f64>() as f32
+                * (inv_rms(stream) * inv_rms(&key))
+                * (WIDTH as f32).sqrt().recip();
             let logit = dot.abs().max(1e-6).sqrt().copysign(dot);
             let gate = 1. / (1. + (-logit).exp());
             updated.extend(stream.iter().zip(&value).map(|(x, v)| bf(x + gate * v)));

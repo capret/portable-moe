@@ -68,52 +68,97 @@ fn project(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     if(lane==0u){out[group.x]=partial[0];}
 }
 
-// Round the numerators to BF16 for the value product. The attention
-// sink contributes to normalization only. One group owns a query head.
-var<workgroup> probs:array<f32,128>;
+// Each position has one key, shared by 32 query heads. The tail of
+// the input holds the learned per-head weights including 1/sqrt(32*128).
+@compute @workgroup_size(32)
+fn score_index(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) head:u32) {
+    var sum = 0.;
+    for (var d=0u; d<128u; d++) {
+        sum += x[head*128u+d] * bitcast<f32>(weights[group.x*128u+d]);
+    }
+    partial[head] = bf(max(0.,bf(sum))*x[4096u+head]);
+    workgroupBarrier();
+    for (var i=16u; i>0u; i>>=1u) {
+        if (head<i) { partial[head] += partial[head+i]; }
+        workgroupBarrier();
+    }
+    if (head==0u) { out[group.x] = bf(partial[0]); }
+}
+
+// Same buffer as compression.rs. Local rows are followed by a list
+// of selected indices, then 72 words per packed latent. Each 16-value
+// block has an E4M3 scale. The last eight words store all 32 scales.
+const INDEX_BASE = 128u * 512u;
+const PACKED_BASE = INDEX_BASE + 512u;
+fn kv(row:u32, d:u32) -> f32 {
+    if (row < op.x) { return bitcast<f32>(weights[row*512u+d]); }
+    let id = weights[INDEX_BASE + (row-op.x)];
+    let start = PACKED_BASE + id*72u;
+    let bits = weights[start + d/8u] >> (4u*(d%8u));
+    let block = d/16u;
+    let e = weights[start+64u+block/4u] >> (8u*(block%4u));
+    return fp4(bits) * fp8(e & 255u);
+}
+
+// Online softmax over 64-row tiles. Keep the running denominator in
+// FP32, rounding only the value-product numerators to BF16. The sink
+// joins the denominator once, after all local and compressed rows.
+var<workgroup> probs:array<f32,64>;
 @compute @workgroup_size(128)
-fn window(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
-    let base=group.x*512u;
-    var score=-3.4e38;
-    if(lane<op.x){
-        var sum=0.;
-        for(var i=0u;i<512u;i++){
-            sum+=x[base+i]*bitcast<f32>(weights[lane*512u+i]);
+fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+    let base = group.x*512u;
+    let count = op.x + op.y;
+    var peak = -1.e30;
+    var denom = 0.;
+    var values = vec4f(0.);
+    for (var tile=0u; tile<count; tile+=64u) {
+        let n = min(count-tile,64u);
+        var score = -1.e30;
+        if (lane<n) {
+            var dot_qk = 0.;
+            for (var i=0u; i<512u; i++) {
+                dot_qk += x[base+i] * kv(tile+lane,i);
+            }
+            score = dot_qk * inverseSqrt(512.);
         }
-        score=sum*inverseSqrt(512.);
-    }
-    partial[lane]=score;
-    workgroupBarrier();
-    for(var i=64u;i>0u;i>>=1u){
-        if(lane<i){partial[lane]=max(partial[lane],partial[lane+i]);}
+        partial[lane] = score;
+        workgroupBarrier();
+        for (var i=32u; i>0u; i>>=1u) {
+            if (lane<i) { partial[lane]=max(partial[lane],partial[lane+i]); }
+            workgroupBarrier();
+        }
+        let next = max(peak,partial[0]);
+        let rescale = exp(peak-next);
+        peak = next;
+        workgroupBarrier();
+        let w = select(0.,exp(score-peak),lane<n);
+        if (lane<64u) { probs[lane]=bf(w); }
+        partial[lane] = w;
+        workgroupBarrier();
+        for (var i=32u; i>0u; i>>=1u) {
+            if (lane<i) { partial[lane]+=partial[lane+i]; }
+            workgroupBarrier();
+        }
+        denom = denom * rescale + partial[0];
+        values *= rescale;
+        for (var k=0u; k<4u; k++) {
+            let d = lane + k*128u;
+            for (var j=0u; j<n; j++) {
+                values[k] += probs[j] * kv(tile+j,d);
+            }
+        }
         workgroupBarrier();
     }
-    let peak=partial[0];
-    workgroupBarrier();
-    let w=select(0.,exp(score-peak),lane<op.x);
-    probs[lane]=bf(w);
-    partial[lane]=w;
-    workgroupBarrier();
-    for(var i=64u;i>0u;i>>=1u){
-        if(lane<i){partial[lane]+=partial[lane+i];}
-        workgroupBarrier();
-    }
-    let denom=partial[0]+exp(bitcast<f32>(aux[group.x])-peak);
-    for(var d=lane;d<512u;d+=128u){
-        var value=0.;
-        for(var t=0u;t<op.x;t++){
-            value+=probs[t]*bitcast<f32>(weights[t*512u+d]);
-        }
-        out[base+d]=bf(value/denom);
+    denom += exp(bitcast<f32>(aux[group.x])-peak);
+    for (var k=0u; k<4u; k++) {
+        out[base+lane+k*128u] = bf(values[k]/denom);
     }
 }
 
-// Text routing. Bias affects the ranking only. Re-normalize the six
-// original sqrt(softplus) scores after selection, with a route scale of 1.5.
-var<workgroup> raw:array<f32,384>;
+// Text routing. Bias affects the ranking only. The host normalizes
+// the original selected logits with a single rounding to FP32.
 var<workgroup> rank:array<f32,384>;
 var<workgroup> best:array<u32,128>;
-var<workgroup> picked:array<u32,6>;
 
 fn winner(a:u32,b:u32)->u32 {
     return select(a,b,rank[b]>rank[a] || (rank[b]==rank[a] && b<a));
@@ -127,7 +172,6 @@ fn route(@builtin(local_invocation_index) lane:u32){
         let a=exp(-abs(v));
         let soft=max(v,0.)+select(log(1.+a),a*(1.-0.5*a),a<0.001);
         let s=sqrt(soft);
-        raw[i]=s;
         rank[i]=s+bitcast<f32>(weights[i]);
     }
     workgroupBarrier();
@@ -139,15 +183,9 @@ fn route(@builtin(local_invocation_index) lane:u32){
             workgroupBarrier();
         }
         if(lane==0u){
-            picked[k]=best[0];
+            out[k]=f32(best[0]);
             rank[best[0]]=-3.4e38;
         }
         workgroupBarrier();
-    }
-    if(lane<6u){
-        var sum=0.;
-        for(var j=0u;j<6u;j++){sum+=raw[picked[j]];}
-        out[lane]=f32(picked[lane]);
-        out[lane+6u]=1.5*raw[picked[lane]]/(sum+1e-20);
     }
 }

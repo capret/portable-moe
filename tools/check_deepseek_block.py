@@ -16,6 +16,8 @@ from fetch_deepseek_block import TOKENS, REVISION, REPO, engram_rows
 # Accumulate long dot products in double precision to avoid dependency
 # on the host BLAS reduction order. Keep layer boundaries in model dtypes.
 ACCUM = np.float64
+PAIRWISE_MIX = False
+TOLERANCE = 0.005
 
 
 def read(path):
@@ -29,7 +31,8 @@ def read(path):
         if name != "__metadata__":
             lo, hi = t["data_offsets"]
             raw = memoryview(blob)[8 + size + lo:8 + size + hi]
-            arrays[name.removeprefix("layers.0.").removeprefix("layers.1.")] = np.frombuffer(
+            relative = name.split(".", 2)[-1] if name.startswith("layers.") else name
+            arrays[relative] = np.frombuffer(
                 raw, types[t["dtype"]]).reshape(t["shape"])
     return arrays
 
@@ -67,26 +70,81 @@ def rms(x, weight):
     return bf(x * weight.astype(np.float32) / np.sqrt((x*x).mean(-1, keepdims=True) + 1e-20))
 
 
-def rotate(v, sign):
-    freqs = 10000 ** (-np.arange(32, dtype=np.float32) / 32)
-    angles = np.arange(len(v), dtype=np.float32)[:, None, None] * freqs * sign
+def rotate(v, sign, compressed=False, stride=1):
+    dims = np.arange(32, dtype=np.float32)
+    base = 160000 if compressed else 10000
+    freqs = 1 / np.power(np.float32(base), dims / 32)
+    if compressed:
+        # YaRN transition for 32 and 1 rotations over the training length.
+        bounds = 32 * np.log(65536 / (2 * np.pi * np.array([32, 1]))) / np.log(base)
+        lo, hi = np.floor(bounds[0]), np.ceil(bounds[1])
+        ramp = ((dims - lo) / (hi - lo)).clip(0, 1).astype(np.float32)
+        freqs *= 1 - ramp * (15/16)
+    angles = np.arange(len(v), dtype=np.float32)[:, None, None] * stride * freqs * sign
     z = v[..., -64:].copy().view(np.complex64) * np.exp(1j * angles)
     v[..., -64:] = bf(z.view(np.float32))
     return v
 
 
+def fp4(x, size):
+    blocks = x.reshape(-1, size)
+    raw = np.max(np.abs(blocks), axis=1, keepdims=True) / 6
+    if size == 16:
+        scale = np.maximum(raw, 2**-9).astype(ml.float8_e4m3fn).astype(np.float32)
+    else:
+        scale = np.exp2(np.ceil(np.log2(np.maximum(raw, 2**-126))))
+    codes = np.clip(blocks / scale, -6, 6).astype(ml.float4_e2m1fn)
+    return bf(codes.astype(np.float32) * scale).reshape(x.shape)
+
+
+def compressed_kv(t, x, query):
+    def dense(name, src):
+        w = t["attn." + name + ".weight"].astype(ACCUM)
+        return (src.astype(ACCUM) @ w.T).astype(np.float32)
+
+    n = len(x) // 2
+    pairs = x[:2*n].reshape(n, 2, x.shape[-1])
+    score = dense("compressor.wgate", pairs)
+    gate = np.exp(score - score.max(1, keepdims=True))
+    pooled = (dense("compressor.wkv", pairs) * (gate / gate.sum(1, keepdims=True))).sum(1)
+    latent = rms(bf(pooled), t["attn.compressor.norm.weight"])
+    key = rms(bf(dense("indexer.wk", latent)), t["attn.indexer.k_norm.weight"])
+    key = fp4(rotate(key[:, None, :], 1, True, 2)[:, 0], 32)
+    q = linear(t, "attn.indexer.wq_b", query).reshape(len(x), 32, 128)
+    q = fp4(rotate(q, 1, True), 32)
+    weights = bf(bf(dense("indexer.weights_proj", x)) / 64)
+    contributions = bf(bf(np.maximum(q @ key.T, 0)) * weights[:, :, None])
+    scores = bf(contributions.sum(1))
+    valid = np.arange(n) < ((np.arange(len(x))[:, None] + 1) // 2)
+    ranks = np.argsort(-np.where(valid, scores, -np.inf), axis=1, kind="stable")
+    selected = [np.sort(row[:min((i + 1) // 2, 512)]).tolist() for i, row in enumerate(ranks)]
+    mask = np.zeros_like(valid)
+    for i, indices in enumerate(selected):
+        mask[i, indices] = True
+    compressed = fp4(rotate(latent[:, None, :], 1, True, 2)[:, 0], 16)
+    return compressed, mask, {"compressed": compressed, "indices": selected,
+                              "index_scores": [row[ok] for row, ok in zip(scores, valid)]}
+
+
 def attention(t, x):
-    q = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
-    q = rotate(linear(t, "attn.wq_b", q).reshape(len(x), 64, 512), 1)
+    compressed = "attn.compressor.wkv.weight" in t
+    qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
+    q = rotate(linear(t, "attn.wq_b", qr).reshape(len(x), 64, 512), 1, compressed)
     kv = rms(linear(t, "attn.wkv", x), t["attn.kv_norm.weight"])
-    kv = quant(rotate(kv[:, None, :], 1).reshape(len(x), 512))
+    kv = quant(rotate(kv[:, None, :], 1, compressed).reshape(len(x), 512))
+    mask = np.tri(len(x), dtype=bool) & ~np.tri(len(x), k=-128, dtype=bool)
+    details = {}
+    if compressed:
+        extra, allowed, details = compressed_kv(t, x, qr)
+        kv = np.concatenate((kv, extra))
+        mask = np.concatenate((mask, allowed), axis=1)
     scores = q @ kv.T / np.sqrt(np.float32(512))
-    scores = np.where(np.tri(len(x))[:, None, :], scores, -np.inf)
+    scores = np.where(mask[:, None, :], scores, -np.inf)
     peak = scores.max(-1, keepdims=True)
     weights = np.exp(scores - peak)
     denom = weights.sum(-1, keepdims=True) + np.exp(t["attn.attn_sink"][:, None] - peak)
-    out = rotate(bf((bf(weights) @ kv) / denom), -1).reshape(len(x), -1)
-    return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8))
+    out = rotate(bf((bf(weights) @ kv) / denom), -1, compressed).reshape(len(x), -1)
+    return linear(t, "attn.wo_b", linear(t, "attn.wo_a", out, groups=8)), details
 
 
 def expert(t, key, x, weight):
@@ -98,7 +156,14 @@ def expert(t, key, x, weight):
 
 def mixes(t, key, streams):
     flat = streams.reshape(len(streams), -1).astype(ACCUM)
-    logits = flat @ t[key + "_fn"].T / np.sqrt((flat**2).mean(-1, keepdims=True) + 1e-20)
+    weights = t[key + "_fn"]
+    if PAIRWISE_MIX:
+        # Each output sums 20,480 terms. A contiguous pairwise sum keeps
+        # FP32 accumulation independent of the host BLAS tiling and FMA.
+        dot = np.stack([(flat * row).sum(-1) for row in weights], axis=1)
+    else:
+        dot = flat @ weights.T
+    logits = dot / np.sqrt((flat**2).mean(-1, keepdims=True) + 1e-20)
     logits = logits.astype(np.float32)
     scale = np.repeat(t[key + "_scale"], [4, 4, 16])
     a = logits * scale + t[key + "_base"]
@@ -139,10 +204,12 @@ def reference(directory, only_routes, layer, previous):
         emb = np.stack([t[f"embed.{i}.weight"] for i in TOKENS]).astype(np.float32)
         streams = np.repeat(emb[:, None, :], 4, axis=1)
     else:
-        streams = engram(directory, previous["streams"])
+        streams = previous["streams"]
+        if layer == 1:
+            streams = engram(directory, streams)
         emb = bf((streams * previous["next_pre"][:, :, None]).sum(1))
     pre, post, comb = mixes(t, "hc_attn", streams)
-    attn = attention(t, rms(emb, t["attn_norm.weight"]))
+    attn, details = attention(t, rms(emb, t["attn_norm.weight"]))
     streams = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*attn[:, None, :])
     next_pre, post, comb = mixes(t, "hc_ffn", streams)
     x = rms(bf((streams * pre[:, :, None]).sum(1)), t["ffn_norm.weight"])
@@ -163,21 +230,66 @@ def reference(directory, only_routes, layer, previous):
     y += expert(t, "ffn.shared_experts", x, 1)
     out = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*bf(y)[:, None, :])
     return {"tokens": TOKENS, "experts": ids, "weights": weights,
-            "attention": attn, "next_pre": next_pre, "streams": out}
+            "attention": attn, "next_pre": next_pre, "streams": out, **details}
+
+
+def reference_gap(a, b):
+    """Smallest possible worst-case relative L2 vs both reference vectors.
+
+    Triangle inequality gives ||a-b|| <= error * (||a|| + ||b||).
+    Equality is attained by a point on the segment between a and b.
+    """
+    x = np.asarray(a, dtype=np.float64).reshape(len(a), -1)
+    y = np.asarray(b, dtype=np.float64).reshape(len(b), -1)
+    size = np.linalg.norm(x, axis=1) + np.linalg.norm(y, axis=1)
+    return np.linalg.norm(x-y, axis=1) / np.maximum(size, 1e-20)
+
+
+def compare_references(directory, layers, pairwise):
+    """Locate the first disjoint tolerance bounds using CPU inputs only."""
+    global ACCUM, PAIRWISE_MIX
+    wide = single = None
+    print("CPU comparison of wide accumulation and",
+          "pairwise FP32" if pairwise else "BLAS FP32")
+    for layer in range(layers):
+        ACCUM, PAIRWISE_MIX = np.float64, False
+        wide = reference(directory, False, layer, wide)
+        ACCUM, PAIRWISE_MIX = np.float32, pairwise
+        single = reference(directory, False, layer, single)
+        np.testing.assert_array_equal(wide["experts"], single["experts"])
+        lower = reference_gap(wide["streams"], single["streams"])
+        if not np.isfinite(lower).all():
+            raise ValueError("nonfinite reference comparison")
+        print(f"Block {layer}, token offset {lower.argmax()}, "
+              f"minimum simultaneous stream error {lower.max():.6%}")
+        if lower.max() > TOLERANCE:
+            raise ValueError("the two CPU reference tolerances do not overlap")
 
 
 def main():
-    global ACCUM
+    global ACCUM, PAIRWISE_MIX
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
-    parser.add_argument("--layers", type=int, choices=(1, 2), default=2)
-    parser.add_argument("--fp32", action="store_true", help="use host FP32 dot products")
+    parser.add_argument("--layers", type=int, choices=(1, 2, 3), default=3)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pairwise-fp32", action="store_true", help="use FP32 with pairwise mHC reduction")
+    mode.add_argument("--fp32", action="store_true", help="use the original host BLAS FP32 dot products")
     parser.add_argument("--isolate", action="store_true",
                         help="start each block from the preceding Rust output")
+    parser.add_argument("--compare-references", action="store_true",
+                        help="compare the chosen FP32 reference with FP64 without GPU output")
     args = parser.parse_args()
-    ACCUM = np.float32 if args.fp32 else np.float64
+    if args.compare_references:
+        if args.output or args.isolate or args.routes_only or not (args.fp32 or args.pairwise_fp32):
+            parser.error("use --compare-references with --fp32 or --pairwise-fp32 only")
+        compare_references(args.dir, args.layers, args.pairwise_fp32)
+        return
+    PAIRWISE_MIX = args.pairwise_fp32
+    ACCUM = np.float32 if args.fp32 or PAIRWISE_MIX else np.float64
+    print("Reference", ACCUM.__name__, "pairwise mHC" if PAIRWISE_MIX else "BLAS mHC",
+          "isolated" if args.isolate else "chained")
     if args.isolate and not args.output:
         parser.error("--isolate needs --output")
     if not args.routes_only and not args.output:
@@ -204,12 +316,24 @@ def compare(actual, ref):
     for name in ["tokens", "experts"]:
         np.testing.assert_array_equal(actual[name], ref[name])
     failed = []
-    for name in ["weights", "attention", "next_pre", "streams"]:
-        expected = ref[name].reshape(len(TOKENS), -1)
-        got = np.asarray(actual[name]).reshape(expected.shape)
-        err = np.linalg.norm(expected - got, axis=1) / np.linalg.norm(expected, axis=1)
+    fields = ["weights", "attention", "next_pre", "streams"]
+    if "indices" in ref:
+        if actual["indices"] != ref["indices"]:
+            raise ValueError("selected compressed positions differ")
+        fields.extend(["compressed", "index_scores"])
+    for name in fields:
+        if name == "index_scores":
+            if list(map(len, actual[name])) != list(map(len, ref[name])):
+                raise ValueError("incorrect number of visible keys")
+            expected = np.concatenate(ref[name])[:, None]
+            got = np.concatenate(actual[name])[:, None]
+        else:
+            expected = ref[name].reshape(len(ref[name]), -1)
+            got = np.asarray(actual[name]).reshape(expected.shape)
+        divisor = np.linalg.norm(expected, axis=1)
+        err = np.linalg.norm(expected - got, axis=1) / np.maximum(divisor, 1e-20)
         print(name, "max relative L2", float(err.max()))
-        if not np.all(np.isfinite(err)) or err.max() > 0.005:
+        if not np.all(np.isfinite(err)) or err.max() > TOLERANCE:
             failed.append(name)
     if failed:
         raise ValueError(f"relative L2 exceeds 0.5% for {failed}")

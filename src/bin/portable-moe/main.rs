@@ -70,7 +70,7 @@ fn main() -> CliResult<()> {
     }
     if command == "--help" || command == "-h" {
         println!(
-            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 and 1 (see deepseek-block --help)\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
+            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 through 2 (see deepseek-block --help)\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
         );
         return Ok(());
     }

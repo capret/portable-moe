@@ -23,7 +23,7 @@ Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL s
 
 Pass a checkpoint file or directory to `native --dir`. The CLI selects the executor from GGUF metadata and defaults to Qwen4. The three MoE models also support `console --native --dir`. See [native model coverage](docs/guides/models.md) for the complete Basalt list and the [checkpoint guide](docs/guides/native.md) for file revisions and validation.
 
-**DeepSeek-V4.1-Flash is in development.** The [two-block check](docs/guides/deepseek.md) runs real FP8 and FP4 weights on wgpu with a 1.18 GB download. It tests routing, sliding-window attention and Engram lookups. Text generation and console support are still pending.
+**DeepSeek-V4.1-Flash is in development.** The [three-block check](docs/guides/deepseek.md) runs real FP8 and FP4 weights on wgpu with about 1.65 GB of checkpoint data. It tests routing, sliding-window attention, Engram lookups and indexed attention over compressed KV entries. Text generation and console support are still pending.
 
 ## What works well
 

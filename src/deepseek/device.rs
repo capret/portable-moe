@@ -14,6 +14,7 @@ pub struct Device {
     layout: BindGroupLayout,
     projection: ComputePipeline,
     window: ComputePipeline,
+    index: ComputePipeline,
     router: ComputePipeline,
     input: Buffer,
     output: Buffer,
@@ -76,6 +77,7 @@ impl Device {
             layout,
             projection: pipeline("project"),
             window: pipeline("window"),
+            index: pipeline("score_index"),
             router: pipeline("route"),
             input: try_storage(dev, "block input", MAX_VALUES * 4)?,
             output: try_storage(dev, "block output", MAX_VALUES * 4)?,
@@ -211,31 +213,57 @@ impl Device {
         )
     }
 
-    pub fn attend(&self, q: &[f32], kv: &Buffer, sink: &Buffer, count: usize) -> Result<Vec<f32>> {
+    pub fn index_scores(&self, query: &[f32], keys: &Buffer, count: usize) -> Result<Vec<f32>> {
         ensure!(
-            q.len() == MAX_VALUES && (1..=128).contains(&count),
+            query.len() == 32 * 128 + 32 && count > 0 && count * 128 * 4 <= keys.size() as usize,
+            "invalid index geometry"
+        );
+        self.run(
+            &self.index,
+            query,
+            [keys, &self.empty],
+            [0; 4],
+            [count, count],
+        )
+    }
+
+    pub fn attend(
+        &self,
+        q: &[f32],
+        kv: &Buffer,
+        sink: &Buffer,
+        counts: [usize; 2],
+    ) -> Result<Vec<f32>> {
+        let [count, compressed] = counts;
+        ensure!(
+            q.len() == MAX_VALUES
+                && (1..=super::WINDOW).contains(&count)
+                && compressed <= super::compression::TOPK,
             "invalid attention window"
         );
         self.run(
             &self.window,
             q,
             [kv, sink],
-            [count as u32, 0, 0, 0],
+            [count as u32, compressed as u32, 0, 0],
             [64, MAX_VALUES],
         )
     }
 
     pub fn route(&self, logits: &[f32], bias: &Buffer) -> Result<([usize; 6], [f32; 6])> {
         ensure!(logits.len() == 384, "expected all 384 router logits");
-        let r = self.run(&self.router, logits, [bias, &self.empty], [0; 4], [1, 12])?;
-        let ids = std::array::from_fn(|i| r[i] as usize);
-        let weights = std::array::from_fn(|i| r[6 + i]);
+        let r = self.run(&self.router, logits, [bias, &self.empty], [0; 4], [1, 6])?;
+        let ids: [usize; 6] = std::array::from_fn(|i| r[i] as usize);
         ensure!(
             ids.iter()
                 .enumerate()
-                .all(|(i, id)| *id < 384 && !ids[..i].contains(id))
-                && (weights.iter().sum::<f32>() - 1.5).abs() < 1e-5,
+                .all(|(i, id)| *id < 384 && !ids[..i].contains(id)),
             "invalid DeepSeek routing result"
+        );
+        let weights = super::math::routing_weights(ids.map(|i| logits[i]));
+        ensure!(
+            (weights.iter().sum::<f32>() - 1.5).abs() < 1e-5,
+            "invalid DeepSeek routing weights"
         );
         Ok((ids, weights))
     }
