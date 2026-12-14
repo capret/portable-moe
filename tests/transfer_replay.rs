@@ -1,7 +1,7 @@
 //! Replay the 25K lookup with a single model load. The host and GPU expert
 //! caches remain warm, but no request is allowed to reuse a prompt prefix.
 use anyhow::{Result, ensure};
-use portable_moe::qwen4::{
+use portable_moe::qwen::{
     CacheLayout, CachePolicy, ContextSize, DEFAULT_DIR, DraftVocab, Engine, ExpertKernel, KvCache,
     LoadOptions, PrefillKernel, SlotCount, VerifyWindow,
 };

@@ -1,4 +1,4 @@
-"""Run an arithmetic smoke test and a longer timed request on a local Qwen4 engine."""
+"""Run an arithmetic smoke test and a longer timed request on a local Qwen MoE engine."""
 
 import argparse
 import json
@@ -12,6 +12,8 @@ def generate(base, model, prompt, limit, *, strata=False):
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
                "temperature": 0, "seed": 42, "max_tokens": limit, "cache_prompt": False,
                "chat_template_kwargs": {"reasoning_effort": "off"}}
+    if re.search(r"qwen3\.[56]-35b-a3b", model, re.I):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     if strata:
         payload.update(stream=False, reasoning_effort="off",
                        chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "off"})
@@ -76,9 +78,10 @@ def run(port, native=False):
         return compare(base, config, native_generate)
     with urlopen(base + "/v1/models", timeout=5) as response:
         models = json.load(response)["data"]
-    model = next((m["id"] for m in models if "qwen4-35b-a3b" in m["id"].lower()), None)
+    model = next((m["id"] for m in models
+                  if re.search(r"qwen(?:4|3\.[56])-35b-a3b", m["id"], re.I)), None)
     if model is None:
-        raise ValueError("load Qwen4-35B-A3B on the local model server first")
+        raise ValueError("load a supported Qwen 35B-A3B checkpoint on the local model server first")
     with urlopen(base + "/props", timeout=5) as response:
         props = json.load(response)
     config = {"model": model, "engine": "llama.cpp", "seed": 42,

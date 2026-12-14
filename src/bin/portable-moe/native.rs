@@ -1,7 +1,7 @@
 use super::CliResult;
 use portable_moe::{
     gpu::Gpu,
-    qwen4::{
+    qwen::{
         CacheLayout, CachePolicy, ContextSize, DEFAULT_DIR, DraftHead, DraftMode, DraftVocab,
         Engine, ExpertKernel, KvCache, LoadOptions, PrefillKernel, PrefillRouting, SlotCount,
         VerifyWindow,
@@ -80,7 +80,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
         }
         if flag == "-h" || flag == "--help" {
             println!(
-                "portable-moe native [--dir GGUF_DIR] [--prompt TEXT | --messages-file FILE.json] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile|--profile-host] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves GPU-planned Q4_K fills with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. Fully resident matrix layers also handle 64–511 rows. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
+                "portable-moe native [--dir GGUF_FILE_OR_DIR] [--prompt TEXT | --messages-file FILE.json] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile|--profile-host] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --dir selects Qwen4-35B-A3B shards or a supported Qwen3.5/3.6-35B-A3B Q2_K GGUF. DFlash requires Qwen4.\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves down projection transfers with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. Fully resident matrix layers also handle 64–511 rows. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
             );
             println!(
                 "  --draft-vocab full|reduced|guarded loads DFlash 2. Reduced scores 24K plus conversation tokens. Guarded switches back to full when coverage drops (default full)."
@@ -160,7 +160,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     {
         return Err("--overlap-transfers requires matrix experts and GPU prompt routing".into());
     }
-    if cpu_layers > portable_moe::qwen4::LAYERS {
+    if cpu_layers > portable_moe::qwen::LAYERS {
         return Err("expected --cpu-expert-layers 0..40".into());
     }
     let neural_options = draft_vocab.is_some() || verify_window.is_some() || draft_head.is_some();
@@ -230,7 +230,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     })?;
     let mut data = json!({"engine":"portable-moe/wgpu","adapter":Gpu::open().name(),
         "draft_head":engine.draft_head(),
-        "model":"Qwen4-35B-A3B Q2_K","gpu_route_layers":loaded.cache_plan.gpu_route_layers,"cache_runtime":engine.cache_runtime(),"bank_ms":bank_ms,"slots_per_layer":slots,"draft":draft,
+        "model":format!("{} Q2_K",engine.model().name()),"architecture":engine.model().architecture(),"gpu_route_layers":loaded.cache_plan.gpu_route_layers,"cache_runtime":engine.cache_runtime(),"bank_ms":bank_ms,"slots_per_layer":slots,"draft":draft,
         "context_plan":engine.context_plan(),"cache_layout":layout,"cache_plan":loaded.cache_plan,"layer_capacities":engine.layer_stats().iter().map(|l| l.capacity).collect::<Vec<_>>(),
         "prefill_batch":engine.prefill_batch(),"prefill_routing":routing,"overlap_transfers":overlap_transfers,"load_ms":load_ms,"first_token_ms":first_token_ms,
         "last_token_ms":last_token_ms,"report":report});

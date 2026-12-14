@@ -28,19 +28,19 @@ Pool features require `--max-running auto` or a fixed value from two to eight. C
 
 ### Lending and reclamation
 
-The [allocator](../../src/qwen4/pages/elastic.rs) subtracts the greater of current GPU backing and the next power of two covering all reservations. It only expands at an empty GPU arena boundary and contracts before larger reservations are mapped. It accounts for old and replacement buffers coexisting, never lends host pages and keeps the original expert budget as a floor. A failed optional allocation suppresses further expansion. Compaction preserves the preferred survivors and rebinds the router. See `pool.elastic` for bonus slots, payload bytes copied, evictions and time spent resizing.
+The [allocator](../../src/qwen/pages/elastic.rs) subtracts the greater of current GPU backing and the next power of two covering all reservations. It only expands at an empty GPU arena boundary and contracts before larger reservations are mapped. It accounts for old and replacement buffers coexisting, never lends host pages and keeps the original expert budget as a floor. A failed optional allocation suppresses further expansion. Compaction preserves the preferred survivors and rebinds the router. See `pool.elastic` for bonus slots, payload bytes copied, evictions and time spent resizing.
 
 Growth and reclamation both move weights. Check bytes copied and time spent resizing alongside expert misses. Lending helps only if the extra capacity offsets these costs.
 
 ### Checkpoint copies
 
-The [copy path](../../src/qwen4/pages/prefix.rs) needs an exact match of the donor's entire processed token sequence, compatible expert settings and valid draft history when drafting. Active chats never donate. The destination receives separate pages and copies of recurrent state, sparse keys and draft rings. Additional reservations can evict an idle donor, in which case the prompt runs normally. No partial search inside a recurrent checkpoint is attempted. The copy consumes memory and can reveal prior cache activity through timing. Leave this disabled for unrelated users.
+The [copy path](../../src/qwen/pages/prefix.rs) needs an exact match of the donor's entire processed token sequence, compatible expert settings and valid draft history when drafting. Active chats never donate. The destination receives separate pages and copies of recurrent state, sparse keys and draft rings. Additional reservations can evict an idle donor, in which case the prompt runs normally. No partial search inside a recurrent checkpoint is attempted. The copy consumes memory and can reveal prior cache activity through timing. Leave this disabled for unrelated users.
 
 The `prefixes.bytes` counter is logical payload. Same-buffer copies also pass through scratch.
 
 ### Verification and traffic
 
-The [controller](../../src/qwen4/target_rows.rs) estimates bytes moved from the expert fill count times packed expert size. These are logical bytes per committed token, independent of PCIe hardware counters. If the probe has at least two samples, time per token is over 4% worse and traffic increased, it can skip the remaining probe steps. Higher transfer volume alone never ends a probe. See `adaptive_rows.last_trial` and `transfer_stops`. Auto never selects 24 or 32.
+The [controller](../../src/qwen/target_rows.rs) estimates bytes moved from the expert fill count times packed expert size. These are logical bytes per committed token, independent of PCIe hardware counters. If the probe has at least two samples, time per token is over 4% worse and traffic increased, it can skip the remaining probe steps. Higher transfer volume alone never ends a probe. See `adaptive_rows.last_trial` and `transfer_stops`. Auto never selects 24 or 32.
 
 For fixed widths and the number of proposals each chat can use, see [wider verification](continuous.md#wider-verification).
 

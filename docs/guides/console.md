@@ -2,17 +2,27 @@
 
 [Documentation](../README.md) · [Native model setup](native.md) · [Serving settings](serving.md)
 
-The Rust server provides the local API and serves a React and TypeScript interface built with Vite, Tailwind and shadcn/ui. Native mode runs Qwen4 directly. Reference mode monitors a separate llama.cpp server.
+The Rust server provides the local API and serves a React and TypeScript interface built with Vite, Tailwind and shadcn/ui. Native mode runs one selected Qwen checkpoint directly. Reference mode monitors a separate llama.cpp server.
 
 ## Start the native console
 
-Download the [Q2_K shards](native.md#native-qwen4-generation) first. From the project root, build the web app with Node.js 24 and pnpm 12. Repeat the build after changing the UI.
+Download the [Qwen4 shards](native.md#native-qwen4-generation) or a [Qwen3.5 or Qwen3.6 GGUF](native.md#qwen35-and-qwen36) first. From the project root, build the web app with Node.js 24 and pnpm 12. Repeat the build after changing the UI.
 
 ```powershell
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto
 ```
+
+### Choose a checkpoint
+
+At startup the console checks `artifacts/qwen4-q2k`, `artifacts/qwen36-q2k` and `artifacts/qwen35-q2k` in that order. It loads the first recognized checkpoint. Add `--start-unloaded` to choose before loading. Restart after adding a new model on disk.
+
+Open the model menu, select **Unload model** if necessary, then **Load model**. Choose a name under **Model · Q2_K**. The size shown is the file size on disk. Only one model occupies GPU memory at a time. Unloading clears its KV state and expert cache.
+
+To pin one checkpoint, add `--dir artifacts/qwen36-q2k` or pass a supported GGUF file. Starting with `--dflash` limits the catalog to Qwen4. The separate Burn expert demo always uses its own Qwen4 slice.
+
+For automation, `GET /api/state` returns `native.checkpoints` and `native.checkpoint`. Once unloaded, send `{"load":true,"checkpoint":"Qwen3.6-35B-A3B"}` to `POST /api/model`. The server accepts only a name from its startup catalog.
 
 Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads the engine. The example lets the engine [size the expert cache](caching.md#adaptive-vram-and-bounded-host-caching) and [choose concurrency](continuous.md#choosing-concurrency). Omit those two options for a fixed 64 slots per layer and one running request.
 

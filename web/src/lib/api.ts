@@ -238,6 +238,8 @@ type Hardware = {
 };
 export type State = {
   native: {
+    checkpoints?: { name: string; bytes: number; architecture: string; supports_kv_migration: boolean }[];
+    checkpoint?: string | null;
     max_running?: number;
     automatic_running?: boolean;
     target_rows?: number | "auto";

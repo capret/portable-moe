@@ -1,10 +1,10 @@
-# Qwen4 generation and speculative decoding
+# Native Qwen generation and speculative decoding
 
 [Documentation](../README.md) / [Project](../../README.md)
 
 ## Native Qwen4 generation
 
-This engine targets the three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). It uses greedy target decoding with reasoning off. The native console can [batch up to eight requests continuously](continuous.md) with `--max-running auto`. The context defaults to **8,192 tokens** including its template, history and requested answer. Use [automatic or fixed context sizing](context.md) to change that budget. The native GPU implementation uses [Qwen4 sparse attention](../../src/qwen4/kernels/qsa.wgsl) for long inputs. Video, images, tool use and sampling are outside this prototype.
+The default checkpoint consists of the three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). It uses greedy target decoding with reasoning off. The native console can [batch up to eight requests continuously](continuous.md) with `--max-running auto`. The context defaults to **8,192 tokens** including its template, history and requested answer. Use [automatic or fixed context sizing](context.md) to change that budget. The native GPU implementation uses [Qwen4 sparse attention](../../src/qwen/kernels/qsa.wgsl) for long inputs. Video, images, tool use and sampling are outside this prototype.
 
 From the project root, use the existing files under `artifacts/qwen4-q2k/` or download them once. Keep the shards immutable while the engine has them mapped. Unload other full models before running the CLI or GPU tests.
 
@@ -14,9 +14,44 @@ cargo run --release --locked -- native --prompt "What is 17 + 25? Answer with ju
 cargo run --release --locked -- native --prompt "List the first eight prime numbers in ascending order, separated by commas." --tokens 40 --slots 64 --draft 3 --output artifacts/primes.json
 ```
 
-The CLI prints a summary. `--output` saves the prompt, generated text, token IDs, timings and full per-layer routing report to a new file. Use `--dir` for a different directory containing the same three shards.
+The CLI prints a summary. `--output` saves the prompt, generated text, token IDs, timings and full per-layer routing report to a new file. Pass `--dir` to select another checkpoint at startup. Keep one model per directory. A single GGUF file can also be selected by its full path.
 
 For long prompts and multi-turn input, use `--messages-file messages.json` in place of `--prompt`. Supply a JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay. The timestamps `first_token_ms` and `last_token_ms` measure the first and last visible generation callbacks after load. A speculative block can deliver several tokens at once. [First-request benchmark](../benchmarks/cold.md)
+
+## Qwen3.5 and Qwen3.6
+
+The [Qwen3.6](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) and [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) 35B-A3B text backbones share the `qwen35moe` architecture. Choose one of these 13.5 GB files. Other sizes and quantizations can have incompatible tensor types even when the filenames look similar.
+
+| Checkpoint | SHA-256 |
+| --- | --- |
+| [Qwen3.6 Q2_K](https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF/blob/5c2410d71524f4f72b023ce8daf7a80528226d5f/Qwen_Qwen3.6-35B-A3B-Q2_K.gguf) | `673142cca6255bbb19774c8d438220d9ecfc3c8b215bc619d5e801bc37a35405` |
+| [Qwen3.5 Q2_K](https://huggingface.co/bartowski/Qwen_Qwen3.5-35B-A3B-GGUF/blob/3d2a22d4eb631b9c8fd2be94599dc2fd84b4a595/Qwen_Qwen3.5-35B-A3B-Q2_K.gguf) | `49533d47d170c0dad00e38f3aab0d8a5556654caa8144a7e6f3480c8e6761201` |
+
+```sh
+hf download bartowski/Qwen_Qwen3.6-35B-A3B-GGUF Qwen_Qwen3.6-35B-A3B-Q2_K.gguf --revision 5c2410d71524f4f72b023ce8daf7a80528226d5f --local-dir artifacts/qwen36-q2k
+cargo run --release --locked -- native --dir artifacts/qwen36-q2k --prompt "What is 17 + 25? Answer with just the number." --tokens 8
+```
+
+```sh
+hf download bartowski/Qwen_Qwen3.5-35B-A3B-GGUF Qwen_Qwen3.5-35B-A3B-Q2_K.gguf --revision 3d2a22d4eb631b9c8fd2be94599dc2fd84b4a595 --local-dir artifacts/qwen35-q2k
+cargo run --release --locked -- native --dir artifacts/qwen35-q2k --prompt "What is 17 + 25? Answer with just the number." --tokens 8
+```
+
+The loader reads GGUF metadata and validates the 40-layer text backbone. It skips the extra multi-token prediction layer. Chat uses the non-thinking template. DFlash 2 weights in this project are specific to Qwen4. Image input and tool calls are unsupported.
+
+The GPU reads routed experts in their original Q2_K and Q3_K formats. The cache reserves the same slot size as Qwen4, so a smaller file does not guarantee full residency. The loader converts dense K-quant matrices to Q8_0 in memory and converts embedding rows on demand. This introduces rounding and can change token choices. It never rewrites the checkpoint.
+
+The ten full-attention layers attend to the complete causal history. Frequency-guided KV migration uses sparse index samples and is specific to Qwen4. For requests that can reach 2,052 tokens, [tiled attention](../../src/qwen/kernels/full_attention.wgsl) accumulates the softmax over 64 rows at a time. Long prompts cost more compute than short ones. The model metadata declares 262,144 positions. Available memory, binding limits and the selected KV precision determine the [active context](context.md).
+
+### Radeon validation
+
+Both pinned checkpoints passed the [native text tests](../../src/qwen/qwen35_tests.rs) on an RX 9070 XT with Windows and Vulkan. The [console](console.md#choose-a-checkpoint) returned 42 for the arithmetic prompt and 119 grams for bin 17 in a 603-token inventory. Each model also answered two concurrent requests and recovered a label from the start of a 2,139-token prompt. These checks cover routing, generation and the switch to full attention. They do not establish accuracy at the advertised context limit.
+
+Run the [model-specific tests](development.md) with the console unloaded. To repeat the arithmetic and inventory checks in the console, load the selected model on port 8744 and run the following command.
+
+```sh
+python tools/smoke_qwen.py --native --port 8744
+```
 
 ## Accelerated Vulkan inference
 
@@ -44,7 +79,7 @@ Check `model.safetensors` with `sha256sum` on Linux or `Get-FileHash` in PowerSh
 
 The loader maps the draft checkpoint read-only and copies its tensors into engine storage. Keep the file unchanged until loading finishes. The mapping is then released. Keep the Qwen4 GGUF shards unchanged throughout inference.
 
-Qwen4 checks every proposal. [Auto mode](../../src/qwen4/speculation.rs) measures time per committed token and switches between drafting and ordinary greedy decoding within a request. Start with Auto when the predictability of your text varies.
+Qwen4 checks every proposal. [Auto mode](../../src/qwen/speculation.rs) measures time per committed token and switches between drafting and ordinary greedy decoding within a request. Start with Auto when the predictability of your text varies.
 
 ```powershell
 cargo run --release --locked -- native --draft auto --prompt "List the first eight prime numbers in ascending order, separated by commas." --tokens 40
@@ -82,7 +117,7 @@ Both DFlash 2 and prompt lookup commit the accepted prefix from a journal of rec
 
 `--short-windows` enables [fused projections and stream mixing](kernels.md#short-window-decode), a column-wise DeltaNet verifier and [specialized expert kernels](kernels.md#packed-expert-projections). It is off by default. The engine selects the gate and down projections independently based on subgroup support.
 
-The scheduler groups consecutive GPU-routed layers until a readback or multi-wave operation requires a boundary. When all 40 layers qualify, the engine can also [record the next command buffer](../../src/qwen4/recording.rs) during GPU execution. Inspect **Requests → Command recording** for the number of steps prepared ahead of time.
+The scheduler groups consecutive GPU-routed layers until a readback or multi-wave operation requires a boundary. When all 40 layers qualify, the engine can also [record the next command buffer](../../src/qwen/recording.rs) during GPU execution. Inspect **Requests → Command recording** for the number of steps prepared ahead of time.
 
 Use `native --profile-host` for counters and host timings with grouping and recording ahead still enabled. Use `native --profile` for per-stage GPU timestamps where available. Timestamp collection changes the dispatch schedule. Choose one mode and disable profiling for final timings.
 

@@ -2,6 +2,8 @@
 
 Qwen4 can use [host-visible KV](host-kv.md) to increase context capacity. When a retained prefix occupies GPU pages, the next chat may read most of its attention data from host memory. Automatic migration can move the active chat's frequently read pages back to the GPU while preserving the retained prefix.
 
+This setting applies to Qwen4. Full-attention Qwen3.5 and Qwen3.6 use fixed placement for host KV pages.
+
 ## Controls
 
 - **Load model** → choose **Auto** or at least two running requests, set **Host KV budget (MiB)** above zero, then set **KV page migration** to **Auto** or **Off · Fixed placement**. Unload before changing the setting.
@@ -13,9 +15,9 @@ This uses the same wgpu features as host KV. It needs mappable storage and four 
 
 ## How it works
 
-1. Once the pool has grown beyond the GPU tier, the [scheduler](../../src/qwen4/generate/continuous.rs) samples one committed input row per decoding chat every eight target steps, starting with the first eligible step. Speculative guesses do not contribute to the sample.
-2. Dense attention visits every visible position. For sparse attention the [QSA shader](../../src/qwen4/kernels/qsa.wgsl) records one in 16 of the selected four-token groups in each of ten layers. It rotates the offset across layers and rounds. The 320 page IDs return alongside ordinary target results, with no extra readback fence. The final partial group is always counted.
-3. The [migration policy](../../src/qwen4/pages/migration.rs) retains three quarters of each page's previous score and adds estimated reads. Each round can promote two host pages. Free GPU pages come first. Otherwise a promotion needs more than 1.5 times the victim score plus 64. Idle prefixes count as zero, live prefill chunks are protected and recently moved active pages have a three-round cooldown.
+1. Once the pool has grown beyond the GPU tier, the [scheduler](../../src/qwen/generate/continuous.rs) samples one committed input row per decoding chat every eight target steps, starting with the first eligible step. Speculative guesses do not contribute to the sample.
+2. Dense attention visits every visible position. For sparse attention the [QSA shader](../../src/qwen/kernels/qsa.wgsl) records one in 16 of the selected four-token groups in each of ten layers. It rotates the offset across layers and rounds. The 320 page IDs return alongside ordinary target results, with no extra readback fence. The final partial group is always counted.
+3. The [migration policy](../../src/qwen/pages/migration.rs) retains three quarters of each page's previous score and adds estimated reads. Each round can promote two host pages. Free GPU pages come first. Otherwise a promotion needs more than 1.5 times the victim score plus 64. Idle prefixes count as zero, live prefill chunks are protected and recently moved active pages have a three-round cooldown.
 4. After verification and trimming, the GPU copies the entire 64-token page across all ten layers, including FP32 sparse keys. Swaps reuse the finished logits buffer as scratch, one layer at a time. The queue orders page table writes after those copies and before the next pass. The logical page, session ownership and reservation stay unchanged.
 
 ## Monitoring

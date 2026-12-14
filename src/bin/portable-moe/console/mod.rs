@@ -1,6 +1,6 @@
 mod native;
 mod runtime;
-use portable_moe::qwen4::{
+use portable_moe::qwen::{
     CacheLayout, CachePolicy, Concurrency, ContextSize, DraftHead, DraftMode, DraftVocab,
     ExpertKernel, KvCache, PrefillKernel, PrefillRouting, Report, SlotCount, TargetRows,
     VerifyWindow,
@@ -123,6 +123,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
     let mut slice = PathBuf::from(qwen::DEFAULT_SLICE);
     let mut managed = false;
     let mut local = false;
+    let mut dir = None;
     let mut start_unloaded = false;
     let mut max_running = None;
     let mut target_rows = None;
@@ -194,6 +195,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
+            "--dir" => dir = Some(PathBuf::from(value)),
             "--target-rows" => {
                 target_rows = Some(value.parse::<TargetRows>()?);
             }
@@ -231,7 +233,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
     if target_rows.is_some() && (!local || max_running.unwrap_or_default() == Concurrency::Single) {
         return Err("use --target-rows auto|8..32 with --native --max-running auto|2..8".into());
     }
-    if gpu_layers > portable_moe::qwen4::LAYERS || (gpu_layers > 0 && !local) {
+    if gpu_layers > portable_moe::qwen::LAYERS || (gpu_layers > 0 && !local) {
         return Err("use --gpu-route-layers 0..40 with --native".into());
     }
     if cache_policy.is_some() && !local {
@@ -301,6 +303,9 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
             "--overlap-transfers requires native matrix experts and GPU prompt routing".into(),
         );
     }
+    if dir.is_some() && !local {
+        return Err("use --dir with --native".into());
+    }
     if local && managed {
         return Err("choose either --native or --managed".into());
     }
@@ -327,7 +332,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
                 slots: slots.minimum(),
                 target_rows: target_rows.unwrap_or_default(),
                 supports_auto_rows: true,
-                max_target_rows: portable_moe::qwen4::MAX_TARGET_ROWS,
+                max_target_rows: portable_moe::qwen::MAX_TARGET_ROWS,
                 requested_slots: slots,
                 reserve_mib,
                 expert_host_mib,
@@ -359,7 +364,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
 
                 requested_context: context,
                 context_length: context.fixed(),
-                ..Default::default()
+                ..native::Native::discover(dir, dflash)
             });
             s.native
                 .as_mut()
@@ -573,6 +578,24 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             let Some(load) = body["load"].as_bool() else {
                 return (400, "Expected load flag");
             };
+            let checkpoint = if let Some(value) = body.get("checkpoint") {
+                let Some(native) = s.native.as_ref() else {
+                    return (400, "Checkpoint selection requires native Qwen");
+                };
+                if !load || s.engine.wanted || s.engine.running {
+                    return (409, "Select a checkpoint after unloading");
+                }
+                let Some(choice) = native
+                    .checkpoints
+                    .iter()
+                    .find(|c| Some(c.name) == value.as_str())
+                else {
+                    return (400, "Unknown checkpoint");
+                };
+                Some((choice.name, choice.path.clone()))
+            } else {
+                None
+            };
             let placement = if body.get("cache_layout").is_some()
                 || body.get("expert_slots").is_some()
                 || body.get("expert_host_mib").is_some()
@@ -580,7 +603,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
                 || body.get("overlap_transfers").is_some()
             {
                 let Some(n) = &s.native else {
-                    return (400, "Expert settings require native Qwen4");
+                    return (400, "Expert settings require native Qwen");
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose expert settings before loading");
@@ -648,7 +671,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             let concurrency = if let Some(value) = body.get("max_running") {
                 if s.native.is_none() {
-                    return (400, "Concurrency selection requires native Qwen4");
+                    return (400, "Concurrency selection requires native Qwen");
                 }
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose concurrency before loading");
@@ -666,7 +689,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             let target_rows = if let Some(value) = body.get("target_rows") {
                 let Some(native) = &s.native else {
-                    return (400, "Target rows require native Qwen4");
+                    return (400, "Target rows require native Qwen");
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose target rows before loading");
@@ -687,7 +710,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             let kv_host_mib = if let Some(value) = body.get("kv_host_mib") {
                 if s.native.is_none() {
-                    return (400, "Host KV requires native Qwen4");
+                    return (400, "Host KV requires native Qwen");
                 }
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose host KV before loading");
@@ -704,7 +727,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
                     return Ok(None);
                 };
                 let Some(native) = &s.native else {
-                    return Err((400, "Pool options require native Qwen4"));
+                    return Err((400, "Pool options require native Qwen"));
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return Err((409, "Choose pool options before loading"));
@@ -727,7 +750,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             let kv_migration = if let Some(value) = body.get("kv_migration") {
                 let Some(native) = &s.native else {
-                    return (400, "KV migration requires native Qwen4");
+                    return (400, "KV migration requires native Qwen");
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose KV migration before loading");
@@ -740,13 +763,22 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
                 let Some(enabled) = value.as_bool() else {
                     return (400, "Expected a boolean for kv_migration");
                 };
+                let selected = checkpoint.as_ref().map(|c| c.0).or(native.checkpoint);
+                if enabled
+                    && native
+                        .checkpoints
+                        .iter()
+                        .any(|c| Some(c.name) == selected && !c.supports_kv_migration)
+                {
+                    return (400, "KV migration requires sparse attention");
+                }
                 Some(enabled)
             } else {
                 None
             };
             let kv_cache = if let Some(value) = body.get("kv_cache") {
                 if s.native.is_none() {
-                    return (400, "KV precision requires native Qwen4");
+                    return (400, "KV precision requires native Qwen");
                 }
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose KV precision before loading");
@@ -774,7 +806,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             let batch_drafts = if let Some(value) = body.get("batch_drafts") {
                 let Some(native) = s.native.as_ref() else {
-                    return (400, "Draft batching requires native Qwen4");
+                    return (400, "Draft batching requires native Qwen");
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Choose draft batching before loading");
@@ -793,7 +825,7 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
             };
             if let Some(request) = body.get("context") {
                 let Some(native) = s.native.as_mut() else {
-                    return (400, "Context selection requires native Qwen4");
+                    return (400, "Context selection requires native Qwen");
                 };
                 if !load || s.engine.wanted || s.engine.running {
                     return (409, "Set the context when loading an unloaded model");
@@ -808,6 +840,11 @@ fn control(s: &mut State, path: &str, body: Value) -> (u16, &'static str) {
                 };
                 native.requested_context = context;
                 native.context_length = context.fixed();
+            }
+            if let Some((name, path)) = checkpoint {
+                let native = s.native.as_mut().unwrap();
+                native.dir = path;
+                native.checkpoint = Some(name);
             }
             if let Some((layout, overlap, slots, host, reserve)) = placement {
                 let n = s.native.as_mut().unwrap();
@@ -876,9 +913,9 @@ fn submit(
     }
     if let Some(id) = &job.session_id {
         if job.mode != Mode::Model || s.native.is_none() {
-            return (400, "Named sessions require native Qwen4");
+            return (400, "Named sessions require native Qwen");
         }
-        if !portable_moe::qwen4::valid_session_id(id) {
+        if !portable_moe::qwen::valid_session_id(id) {
             return (
                 400,
                 "Use 1 to 64 letters, digits, dots, underscores or hyphens for session_id",
@@ -913,7 +950,7 @@ fn submit(
     };
     let draft = job.draft.unwrap_or(DraftMode::Fixed(0));
     if job.expert_kernel.is_some() && (job.mode != Mode::Model || s.native.is_none()) {
-        return (400, "Expert kernels require native Qwen4");
+        return (400, "Expert kernels require native Qwen");
     }
     if job.expert_kernel == Some(ExpertKernel::Matrix)
         && !s
@@ -923,12 +960,12 @@ fn submit(
     {
         return (400, "Start the native console with --expert-kernel matrix");
     }
-    if job.cpu_expert_layers > portable_moe::qwen4::LAYERS
+    if job.cpu_expert_layers > portable_moe::qwen::LAYERS
         || (job.cpu_expert_layers > 0 && (job.mode != Mode::Model || s.native.is_none()))
     {
         return (
             400,
-            "CPU expert layers require native Qwen4 and a value from 0 to 40",
+            "CPU expert layers require native Qwen and a value from 0 to 40",
         );
     }
     if draft == DraftMode::Auto
@@ -1118,6 +1155,53 @@ mod tests {
         assert_eq!(state.upstream.queued, Some(1));
         assert!(state.history[0].cancelled);
         assert_eq!(control(&mut state, "/api/cancel", json!({"id":4})).0, 409);
+    }
+
+    #[test]
+    fn model_selection_is_atomic_and_local() {
+        let mut s = State::default();
+        s.engine.managed = true;
+        s.native = Some(native::Native {
+            checkpoints: vec![native::CheckpointChoice {
+                name: "Qwen3.6-35B-A3B",
+                architecture: "qwen35moe",
+                supports_kv_migration: false,
+                bytes: 10,
+                path: "private/checkpoint.gguf".into(),
+            }],
+            ..Default::default()
+        });
+        let request = json!({"load":true,"checkpoint":"Qwen3.6-35B-A3B"});
+        let mut incompatible = request.clone();
+        incompatible["kv_migration"] = json!(true);
+        incompatible["kv_host_mib"] = json!(32);
+        incompatible["max_running"] = json!(2);
+        assert_eq!(control(&mut s, "/api/model", incompatible).0, 400);
+        assert_eq!(
+            control(
+                &mut s,
+                "/api/model",
+                json!({"load":true,"checkpoint":"private/checkpoint.gguf"})
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            control(
+                &mut s,
+                "/api/model",
+                json!({"load":true,"checkpoint":"Qwen3.6-35B-A3B","context":1})
+            )
+            .0,
+            400
+        );
+        assert!(s.native.as_ref().unwrap().checkpoint.is_none());
+        assert_eq!(control(&mut s, "/api/model", request.clone()).0, 200);
+        let n = s.native.as_ref().unwrap();
+        assert_eq!(n.dir, PathBuf::from("private/checkpoint.gguf"));
+        assert_eq!(n.checkpoint, Some("Qwen3.6-35B-A3B"));
+        assert!(!serde_json::to_string(&n).unwrap().contains("private/"));
+        assert_eq!(control(&mut s, "/api/model", request).0, 409);
     }
 
     #[test]

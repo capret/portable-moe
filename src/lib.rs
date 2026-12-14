@@ -2,8 +2,11 @@
 
 mod expert;
 pub mod gpu;
+pub mod models;
 mod quant;
-pub mod qwen4;
+pub mod qwen;
+/// Compatibility path for applications built against the Qwen4-only API.
+pub use qwen as qwen4;
 
 pub use expert::Expert;
 pub use quant::Q4Matrix;

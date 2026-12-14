@@ -19,7 +19,7 @@ cargo run --release --locked -- native --context 16384 --kv-cache f16 --tokens 3
 
 ## Memory and device limits
 
-The [planner](../../src/qwen4/context.rs) reads `qwen4exp.context_length` from the GGUF. The local Q2_K shards declare 1,048,576 tokens. That value describes the checkpoint. Each attention layer uses one storage binding by default. With [host KV](host-kv.md), the layer can use separate GPU and host-visible bindings. Each tier must fit its binding and the engine must fit all resident state into memory. Check the reported `tokens` for the active context.
+The [planner](../../src/qwen/context.rs) reads the context length from the GGUF. Qwen4 declares 1,048,576 tokens and [Qwen3.5 and Qwen3.6](native.md#qwen35-and-qwen36) declare 262,144. That value describes the checkpoint. Each attention layer uses one storage binding by default. With [host KV](host-kv.md), the layer can use separate GPU and host-visible bindings. Each tier must fit its binding and the engine must fit all resident state into memory. Check the reported `tokens` for the active context.
 
 | Per chat or shared pool | FP32 KV | FP16 KV | INT8 KV |
 | --- | ---: | ---: | ---: |
@@ -37,9 +37,9 @@ The recurrent and rollback buffers have a fixed cost. Model weights, temporary w
 3. For automatic context with memory telemetry, deduct that estimate, the VRAM reserve (default 1,024 MiB) and 128 MiB of padding. Budget up to half of the remainder for attention state across all chats and extra long-context workspace. The other half leaves room for expert residency and allocator overhead. This is a sizing heuristic. Other GPU programs and driver allocations can change the actual headroom.
 4. Without a memory reading, automatic context uses up to 8,192 tokens, bounded by the model and storage binding. Fixed sizing still works without telemetry. With a reading, either mode can reject a plan whose estimated payload exceeds available memory.
 5. With `--max-running auto`, use the chosen context to check how many private states fit, from one through eight. The planner protects the reserve when adding slots. Without memory telemetry the scheduler uses a single paged slot.
-6. If `--slots auto` is also requested, [expert sizing](../../src/qwen4/budget.rs) runs after the model and chat buffers have been allocated. It has separate telemetry requirements. Use fixed expert slots on adapters without the required counters. Smaller uniform caches and fewer GPU routing layers can help on constrained hardware.
+6. If `--slots auto` is also requested, [expert sizing](../../src/qwen/budget.rs) runs after the model and chat buffers have been allocated. It has separate telemetry requirements. Use fixed expert slots on adapters without the required counters. Smaller uniform caches and fewer GPU routing layers can help on constrained hardware.
 
-The [sparse selector](../../src/qwen4/kernels/qsa.wgsl) moves large pool lists to shared scratch beyond the logits when they would overlap expert jobs. It uses 32-bit counts for ties and bounds per-thread temporary storage. The [DFlash shortlist](../../src/qwen4/draft_vocab.rs) grows up to the vocabulary size, while its sliding attention window stays fixed.
+The [sparse selector](../../src/qwen/kernels/qsa.wgsl) moves large pool lists to shared scratch beyond the logits when they would overlap expert jobs. It uses 32-bit counts for ties and bounds per-thread temporary storage. The [DFlash shortlist](../../src/qwen/draft_vocab.rs) grows up to the vocabulary size, while its sliding attention window stays fixed.
 
 For [wide verification](continuous.md#wider-verification) the planner accounts for up to 32 rows of target logits in shared scratch. The binding must also hold the matching activation rows, page tables and any extended sparse attention scores. On a smaller binding the planner can reduce the prefill ceiling or cap the shared window at 24, 16 or eight rows. This is independent of the logical context limit and the number of draft guesses per chat.
 
@@ -67,7 +67,7 @@ Invoke-RestMethod "$base/runs" -Method Post -ContentType "application/json" -Bod
 The GPU reference compares attention and pool selection at 33,011 tokens with a CPU calculation. A separate synthetic selector test uses 270,336 positions and over 65,535 tied pools. The latter uses only scratch space. Simulated adapter limits cover the no-telemetry fallback, low memory, varying binding sizes, multiple sessions and a large device reaching the model limit. The synthetic limits test the allocator independently of long-document quality.
 
 ```powershell
-cargo test --offline --locked --lib qwen4::context
+cargo test --offline --locked --lib qwen::context
 cargo test --offline --locked --bin portable-moe context_selection
 cargo test --release --offline --locked --lib -- --ignored --nocapture --test-threads=1 qsa_tests gpu_draft_candidates reduced_draft_head_matches_full_projection
 ```

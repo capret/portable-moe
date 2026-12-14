@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Benchmarks](benchmarks/README.md)
 
-The native engine runs Qwen4-35B-A3B on one Vulkan device. Start with the [default kernels](guides/native.md#native-qwen4-generation), then enable optional paths one at a time. All commands assume the project root as the working directory.
+The native engine runs [Qwen4](guides/native.md#native-qwen4-generation) and [Qwen3.5 or Qwen3.6](guides/native.md#qwen35-and-qwen36) 35B-A3B text models on one Vulkan device. Start with the [default kernels](guides/native.md#native-qwen4-generation), then enable optional paths one at a time. All commands assume the project root as the working directory.
 
 ## Run the model
 

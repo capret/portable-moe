@@ -52,15 +52,17 @@ fn two_token_example() -> Result<TokenTensor> {
 | `src/gpu/mod.rs` | Vulkan device selection and the public Burn expert layer |
 | `src/gpu/linear.rs` | Weight residency, Burn tensor layout and CubeCL dispatch |
 | `src/gpu/kernel.rs` | Packed dot products and portable workgroup reductions |
-| `src/qwen4/gguf.rs`, `tokenizer.rs` | Memory-mapped shards, embeddings and byte-level tokenization |
-| `src/qwen4/device.rs`, `layer.rs`, `kernels/` | GPU resources, layer execution and WGSL compute shaders |
-| `src/qwen4/prefill.rs`, `kernels/tile.wgsl`, `kernels/prefill.wgsl`, `kernels/matrix.wgsl` | Projection eligibility, shared tile loading, portable and cooperative kernels |
-| `src/qwen4/expert_kernel.rs`, `kernels/expert_matrix.wgsl` | Grouped Q2_K and Q4_K cooperative expert kernels for prompt processing |
-| `src/qwen4/routing.rs`, `kernels/route.wgsl` | Packed expert banks, GPU routing, cache fills and verification |
-| `src/qwen4/cpu.rs`, `layer.rs` | CPU expert kernels and hybrid scheduling during decode |
-| `src/qwen4/embedding.rs`, `kernels/embedding.wgsl` | Packed target and draft inputs, batched expansion and CPU reference checks |
-| `src/qwen4/profile.rs`, `bench.rs`, `mixer_tests.rs`, `layer/timeline.rs` | Stage timers, grouped dispatch timestamps, controlled comparisons and shader parity tests |
-| `src/qwen4/cache.rs`, `generate.rs` | Expert routing and eviction, generation, verification and state reuse |
+| `src/models.rs` | Model identity, tokenizer compatibility and supported geometry |
+| `src/qwen/gguf.rs`, `gguf/dense.rs`, `tokenizer.rs` | Memory-mapped weights, K-quant conversion, embeddings and model-specific chat formatting |
+| `src/qwen/qwen35_tests.rs`, `kernels/full_attention.wgsl` | Full attention and mixed expert checks for Qwen3.5 and Qwen3.6 |
+| `src/qwen/device.rs`, `layer.rs`, `kernels/` | GPU resources, layer execution and WGSL compute shaders |
+| `src/qwen/prefill.rs`, `kernels/tile.wgsl`, `kernels/prefill.wgsl`, `kernels/matrix.wgsl` | Projection eligibility, shared tile loading, portable and cooperative kernels |
+| `src/qwen/expert_kernel.rs`, `kernels/expert_matrix.wgsl` | Grouped Q2_K, Q3_K and Q4_K cooperative expert kernels for prompt processing |
+| `src/qwen/routing.rs`, `kernels/route.wgsl` | Packed expert banks, GPU routing, cache fills and verification |
+| `src/qwen/cpu.rs`, `layer.rs` | CPU expert kernels and hybrid scheduling during decode |
+| `src/qwen/embedding.rs`, `kernels/embedding.wgsl` | Packed target and draft inputs, batched expansion and CPU reference checks |
+| `src/qwen/profile.rs`, `bench.rs`, `mixer_tests.rs`, `layer/timeline.rs` | Stage timers, grouped dispatch timestamps, controlled comparisons and shader parity tests |
+| `src/qwen/cache.rs`, `generate.rs` | Expert routing and eviction, generation, verification and state reuse |
 | `src/bin/portable-moe/` | CLI for the hardware probe, Burn checks, native inference and console |
 | `tests/vulkan.rs` | Hardware parity tests for strided inputs, batch tails and odd matrix dimensions |
 | `src/bin/portable-moe/console/`, `web/` | Loopback HTTP console, llama.cpp telemetry and browser interface |
@@ -78,8 +80,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python -m unittest discover -s tools
 cargo test --release --locked --test vulkan -- --ignored --nocapture
-# With all three shards present, run the reference tests in a fresh process.
+# Synthetic qwen35moe checks on Vulkan, no model download required.
+cargo test --release --locked --lib -- full_attention_keeps_early_and_tail_keys mixed_down_matches_host --ignored --test-threads=1
+# Run the test matching the downloaded checkpoint, qwen36_text or qwen35_text.
+cargo test --release --locked --lib -- qwen36_text --ignored --test-threads=1
+# With all three Qwen4 shards present, run the reference tests in a fresh process.
 cargo test --release --locked --lib -- packed_prompt_matches_cpu window_projection_parity decode_fusion_parity shared_gate_router_parity stacked_qkv_parity sparse_attention_reference target_rope_positions --ignored --test-threads=1
 ```
 
-The regular suite runs on the CPU. The explicit hardware suite prints the selected adapter and checks GPU results against the quantized CPU reference. The full model has been tested on the [Radeon RX 9070 XT and GeForce RTX 5090](../benchmarks/README.md). Check [matrix parity](kernels.md#verify-cooperative-matrix-support) separately on each driver. Some ignored tests require a full expert cache, host-visible storage or a fresh device with specific optional features. Select them individually. Keep the lockfile with the project and run both suites when updating the paired Burn and CubeCL versions.
+The regular suite runs on the CPU. The explicit hardware suite prints the selected adapter and checks GPU results against the quantized CPU reference. Qwen4 has been tested on the [Radeon RX 9070 XT and GeForce RTX 5090](../benchmarks/README.md). Check [matrix parity](kernels.md#verify-cooperative-matrix-support) separately on each driver. Some ignored tests require a full expert cache, host-visible storage or a fresh device with specific optional features. Select them individually. Keep the lockfile with the project and run both suites when updating the paired Burn and CubeCL versions.

@@ -1,16 +1,16 @@
 use super::{CliResult, Job, Run, Shared, State, Status, Timings, now_ms};
 use portable_moe::{
     gpu::Gpu,
-    qwen4::{
-        CacheLayout, CachePlan, CachePolicy, Concurrency, ContextPlan, ContextSize, DEFAULT_DIR,
-        DraftHead, DraftMode, DraftVocab, Engine, ExpertKernel, KvCache, LayerStats, LoadOptions,
+    qwen::{
+        CacheLayout, CachePlan, CachePolicy, Concurrency, ContextPlan, ContextSize, DraftHead,
+        DraftMode, DraftVocab, Engine, ExpertKernel, KvCache, LayerStats, LoadOptions,
         LoadedEngine, PrefillKernel, PrefillRouting, Report, SlotCount, TargetRows, VerifyWindow,
     },
 };
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -20,8 +20,22 @@ type Model = Arc<Mutex<Engine>>;
 mod scheduler;
 pub(super) use scheduler::dispatch;
 
+#[derive(Serialize)]
+pub(super) struct CheckpointChoice {
+    pub name: &'static str,
+    pub architecture: &'static str,
+    pub supports_kv_migration: bool,
+    pub bytes: u64,
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Native {
+    pub checkpoints: Vec<CheckpointChoice>,
+    pub checkpoint: Option<&'static str>,
+    #[serde(skip)]
+    pub dir: PathBuf,
     pub max_running: usize,
     /// User-selected policy. The resolved limit is on the loaded pool.
     pub target_rows: TargetRows,
@@ -30,7 +44,7 @@ pub(super) struct Native {
     pub automatic_running: bool,
     #[serde(skip)]
     pub requested_running: Concurrency,
-    pub pool: Option<portable_moe::qwen4::PoolStats>,
+    pub pool: Option<portable_moe::qwen::PoolStats>,
     pub kv_cache: KvCache,
     pub kv_host_mib: u32,
     pub kv_migration: bool,
@@ -50,7 +64,7 @@ pub(super) struct Native {
     pub reserve_mib: Option<u32>,
     pub cache_plan: Option<CachePlan>,
     pub expert_host_mib: Option<u32>,
-    pub cache_runtime: Option<portable_moe::qwen4::CacheRuntime>,
+    pub cache_runtime: Option<portable_moe::qwen::CacheRuntime>,
     pub gpu_route_layers: usize,
     pub cache_policy: CachePolicy,
     pub cache_layout: CacheLayout,
@@ -77,6 +91,49 @@ pub(super) struct Native {
 }
 
 impl Native {
+    /// CLI paths pin one checkpoint. Otherwise enumerate only the known
+    /// local directories. HTTP clients select by name, never by file path.
+    pub(super) fn discover(dir: Option<PathBuf>, dflash: bool) -> Self {
+        let paths = match &dir {
+            Some(path) => vec![path.clone()],
+            None => portable_moe::models::Model::ALL
+                .into_iter()
+                .filter(|m| !dflash || m.supports_dflash())
+                .map(|m| PathBuf::from(m.default_dir()))
+                .collect(),
+        };
+        let mut checkpoints = Vec::<CheckpointChoice>::new();
+        for path in paths {
+            let Ok((model, bytes)) = portable_moe::qwen::inspect_checkpoint(&path) else {
+                continue;
+            };
+            if (dflash && !model.supports_dflash())
+                || checkpoints.iter().any(|c| c.name == model.name())
+            {
+                continue;
+            }
+            checkpoints.push(CheckpointChoice {
+                name: model.name(),
+                architecture: model.architecture(),
+                supports_kv_migration: model.supports_kv_migration(),
+                bytes,
+                path,
+            });
+        }
+        let selected = checkpoints.first();
+        let checkpoint = selected.map(|c| c.name);
+        let dir = selected
+            .map(|c| c.path.clone())
+            .or(dir)
+            .unwrap_or_else(|| portable_moe::qwen::DEFAULT_DIR.into());
+        Self {
+            dir,
+            checkpoint,
+            checkpoints,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_running(&mut self, mode: Concurrency) {
         self.requested_running = mode;
         self.automatic_running = mode == Concurrency::Auto;
@@ -121,24 +178,18 @@ fn ready(s: &mut State, loaded: LoadedEngine) {
     };
     native.context_length = Some(plan.tokens);
     native.layers = engine.layer_stats();
+    let model = engine.model();
+    let size = engine.checkpoint_bytes();
+    native.checkpoint = Some(model.name());
     native.model = Some(Arc::new(Mutex::new(engine)));
     native.decode_steps = 0;
     s.engine.running = true;
     s.engine.started = Some(now_ms());
     s.engine.error = None;
     s.engine.reset_native();
-    let size: u64 = (1..=3)
-        .filter_map(|part| {
-            std::fs::metadata(
-                Path::new(DEFAULT_DIR).join(format!("Qwen4-35B-A3B-Q2_K-{part:05}-of-00003.gguf")),
-            )
-            .ok()
-        })
-        .map(|m| m.len())
-        .sum();
     s.upstream = Status {
-        model: Some("Qwen4-35B-A3B · Native".into()),
-        meta: json!({"n_ctx":plan.tokens,"ftype":"Q2_K","size":size}),
+        model: Some(format!("{} · Native", model.name())),
+        meta: json!({"architecture":model.architecture(),"n_ctx":plan.tokens,"ftype":"Q2_K","size":size}),
         slots: (0..native.max_running)
             .map(|id| json!({"id":id,"ctx":plan.tokens,"busy":false,"task":-1,"tokens":0}))
             .collect(),
@@ -157,7 +208,8 @@ fn ready(s: &mut State, loaded: LoadedEngine) {
     log(
         s,
         format!(
-            "Qwen4 Q2_K ready on {} · native Vulkan · {} expert slots, {} MiB · {} sizing retries",
+            "{} Q2_K ready on {} · native Vulkan · {} expert slots, {} MiB · {} sizing retries",
+            model.name(),
             Gpu::open().name(),
             cache_plan.total_slots,
             cache_plan.pool_bytes >> 20,
@@ -200,6 +252,7 @@ pub(super) fn manage(state: Shared) {
             }
             s.engine.error = None;
             let config = s.native.as_ref().expect("native console");
+            let checkpoint = config.dir.clone();
             let expert_kernel = config.expert_kernel;
             let concurrency = config.requested_running;
             let target_rows = config.target_rows;
@@ -246,7 +299,7 @@ pub(super) fn manage(state: Shared) {
                     dflash,
                     draft_head,
                 };
-                let dir = Path::new(DEFAULT_DIR);
+                let dir = checkpoint.as_path();
                 let mut loaded = if concurrency == Concurrency::Single {
                     Engine::load_for_chat(dir, options)?
                 } else {

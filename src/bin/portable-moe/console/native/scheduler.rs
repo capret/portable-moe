@@ -1,6 +1,6 @@
 //! A single owner submits GPU work. HTTP handlers never wait for a target pass.
 use super::*;
-use portable_moe::qwen4::Admission;
+use portable_moe::qwen::Admission;
 
 fn admit(engine: &mut Engine, job: &Job) -> anyhow::Result<Option<usize>> {
     let messages = job

@@ -928,6 +928,9 @@ pre {
   padding: 0 0 18px;
   row-gap: 10px;
 }
+.context-options label.checkpoint-choice {
+  flex-basis: 100%;
+}
 .context-options p {
   flex: 1 0 100%;
   font-size: 13px;

@@ -17,9 +17,9 @@ The native CLI accepts the same `--kv-host-mib` flag. In Rust set `LoadOptions::
 
 ## Runtime
 
-The [pool](../../src/qwen4/pages.rs) reserves capacity before admission. Each logical page has one physical ID shared across ten attention layers. Initial allocation uses the lowest available ID, so free GPU pages are used first. [Automatic KV migration](kv-migration.md) can change the physical ID between decode steps. The GPU and host arenas grow independently. Their backing is released when all reservations and retained prefixes are gone. Sequential sessions allocate their full buffers at load.
+The [pool](../../src/qwen/pages.rs) reserves capacity before admission. Each logical page has one physical ID shared across ten attention layers. Initial allocation uses the lowest available ID, so free GPU pages are used first. [Automatic KV migration](kv-migration.md) can change the physical ID between decode steps. The GPU and host arenas grow independently. Their backing is released when all reservations and retained prefixes are gone. Sequential sessions allocate their full buffers at load.
 
-The [second binding](../../src/qwen4/device/kv.rs) is enabled only for the six target kernels that access KV or the sparse index. The [shader](../../src/qwen4/kernels/host_kv.wgsl) directs each access to the appropriate tier using a fixed word offset. It reads the selected keys and values directly and preserves the existing FP32, FP16, INT8 or [experimental INT4](elastic-serving.md) representation. Prefix reuse and speculative rewrites use the same mapping. The GPU performs attention on both tiers. Fixed placement leaves page mappings unchanged until release.
+The [second binding](../../src/qwen/device/kv.rs) is enabled only for the six target kernels that access KV or the sparse index. The [shader](../../src/qwen/kernels/host_kv.wgsl) directs each access to the appropriate tier using a fixed word offset. It reads the selected keys and values directly and preserves the existing FP32, FP16, INT8 or [experimental INT4](elastic-serving.md) representation. Prefix reuse and speculative rewrites use the same mapping. The GPU performs attention on both tiers. Fixed placement leaves page mappings unchanged until release.
 
 Host storage uses wgpu `MAP_READ | STORAGE` buffers with copy support. On the project's Vulkan backend this requests host-cached allocations. Actual physical placement is driver-dependent. The reported sizes count buffer payloads and exclude allocator overhead. The device must expose `MAPPABLE_PRIMARY_BUFFERS` and four storage bindings per compute stage. Unsupported devices get a load error with instructions to disable offload. The default path has no extra binding or feature requirement.
 
@@ -38,7 +38,7 @@ The console overview shows GPU and host token capacity. **Slots** shows separate
 
 ## Verification
 
-Compare [host-backed continuous generation](../../src/qwen4/generate/continuous/gpu_tests.rs) with GPU-only output and check [sparse attention](../../src/qwen4/qsa_tests.rs) across the tier boundary.
+Compare [host-backed continuous generation](../../src/qwen/generate/continuous/gpu_tests.rs) with GPU-only output and check [sparse attention](../../src/qwen/qsa_tests.rs) across the tier boundary.
 
 ```powershell
 cargo test --offline --locked --lib

@@ -18,7 +18,7 @@ Load Qwen4, send a message in Chat A, then switch conversations and send another
 
 **Batched DFlash 2** groups fresh draft requests within each decode step. Enable DFlash with `--verify-window adaptive` and select a positive draft length in Chat. **Slots** shows the number of draft readbacks saved. **Requests** shows each chat's participation. [Scheduling](continuous.md#batched-dflash) · [Qwen4 comparison with Basalt](basalt-comparison.md)
 
-**DFlash scoring** can pair compatible vocabulary projections and run the final selector on the GPU. In the native console use `--draft-head paired` or `--draft-head gpu`. The GPU selector uses extra VRAM to reduce host readbacks. Separate scoring with CPU selection remains the default. [Scoring implementation](../../src/qwen4/draft/scoring.rs)
+**DFlash scoring** can pair compatible vocabulary projections and run the final selector on the GPU. In the native console use `--draft-head paired` or `--draft-head gpu`. The GPU selector uses extra VRAM to reduce host readbacks. Separate scoring with CPU selection remains the default. [Scoring implementation](../../src/qwen/draft/scoring.rs)
 
 [Elastic serving options](elastic-serving.md) cover three opt-in settings for the native console. With `--max-running auto`, use `--elastic-experts` to lend unused GPU attention capacity to experts or `--share-prefixes` to copy completed checkpoints between trusted chats that enable prompt caching. Shared prefixes can reveal cache activity to other callers. Keep sharing disabled for unrelated users. Experimental `--kv-cache int4` reduces the 8,192-token target pool to **95 MiB** and can change answers.
 

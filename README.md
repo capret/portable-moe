@@ -1,16 +1,26 @@
 # portable-moe
 
-**How far can wgpu go for local LLM inference?** portable-moe is a Rust inference engine for Qwen4-35B-A3B that explores this question on AMD and NVIDIA GPUs. It runs the full model on a single Vulkan device, reads quantized GGUF weights directly and includes a local chat and monitoring console.
+**How far can wgpu go for local LLM inference?** portable-moe is a Rust inference engine for Qwen mixture-of-experts models. It explores that question on AMD and NVIDIA GPUs. It runs the full model on a single Vulkan device, reads quantized GGUF weights directly and includes a local chat and monitoring console.
 
-[Quick start](#quick-start) · [Console](docs/guides/console.md) · [GPU kernels](docs/guides/kernels.md) · [Benchmarks](docs/benchmarks/README.md) · [Documentation](docs/README.md)
+[Models](#supported-models) · [Quick start](#quick-start) · [Console](docs/guides/console.md) · [GPU kernels](docs/guides/kernels.md) · [Benchmarks](docs/benchmarks/README.md) · [Documentation](docs/README.md)
 
 ## Why wgpu?
 
 A mixture-of-experts model makes a useful test of GPU portability. At each of Qwen4’s 40 layers, a token uses only eight of 256 routed experts. The hard part is getting the right weights to the GPU in time. On a 16 GB card, even the quantized checkpoint is larger than VRAM.
 
-Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL shaders](src/qwen4/kernels/) read packed weights, route tokens and compute attention. The same implementation runs on both tested GPU families without requiring CUDA or ROCm. It selects kernels using the adapter’s features, subgroup sizes and memory limits.
+Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL shaders](src/qwen/kernels/) read packed weights, route tokens and compute attention. The same implementation runs on both tested GPU families without requiring CUDA or ROCm. It selects kernels using the adapter’s features, subgroup sizes and memory limits.
 
-[Burn and CubeCL](docs/guides/development.md#single-expert-burn-test) provide a smaller experiment you can run independently. Burn manages tensors and activations. A custom CubeCL kernel computes quantized projections. The full Qwen4 engine uses wgpu directly for control over buffer placement and dispatch order.
+[Burn and CubeCL](docs/guides/development.md#single-expert-burn-test) provide a smaller experiment you can run independently. Burn manages tensors and activations. A custom CubeCL kernel computes quantized projections. The full engine uses wgpu directly for control over buffer placement and dispatch order.
+
+## Supported models
+
+| Text model | GGUF checkpoint | Attention | Draft support |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | [Q2_K, three shards](docs/guides/native.md#native-qwen4-generation) | Sparse index for long inputs | DFlash 2 or prompt lookup |
+| Qwen3.6-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
+| Qwen3.5-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
+
+Pass a checkpoint file or directory to `native --dir` or `console --native --dir`. Both use the same Rust scheduler, wgpu kernels and expert cache. The CLI defaults to Qwen4. The [model guide](docs/guides/native.md#qwen35-and-qwen36) lists exact files, precision choices and validation coverage.
 
 ## What works well
 
@@ -26,14 +36,14 @@ Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL s
 | [RTX 5090 · Linux](docs/benchmarks/rtx-5090.md) · first chat request | 147.0 tokens/s | 146.7 tokens/s |
 | RTX 5090 · first JSON request | 148.1 tokens/s | 377.2 tokens/s |
 
-The rows show how much speculation depends on the text. The Radeon numbers are medians of five timed requests. The GeForce numbers measure a first request after loading. The [platform reports](docs/benchmarks/README.md) include prompt processing, time to answer and competing engines on each machine.
+These measurements use Qwen4-35B-A3B. The rows show how much speculation depends on the text. The Radeon numbers are medians of five timed requests. The GeForce numbers measure a first request after loading. The [platform reports](docs/benchmarks/README.md) include prompt processing, time to answer and competing engines on each machine.
 
 ## Where it falls short
 
 - **Performance varies by workload.** On the RTX 5090 chat request, greedy portable-moe reached 147.0 tokens/s, compared with 136.3 for llama.cpp Vulkan, 184.6 for llama.cpp CUDA and 390.7 for Basalt. On the 50K lookup, portable-moe took 10.89 seconds to produce the first token and Basalt took 2.34 seconds. Basalt uses a different model pack and drafter. [Comparison details](docs/benchmarks/rtx-5090.md)
 - **Memory placement matters.** Fetching experts from host memory can dominate generation. Larger contexts and more simultaneous chats also leave less VRAM for expert weights. [Sizing guide](docs/guides/serving.md)
 - **Portability has a tested boundary.** The backend uses native Vulkan on Windows and Linux. Browser WebGPU, Metal and DirectX are unverified. The fastest paths require optional driver features. [Check your adapter](docs/guides/kernels.md#verify-cooperative-matrix-support)
-- **Narrow model support.** The full engine targets the Qwen4-35B-A3B Q2_K checkpoint, one GPU and greedy text generation with thinking disabled. It does not support sampling, images, tool calls or multi-GPU inference. Long-context accuracy depends on the task and KV precision.
+- **Narrow model support.** The engine targets specific 35B-A3B Q2_K checkpoints, one GPU and greedy text generation with thinking disabled. It does not support sampling, images, tool calls or multi-GPU inference. Long-context accuracy depends on the task and KV precision.
 
 ## Quick start
 
@@ -59,6 +69,12 @@ cargo run --release --locked -- native --prompt "What is 17 + 25? Answer with ju
 
 The first run uses the default kernels. See [accelerated Vulkan inference](docs/guides/native.md#accelerated-vulkan-inference) for the optional matrix and subgroup paths.
 
+For Qwen3.5 or Qwen3.6, [download one matching GGUF](docs/guides/native.md#qwen35-and-qwen36) and select it at launch.
+
+```sh
+cargo run --release --locked -- native --dir artifacts/qwen36-q2k --prompt "What is 17 + 25? Answer with just the number." --tokens 8
+```
+
 ### Local console
 
 Install Node.js 24 and pnpm 12. After the server starts, open [localhost:8744](http://127.0.0.1:8744).
@@ -66,8 +82,10 @@ Install Node.js 24 and pnpm 12. After the server starts, open [localhost:8744](h
 ```sh
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
-cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto
+cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto --start-unloaded
 ```
+
+Open the model menu and choose **Load model**. The [checkpoint picker](docs/guides/console.md#choose-a-checkpoint) lists supported files in the three standard model directories. Unload the active model before switching.
 
 ## Development
 

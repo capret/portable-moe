@@ -197,7 +197,7 @@ function App() {
           <div className="model">
             <DropdownMenu>
               <DropdownMenuTrigger className="model-name">
-                {u.model || (managed ? "Qwen4-35B-A3B" : "Model server")}
+                {u.model || (s.native ? s.native.checkpoint || "Native Qwen" : managed ? "Qwen4-35B-A3B" : "Model server")}
                 <ChevronDown size={17} />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start">

@@ -35,7 +35,7 @@ The scheduler reserves one anchor row for each ready request. Spare rows rotate 
 
 For example, a fresh DFlash block proposes seven guesses. Four target rows check the anchor and three guesses and produce four predictions. If all four predictions match the first four guesses, prediction four becomes the next anchor and the remaining three guesses can be verified on the next pass. This saves a DFlash call. If any prediction differs, even the last one, the scheduler discards the suffix. The suffix holds only token IDs. Cancelling or replacing a request drops it.
 
-All participating slots commit their recurrent updates in one submission using independent lengths. Greedy, multi-row and multi-wave GPU routing use the same top-eight probability calculation. The [hardware comparison](../../src/qwen4/generate/continuous/gpu_tests.rs) checks every generated ID and stop decision against isolated greedy decoding.
+All participating slots commit their recurrent updates in one submission using independent lengths. Greedy, multi-row and multi-wave GPU routing use the same top-eight probability calculation. The [hardware comparison](../../src/qwen/generate/continuous/gpu_tests.rs) checks every generated ID and stop decision against isolated greedy decoding.
 
 ## Batched DFlash
 
@@ -43,7 +43,7 @@ Under **Load model → DFlash requests**, choose **Batch ready chats** (default)
 
 When two or more chats need fresh neural drafts in the same tick, the scheduler groups them automatically up to the device's scratch capacity. Greedy turns, paused drafters and requests with a reusable suffix do not launch fresh blocks. If scratch is small, the scheduler splits the requests into smaller groups or uses single calls. No wait is added to collect extra requests.
 
-Each participating chat contributes eight draft positions, independently of the target row limit. The dense projections and convolutions run across the combined rows. Convolution history restarts at each block boundary. Rotary position encoding and attention use each chat's private KV ring. The default output projection visits each block separately with its own full or reduced vocabulary. [DFlash scoring](../../src/qwen4/draft/scoring.rs) can pair compatible heads and move candidate selection onto the GPU. All blocks share one readback. See the [Basalt comparison](basalt-comparison.md).
+Each participating chat contributes eight draft positions, independently of the target row limit. The dense projections and convolutions run across the combined rows. Convolution history restarts at each block boundary. Rotary position encoding and attention use each chat's private KV ring. The default output projection visits each block separately with its own full or reduced vocabulary. [DFlash scoring](../../src/qwen/draft/scoring.rs) can pair compatible heads and move candidate selection onto the GPU. All blocks share one readback. See the [Basalt comparison](basalt-comparison.md).
 
 ## Wider verification
 
@@ -57,13 +57,13 @@ Choose **Load model → Target rows per step** or use `--target-rows 16` with `c
 
 The table assumes equal demand and enough proposed tokens. Each sequence has one anchor and at most seven guesses. The draft checkpoint, verification journal and draft KV ring keep their per-sequence dimensions. The scheduler changes only the shared target window. For example, at eight active chats a 16-row step can check one guess per chat. No additional sequence capacity is implied.
 
-The [direct expert router](../../src/qwen4/kernels/route.wgsl) can schedule up to 256 assignments for a wide pass. Layers with less cache space use the [multi-wave planner](../../src/qwen4/kernels/prompt_route.wgsl) and preserve decode weighting and eviction rules. The host handles smaller or CPU-routed configurations. The short-window kernels split large packed Q8 and hyperconnection projections into groups of eight rows. Partial maxima, token IDs and routing feedback use separate scratch ranges.
+The [direct expert router](../../src/qwen/kernels/route.wgsl) can schedule up to 256 assignments for a wide pass. Layers with less cache space use the [multi-wave planner](../../src/qwen/kernels/prompt_route.wgsl) and preserve decode weighting and eviction rules. The host handles smaller or CPU-routed configurations. The short-window kernels split large packed Q8 and hyperconnection projections into groups of eight rows. Partial maxima, token IDs and routing feedback use separate scratch ranges.
 
 A multi-slot engine reserves room for 32 logit rows when the adapter's storage binding can hold the token and logit workspaces. At equal prefill size this adds about 22.73 MiB of GPU scratch and 22.73 MiB of readback capacity. A small binding can reduce the prefill chunk size or cap verification at 24, 16 or eight rows. The Rust API exposes `Engine::set_target_rows` and checks the resolved capacity. The console clamps a requested limit to the available capacity.
 
 ### How Auto chooses a row limit
 
-Use `--target-rows auto` or call `Engine::set_target_policy(TargetRows::Auto)` on a continuous engine. The [controller](../../src/qwen4/target_rows.rs) measures the cost of advancing the active chats together. This is separate from automatic slot sizing at model load and from each chat's draft length and confidence checks.
+Use `--target-rows auto` or call `Engine::set_target_policy(TargetRows::Auto)` on a continuous engine. The [controller](../../src/qwen/target_rows.rs) measures the cost of advancing the active chats together. This is separate from automatic slot sizing at model load and from each chat's draft length and confidence checks.
 
 1. Start at eight rows. Stay there if the adapter cannot support 16, fewer than two chats are ready, or all requests fit in eight rows. Every ready chat keeps an anchor row.
 2. Measure as many passes as there are ready chats. If at least 80% of checked guesses matched, try 16 rows. With eight ready chats the baseline has no guesses to score, so try 16 directly after measuring. Start a trial only when each ready chat has at least 16 output tokens left in its budget.
@@ -138,4 +138,4 @@ cargo test --release --locked --lib gpu_window_matches_cpu_cache_and_weights -- 
 python tools/summarize_target_rows.py artifacts/results/adaptive-rows.jsonl
 ```
 
-See the [scheduler](../../src/qwen4/generate/continuous.rs), [allocator](../../src/qwen4/pages.rs) and [test workloads](../../src/qwen4/generate/continuous/gpu_tests.rs).
+See the [scheduler](../../src/qwen/generate/continuous.rs), [allocator](../../src/qwen/pages.rs) and [test workloads](../../src/qwen/generate/continuous/gpu_tests.rs).

@@ -340,6 +340,9 @@ function ModelActions({ s, close, fail }: {
 }) {
   const loading = !s.engine.wanted;
   const configure = loading && s.native && "context_plan" in s.native;
+  const checkpoints = s.native?.checkpoints ?? [];
+  const [checkpoint, setCheckpoint] = useState(s.native?.checkpoint ?? checkpoints[0]?.name);
+  const selected = checkpoints.find(c => c.name === checkpoint);
   const [auto, setAuto] = useState(s.native?.context_length === null);
   const [tokens, setTokens] = useState(String(s.native?.context_length ?? 8192));
   const [concurrency, setConcurrency] = useState(
@@ -365,7 +368,7 @@ function ModelActions({ s, close, fail }: {
   const [elasticExperts, setElasticExperts] = useState(s.native?.elastic_experts ?? false);
   const canBalance = canSetConcurrency && concurrency !== "1" && s.native?.elastic_experts !== undefined;
   const [kvMigration, setKvMigration] = useState(s.native?.kv_migration ?? true);
-  const canMigrate = canOffload && Number(hostMiB) > 0 && concurrency !== "1" && s.native?.kv_migration !== undefined;
+  const canMigrate = canOffload && selected?.supports_kv_migration !== false && Number(hostMiB) > 0 && concurrency !== "1" && s.native?.kv_migration !== undefined;
   const [kv, setKv] = useState<KvCache>(s.native?.kv_cache ?? "f32");
   const [targetRows, setTargetRows] = useState<number | "auto">(s.native?.target_rows ?? 8);
   const maxTargetRows = Math.min(s.native?.max_target_rows ?? 16, concurrency === "auto" ? 32 : 8 * Number(concurrency));
@@ -382,6 +385,7 @@ function ModelActions({ s, close, fail }: {
       setSending(true);
       post("model", {
         load: loading,
+        ...(configure && selected ? { checkpoint: selected.name } : {}),
         ...(configure ? { context: auto ? "auto" : Number(tokens) } : {}),
         ...(canSetConcurrency ? { max_running: concurrency === "auto" ? "auto" : Number(concurrency) } : {}),
         ...(kvSizes ? { kv_cache: kv } : {}),
@@ -406,6 +410,18 @@ function ModelActions({ s, close, fail }: {
     }}>
       {configure && (
         <div className="settings context-options">
+          {selected && (
+            <label className="checkpoint-choice">
+              Model · Q2_K
+              <select value={checkpoint} disabled={checkpoints.length === 1} onChange={e => setCheckpoint(e.target.value)}>
+                {checkpoints.map(c => (
+                  <option key={c.name} value={c.name}>
+                    {c.name} · {(c.bytes / 2 ** 30).toFixed(1)} GiB
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {canSetConcurrency && (
             <label>
               Concurrent requests
@@ -634,7 +650,7 @@ export function Actions({
           ? "Release the native GPU weights and expert cache. Loading again starts new counters."
           : "Stop the managed local server and release its model memory. Reloading starts new server counters."
         : s.native
-          ? "Load Qwen4-35B-A3B Q2_K with the Rust wgpu engine."
+          ? "Choose a local GGUF checkpoint and configure the Rust wgpu engine."
           : "Start Qwen4-35B-A3B Q2_K on Vulkan0 with one slot and a 4,096-token context.",
     ],
   };

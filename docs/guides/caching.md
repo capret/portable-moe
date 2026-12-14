@@ -32,7 +32,7 @@ The RAM limit above is an example. The console offers **Expert VRAM budget**, **
 
 ## Moving expert weights
 
-The [staging code](../../src/qwen4/staging.rs) uses wgpu and Rayon. The three GGUF tensors for an expert are packed into a single slot without requantization. The code follows the same steps on AMD and NVIDIA.
+The [staging code](../../src/qwen/staging.rs) uses wgpu and Rayon. The three GGUF tensors for an expert are packed into a single slot without requantization. The code follows the same steps on AMD and NVIDIA.
 
 - **During loading**, a full layer in VRAM and an immutable host bank use the same upload pipeline. Each chunk holds eight experts (9.75 MiB). The CPU packs the next chunk while the preceding copy can run. The loader waits for the older submission before reusing that space. This limits outstanding expert data to 19.5 MiB. The 312 MiB host bank itself still counts against the RAM budget.
 - **During inference**, the cache picks all slots for one wave of experts before the host reorders copies. RAM hits and newly admitted entries are copied immediately. A wave with at least four remaining file reads groups adjacent destination slots, splits runs at eight experts and fills disjoint slices in parallel. Smaller transfers run serially. The next wave can reuse slots only after the current commands have been submitted.
