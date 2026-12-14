@@ -1,5 +1,5 @@
 //! Incremental MoE. Keep the activation, gate/up projections and ordered
-//! expert sum on the device. Only the shared expert returns a host value.
+//! expert sum on the device. The shared expert passes the sum directly to stream expansion.
 use super::{CHUNK, Device, Packed, chunks::Chunk, try_storage};
 use crate::deepseek::{WIDTH, math, weights::Weights};
 use anyhow::{Result, ensure};
@@ -96,18 +96,25 @@ impl Experts<'_> {
                 && weight.is_finite(),
             "invalid ordered expert"
         );
-        self.run(w, &format!("ffn.experts.{id}"), true, weight)?;
+        self.run(w, &format!("ffn.experts.{id}"), None, weight)?;
         self.previous = Some(id);
         self.count += 1;
         Ok(())
     }
 
-    pub fn finish(self, w: &Weights<'_>) -> Result<Vec<f32>> {
+    pub fn finish(self, w: &Weights<'_>, f: &math::Coefficients) -> Result<Vec<f32>> {
         ensure!(self.count == 6, "missing routed expert");
-        self.run(w, "ffn.shared_experts", false, 1.)
+        self.run(w, "ffn.shared_experts", Some(f), 1.)
     }
 
-    fn run(&self, w: &Weights<'_>, name: &str, routed: bool, weight: f32) -> Result<Vec<f32>> {
+    fn run(
+        &self,
+        w: &Weights<'_>,
+        name: &str,
+        finish: Option<&math::Coefficients>,
+        weight: f32,
+    ) -> Result<Vec<f32>> {
+        let routed = finish.is_none();
         let gate = Packed::load(w, &format!("{name}.w1"), [HIDDEN, WIDTH], routed)?;
         let up = Packed::load(w, &format!("{name}.w3"), [HIDDEN, WIDTH], routed)?;
         let down = Packed::load(w, &format!("{name}.w2"), [WIDTH, HIDDEN], routed)?;
@@ -138,10 +145,10 @@ impl Experts<'_> {
             if base + step == HIDDEN {
                 batch.activate(weight);
             }
-            batch.submit(false)?;
+            batch.submit(None)?;
         }
         // Preserve separate projection dispatches and their scale tile
-        // boundaries. Only the final shared output crosses back to Rust.
+        // boundaries. The last batch returns the four updated streams.
         let step = if paced { 3 * CHUNK } else { WIDTH };
         for base in (0..WIDTH).step_by(step) {
             let mut batch = Batch::new(self);
@@ -155,7 +162,7 @@ impl Experts<'_> {
                 )?;
             }
             let last = end == WIDTH;
-            let values = batch.submit(last && !routed)?;
+            let values = batch.submit(if last { finish } else { None })?;
             if last {
                 return Ok(values);
             }
@@ -231,7 +238,13 @@ impl<'a> Batch<'a> {
         );
     }
 
-    fn submit(mut self, read: bool) -> Result<Vec<f32>> {
+    fn submit(mut self, finish: Option<&math::Coefficients>) -> Result<Vec<f32>> {
+        let size = if let Some(f) = finish {
+            self.jobs += 1;
+            self.dev.expand_ffn(&mut self.enc, f)?
+        } else {
+            0
+        };
         let (jobs, bytes, terms) = super::chunks::batch_limits(self.dev.dispatch_pause_ms != 0);
         ensure!(
             self.jobs <= jobs && self.bytes <= bytes && self.terms <= terms,
@@ -240,11 +253,6 @@ impl<'a> Batch<'a> {
         let mut work = self.dev.work.get();
         work.peak_projection_terms = work.peak_projection_terms.max(self.terms);
         self.dev.work.set(work);
-        let size = if read { (WIDTH * 4) as u64 } else { 0 };
-        if read {
-            self.enc
-                .copy_buffer_to_buffer(&self.dev.output, 0, &self.dev.readback, 0, size);
-        }
         self.dev.submit(self.enc, self.jobs, size)
     }
 }
@@ -319,7 +327,7 @@ mod tests {
             let (max_jobs, max_bytes, max_terms) = super::super::chunks::batch_limits(paced);
             let pairs = if paced { 1 } else { HIDDEN / PAIR_ROWS };
             let down = if paced { 3 } else { WIDTH / CHUNK };
-            assert!(pairs * 2 < max_jobs && down <= max_jobs);
+            assert!(pairs * 2 < max_jobs && down < max_jobs);
             for terms in [pairs * 2 * PAIR_ROWS * WIDTH, down * CHUNK * HIDDEN] {
                 assert!(terms <= max_terms && terms + terms / 1024 <= max_bytes);
             }

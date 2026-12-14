@@ -103,11 +103,17 @@ impl Rotary {
         }))
     }
 
+    pub fn factors(&self, pos: usize, inverse: bool) -> [[f32; 2]; 32] {
+        let t = if inverse { -(pos as f32) } else { pos as f32 };
+        self.0.map(|f| {
+            let (s, c) = (t * f).sin_cos();
+            [s, c]
+        })
+    }
+
     pub fn rotate<const D: usize>(&self, heads: &mut [f32], pos: usize, inverse: bool) {
         debug_assert!(D >= 64 && heads.len().is_multiple_of(D));
-        let t = if inverse { -(pos as f32) } else { pos as f32 };
-        for (i, &f) in self.0.iter().enumerate() {
-            let (s, c) = (t * f).sin_cos();
+        for (i, [s, c]) in self.factors(pos, inverse).into_iter().enumerate() {
             for head in heads.chunks_exact_mut(D) {
                 let j = D - 64 + i * 2;
                 let (a, b) = (head[j], head[j + 1]);
@@ -193,6 +199,14 @@ impl Coefficients {
             }
         }
         Self { pre, post, comb }
+    }
+
+    pub fn packed(&self) -> [f32; 24] {
+        let mut packed = [0.; 24];
+        packed[..4].copy_from_slice(&self.pre);
+        packed[4..8].copy_from_slice(&self.post);
+        packed[8..].copy_from_slice(self.comb.as_flattened());
+        packed
     }
 
     pub fn expand(&self, residual: &[f32], output: &[f32]) -> Vec<f32> {

@@ -134,6 +134,8 @@ fn project_fixed(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_i
     // Modes 2-4 have one input. op.y is the output row offset.
     var src = 0u;
     if (op.w < 2u) { src = (group.x/op.y)*op.x; }
+    // Attention output groups start at different input offsets.
+    if (op.w >= 5u) { src = op.w - 5u; }
     var peak = 0u;
     for (var k=4u*lane; k<op.x; k+=256u) {
         let w = bitcast<vec4u>(weight4(group.x,k));
@@ -174,8 +176,8 @@ fn project_fixed(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_i
                 out[group.x] = value;
             } else {
                 let row = op.y + group.x;
-                if (op.w == 2u) {
-                    out[row] = bf(value); // Gate or up projection.
+                if (op.w == 2u || op.w >= 5u) {
+                    out[row] = bf(value);
                 } else {
                     // Each down projection adds one expert in ID order.
                     // The shared expert finishes the sum and rounds once.
@@ -209,6 +211,10 @@ fn expert_activation(@builtin(global_invocation_id) id:vec3u,
     let up = clamp(bitcast<f32>(weights[i]), -10., 10.);
     let product = silu * up;
     let v = bf(product * bitcast<f32>(op.x));
+    out[i] = quantize32(v, lane);
+}
+
+fn quantize32(v:f32,lane:u32)->f32 {
     partial[lane] = max(abs(v), 1.e-4);
     workgroupBarrier();
     for (var stride=16u; stride>0u; stride>>=1u) {
@@ -223,7 +229,7 @@ fn expert_activation(@builtin(global_invocation_id) id:vec3u,
     let normalized = clamp(v/scale_factor,-448.,448.);
     let power = max(121u,exponent(bitcast<u32>(normalized)));
     let step_size = bitcast<f32>((power - 3u) << 23u);
-    out[i] = round(normalized / step_size) * step_size * scale_factor;
+    return round(normalized / step_size) * step_size * scale_factor;
 }
 
 // Each position has one key, shared by 32 query heads. The tail of

@@ -3,7 +3,8 @@
 use super::super::{
     BLOCKS, WIDTH, WINDOW,
     compression::{self as c, HEAD, INDEX_HEAD, PairInput},
-    math::{Rotary, bf, exp32, norm, quantize},
+    device::Device,
+    math::{Coefficients, Rotary, bf, exp32, norm, quantize},
     shared,
     weights::Weights,
 };
@@ -49,16 +50,27 @@ impl Compressed {
         } else {
             (values.into_iter().map(bf).collect(), pos)
         };
-        let mut latent = norm(&values, &w.norm("attn.compressor.norm.weight", HEAD)?);
+        let mut latent = if let Some(dev) = compute.0 {
+            dev.normalize_aux(w, "attn.compressor.norm.weight", &values)?
+        } else {
+            norm(&values, &w.norm("attn.compressor.norm.weight", HEAD)?)
+        };
         let key: Vec<_> = compute
             .dense(w, "attn.indexer.wk.weight", &latent, INDEX_HEAD)?
             .into_iter()
             .map(bf)
             .collect();
-        let mut key = norm(&key, &w.norm("attn.indexer.k_norm.weight", INDEX_HEAD)?);
-        rope.rotate::<INDEX_HEAD>(&mut key, first, false);
+        let mut key = if let Some(dev) = compute.0 {
+            let key = dev.normalize_aux(w, "attn.indexer.k_norm.weight", &key)?;
+            latent = dev.rotate_aux(&latent, HEAD, rope, first)?;
+            dev.rotate_aux(&key, INDEX_HEAD, rope, first)?
+        } else {
+            let mut key = norm(&key, &w.norm("attn.indexer.k_norm.weight", INDEX_HEAD)?);
+            rope.rotate::<INDEX_HEAD>(&mut key, first, false);
+            rope.rotate::<HEAD>(&mut latent, first, false);
+            key
+        };
         c::quantize_index(&mut key);
-        rope.rotate::<HEAD>(&mut latent, first, false);
         let packed = c::pack_latent(&mut latent);
         if let Some(dev) = target.0 {
             if self.resident.is_none() {
@@ -87,7 +99,11 @@ impl Compressed {
             return Ok(());
         }
         let mut q = compute.packed(w, "attn.indexer.wq_b", query, 32 * INDEX_HEAD, 1, false)?;
-        rope.rotate::<INDEX_HEAD>(&mut q, pos, false);
+        if let Some(dev) = compute.0 {
+            q = dev.rotate_aux(&q, INDEX_HEAD, rope, pos)?;
+        } else {
+            rope.rotate::<INDEX_HEAD>(&mut q, pos, false);
+        }
         c::quantize_index(&mut q);
         let weights = compute.dense(w, "attn.indexer.weights_proj.weight", x, 32)?;
         let scores: Vec<_> = if let (Some(dev), Some(history)) = (compute.0, &self.resident) {
@@ -143,6 +159,70 @@ pub(super) struct Cache([Layer; BLOCKS]);
 impl Cache {
     pub(super) fn new() -> Self {
         Self(std::array::from_fn(|_| Layer::default()))
+    }
+
+    // The host needs the normalized input at KV owners and the latent
+    // only for sparse index refreshes. Every other block stays on-device.
+    pub(super) fn device_layer(
+        &mut self,
+        dev: &Device,
+        w: &Weights<'_>,
+        input: (&[f32], [f32; 4]),
+        a: &Coefficients,
+        pos: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let owner = shared::source_for(w.layer)?;
+        let rope = Rotary::new(owner.is_some());
+        let refresh = shared::index_for(w.layer)? == Some(w.layer);
+        let source = owner == Some(w.layer);
+        let sparse =
+            refresh && owner.is_some_and(|layer| (pos + 1) / shared::ratio(layer) > c::TOPK);
+        let state = &mut self.0[w.layer];
+        ensure!(
+            state.seen == pos,
+            "out of order attention at block {}",
+            w.layer
+        );
+        if state.ring.is_none() {
+            state.ring = Some(dev.local_window(&w.floats("attn.attn_sink", 64)?)?);
+        }
+        let (x, latent) = dev.prepare_attention(
+            w,
+            input,
+            state.ring.as_ref().unwrap(),
+            pos,
+            &rope,
+            (source || sparse, sparse),
+        )?;
+        state.seen += 1;
+        let compute = Compute(Some(dev));
+        if let Some(layer) = owner {
+            let history = &mut self.0[layer].compressed;
+            if source {
+                history.append(compute, compute, w, &x, &rope, pos)?;
+            }
+            ensure!(
+                history.len() == (pos + 1) / shared::ratio(layer),
+                "incomplete compressed prefix"
+            );
+            if refresh && (source || sparse) {
+                history.select(compute, w, &x, &latent, &rope, pos)?;
+                if let Some(resident) = &mut history.resident {
+                    resident.publish(dev, &history.selected)?;
+                }
+            }
+        }
+        let selection = owner
+            .and_then(|layer| self.0[layer].compressed.resident.as_ref())
+            .map(History::selection);
+        dev.finish_attention(
+            w,
+            a,
+            self.0[w.layer].ring.as_ref().unwrap(),
+            pos,
+            &rope,
+            selection,
+        )
     }
 
     // A trace already has the output streams. Recover only the keys and
@@ -206,22 +286,9 @@ impl Cache {
             );
             if shared::index_for(w.layer)? == Some(w.layer) {
                 history.select(compute, w, &x, &latent, &rope, pos)?;
-                if let (Some(dev), Some(resident)) = (compute.0, &mut history.resident) {
-                    resident.publish(dev, &history.selected)?;
-                }
             }
         }
-        let mut values = if let Some(dev) = compute.0 {
-            let selection = owner
-                .and_then(|source| self.0[source].compressed.resident.as_ref())
-                .map(History::selection);
-            dev.attend(
-                &q,
-                self.0[w.layer].ring.as_ref().unwrap(),
-                pos + 1,
-                selection,
-            )?
-        } else {
+        let mut values = {
             let mut rows: Vec<_> = self.0[w.layer].window.iter().map(Vec::as_slice).collect();
             if let Some(source) = owner {
                 let history = &self.0[source].compressed;

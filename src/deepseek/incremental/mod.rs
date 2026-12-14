@@ -142,8 +142,8 @@ fn feed_forward(
     source: &Source,
     w: &Weights<'_>,
     x: &[f32],
-    ids: [usize; 6],
-    weights: [f32; 6],
+    (ids, weights): ([usize; 6], [f32; 6]),
+    (f, residual): (&math::Coefficients, &[f32]),
 ) -> Result<Vec<f32>> {
     let mut device = compute.0.map(|dev| dev.experts(x)).transpose()?;
     let mut sum = vec![0.; WIDTH];
@@ -170,12 +170,12 @@ fn feed_forward(
         }
     }
     if let Some(gpu) = device {
-        return gpu.finish(w);
+        return gpu.finish(w, f);
     }
     for (acc, v) in sum.iter_mut().zip(cpu_expert(w, None, x, 1.)?) {
         *acc = bf(*acc + v);
     }
-    Ok(sum)
+    Ok(f.expand(residual, &sum))
 }
 
 struct Decoder<'a> {
@@ -222,15 +222,21 @@ impl Decoder<'_> {
         } else {
             apply_engram(self.compute, self.root, &source, streams, &self.tokens)?
         };
-        let input = collapse(&residual, pre);
         let a = self.compute.mixing(&w, "attn", &residual)?;
-        let attention = self.cache.append(self.compute, &w, &input, pos, false)?;
-        let residual = a.expand(&residual, &attention);
+        let (attention, residual, mut x) = if let Some(dev) = self.compute.0 {
+            self.cache
+                .device_layer(dev, &w, (&residual, pre), &a, pos)?
+        } else {
+            let input = collapse(&residual, pre);
+            let attention = self.cache.append(self.compute, &w, &input, pos, false)?;
+            let residual = a.expand(&residual, &attention);
+            let x = norm(
+                &collapse(&residual, a.pre),
+                &w.norm("ffn_norm.weight", WIDTH)?,
+            );
+            (attention, residual, x)
+        };
         let f = self.compute.mixing(&w, "ffn", &residual)?;
-        let mut x = norm(
-            &collapse(&residual, a.pre),
-            &w.norm("ffn_norm.weight", WIDTH)?,
-        );
         let logits = self.compute.dense(&w, "ffn.gate.weight", &x, 384)?;
         let (experts, weights) = if let Some(dev) = self.compute.0 {
             dev.route(&logits, &w.vector(dev, "ffn.gate.bias", 384)?)?
@@ -238,8 +244,15 @@ impl Decoder<'_> {
             route(&logits, &w.floats("ffn.gate.bias", 384)?)?
         };
         quantize(&mut x);
-        let y = feed_forward(self.compute, self.root, &source, &w, &x, experts, weights)?;
-        let streams = f.expand(&residual, &y);
+        let streams = feed_forward(
+            self.compute,
+            self.root,
+            &source,
+            &w,
+            &x,
+            (experts, weights),
+            (&f, &residual),
+        )?;
         ensure!(
             streams.iter().chain(&f.pre).all(|v| v.is_finite()),
             "nonfinite stream"

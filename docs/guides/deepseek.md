@@ -87,11 +87,21 @@ python tools/check_deepseek_block.py --decode artifacts/deepseek41/wgpu.json --c
 
 - **Workload.** The default 25 ms pause is charged per dispatch. After each batch completes and any mapped output is released, the host sleeps for the combined pause. A four-dispatch batch sleeps for 100 ms. Paced batches handle up to 10 MiB of weights and 8,388,608 matrix elements. This limits sustained activity without enforcing a power or temperature limit. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
 - **Persistent state.** Rust reconstructs prefix KV once on CPU from the replay and writes it to the device. Each block appends one row to its own ring and reads in chronological order after wraparound. Blocks 2, 8, 14 and 20 own separate [device buffers](../../src/deepseek/incremental/resident.rs) for packed KV, index keys and the current selection. Index refreshes update IDs in place. Unfinished pairs stay on the host. A one-prediction replay skips cache construction.
-- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs embedding lookups, normalization, rotary transforms, compression, residual mixing and greedy selection. Expert activations and the ordered sum stay on the GPU. The device receives up to 1,024 rows per projection dispatch. Attention and residual mixing still require intermediate readbacks.
+- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Attention RMSNorm, rotary transforms, residual updates and expert activations run on the GPU. Rust handles embedding lookups, Engram gates, rotary factor generation, compressed row packing, index selection, mixing coefficients and greedy selection.
+
+#### Attention and residual streams
+
+The [incremental attention path](../../src/deepseek/device/transform.rs) keeps query projections, local KV, all 64 attention heads and both output projections on the device. The [WGSL transforms](../../src/deepseek/transform.wgsl) use FP32 and 32-bit integers without vendor extensions.
+
+1. One workgroup collapses the four input streams with the previous sublayer’s coefficients, rounds to BF16 and applies RMSNorm. The local KV and query projections share the quantized result. The normalized KV row is rotated and quantized directly into its ring slot.
+2. Rust prepares 32 pairs of sine and cosine values with the CPU reference’s RoPE or YaRN frequencies. The GPU rotates the last 64 channels of each head and applies the inverse rotation before the grouped output projection. The compressor and sparse indexer use the same normalization and rotation kernels. KV owners still return their normalized token to Rust. Queries beyond the dense prefix also return the query latent for index selection.
+3. After the attention output projection, one dispatch expands the attention update across four streams, collapses the new streams and applies feed-forward RMSNorm. It preserves the intermediate BF16 rounding points. The host reads the attention result, streams and normalized router input together. The expert pass uses a device copy of those streams for its final update.
+
+For RMSNorm, the shader aligns squared values in a 48-bit window and reduces the integer digits across 128 lanes. It keeps the stabilization constant at this precision too. The adapter’s reciprocal square root gives an initial estimate. Integer comparisons at adjacent FP32 midpoints refine it before the learned weight is applied. [Offline tests](../../src/deepseek/device/transform/tests.rs) compare the arithmetic against the CPU for all four vector widths.
 
 #### Expert execution
 
-The [wgpu expert path](../../src/deepseek/device/experts.rs) uploads the normalized, quantized input once per block. It processes the six routed experts in ascending ID order and the shared expert last. Each expert uses the same scratch buffers. The host maps only the final 5,120-element result.
+The [wgpu expert path](../../src/deepseek/device/experts.rs) uploads the normalized, quantized input once per block. It processes the six routed experts in ascending ID order and the shared expert last. Each expert uses the same scratch buffers. The last projection passes its sum directly to the residual expansion kernel. The host maps the four updated streams.
 
 1. The gate and up projections write BF16-rounded results directly into device buffers. In paced mode each batch processes 768 rows of each matrix.
 2. The [activation shader](../../src/deepseek/block.wgsl) applies clamped SwiGLU and the route weight, rounds to BF16 and quantizes each 32-element group to FP8. A 256 KiB table generated once per decoder stores the CPU’s FP32 SiLU result for each finite BF16 gate input. This keeps the exponential and division consistent across adapters.
@@ -101,7 +111,7 @@ The report counts compute submissions, explicit host waits and mapped readbacks 
 
 #### Projection batches and weight reuse
 
-Outside the expert path, [projection batches](../../src/deepseek/device/chunks.rs) share one activation upload and one uniform buffer across chunks of the same input group. Each dispatch copies its output to a distinct range of the staging buffer. The host submits the batch once and maps that buffer once. A short final chunk uses the same input as the full chunks. Paced batches contain up to four dispatches. `--dispatch-pause-ms 0` removes the sleep and allows up to eight dispatches and 32 MiB of matrix data per batch.
+For projections with host inputs, [projection batches](../../src/deepseek/device/chunks.rs) share one activation upload and one uniform buffer across chunks of the same input group. Each dispatch copies its output to a distinct range of the staging buffer. The host submits the batch once and maps that buffer once. A short final chunk uses the same input as the full chunks. Paced batches contain up to four dispatches. `--dispatch-pause-ms 0` removes the sleep and allows up to eight dispatches and 32 MiB of matrix data per batch.
 
 The [weight cache](../../src/deepseek/device/cache.rs) lives for one generation. It samples the adapter budget at startup, subtracts the runtime reserve and uses at most a quarter of the remaining headroom. `--weight-cache-mib` can reduce this allowance. A zero cap or unavailable memory telemetry selects streaming. This is a limit on retained weight and scale bytes. Temporary uploads, KV, runtime allocations and driver overhead use additional memory.
 
@@ -117,13 +127,13 @@ The implementation follows the official [model](https://huggingface.co/deepseek-
 | --- | --- |
 | [WGSL kernels](../../src/deepseek/block.wgsl) | Packed FP8 and MXFP4 projections with power-of-two scales, BF16 and FP32 projections, 64-head attention with a 128-token rolling window and a learned sink |
 | Routing | Rust computes unbiased square-root softplus scores once. WGSL ranks all 384 with the learned bias. Rust divides each of the six winning scores by their sum before multiplying by 1.5, with separate FP32 rounding. The incremental wgpu decoder accumulates expert outputs on the GPU. The block replay and CPU decoder use Rust for the same ordered sum |
-| [Rust host](../../src/deepseek/math.rs) | RMS normalization, rotary positions, activation rounding, clamped SwiGLU in the block replay and four-stream mixing with 20 Sinkhorn iterations. Each sublayer passes its input mixing coefficients to the next |
+| [Rust host](../../src/deepseek/math.rs) | The block replay uses host RMS normalization, rotary transforms and clamped SwiGLU. Both paths compute the mixing coefficients with 20 Sinkhorn iterations on the host. Each sublayer passes its input mixing coefficients to the next |
 | [Engram](../../src/deepseek/engram.rs) | Hash two-, three- and four-token sequences in blocks 1 and 14. Read 96 rows from each 101 GB table for this replay. Compute four keys and one value in five GPU projections and gate each residual stream |
 | [Compressed attention](../../src/deepseek/compression.rs) | Blocks 2, 8 and 14 pool pairs with learned channel gates. Block 20 projects one latent per token. Rotate the normalized latent at its first token using YaRN. Pack 512 values into 256 bytes of E2M1 and 32 bytes of E4M3 scales |
 | Index selection | Score each available key with 32 query heads using FP4-rounded values. Keep at most 512 entries, sorted by position. The shader reads selected packed rows and the local window in 64-row tiles using one softmax maximum across all tiles |
 | Expert cache in `deepseek-block` | Size the cache from the adapter memory budget after loading one block. When telemetry is unavailable, allow six experts. Load on demand and evict the least recently used expert first |
 
-Both GPU paths read intermediate results back to the host for residual mixing. In `deepseek-block` the elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
+The host still reads intermediate streams for coefficient calculation and Engram. In `deepseek-block` the elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
 
 ### Two Engram tables
 
@@ -180,16 +190,16 @@ One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT used a 2
 | Ordered expert IDs and routing weights | 240 IDs and 240 weights | 0 |
 | Mixing coefficients passed to the next block | 160 | 0 |
 
-| Work across both predictions | Host expert activation and sum | Device expert activation and sum | Change |
+| Work across both predictions | Host normalization and mixing | GPU normalization and mixing | Change |
 | --- | ---: | ---: | ---: |
-| Compute dispatches | 5,512 | 5,792 | +5.08% |
-| Queue submissions | 3,112 | 2,832 | −9.00% |
-| Explicit host waits with pacing | 3,112 | 2,832 | −9.00% |
-| Mapped readbacks | 3,112 | 1,472 | −52.70% |
-| Readback bytes | 25,152,448 | 15,076,288 | −40.06% |
-| Weight and scale bytes uploaded | 14,047,916,032 | 14,047,916,032 | 0% |
+| Compute dispatches | 5,792 | 6,236 | +7.67% |
+| Queue submissions | 2,832 | 2,796 | −1.27% |
+| Explicit host waits with pacing | 2,832 | 2,796 | −1.27% |
+| Mapped readbacks | 1,472 | 560 | −61.96% |
+| Readback bytes | 15,076,288 | 9,633,728 | −36.10% |
+| Weight and scale bytes uploaded | 14,047,916,032 | 14,048,879,872 | +963,840 bytes |
 
-Both traces used the same replay, cache cap and pacing. Both used GPU matrix projections. The host activation path mapped one result per submission. The device path adds one activation dispatch per expert and combines the accumulation with each down projection. Per block, the seven experts now need one readback in place of 42. Across 40 blocks this saves 1,640 readbacks. The largest batch contained four dispatches and no projection batch exceeded 8,388,608 matrix elements. The unpaced schedule has only been checked offline.
+Both traces used the same replay, cache cap, device expert kernels and pacing. The new path replaces 24 mapped attention readbacks per block with one combined readback. The four KV owners and the completed compression row required eight additional reads across the 40 blocks, giving a net reduction of 912. Moving the BF16 normalization weights to the GPU increased upload volume slightly. The largest batch contained four dispatches and no projection batch exceeded 8,388,608 matrix elements. The unpaced schedule has only been checked offline.
 
 Only the vocabulary head repeated. Its second pass reused 26 chunks totaling 252.5 MiB, or 20% of that projection. The fixture gives no measurement of repeated expert reuse. More than 13 GiB of weights still crossed the host/device boundary in this run.
 
@@ -197,7 +207,7 @@ The first prediction used the saved prompt streams. Only the second exercised a 
 
 ### Block replay results
 
-The saved four-token replay below predates the current Engram and attention reductions. The incremental check exercised those changes at position four. The full prompt has yet to be rerun with them.
+The saved four-token replay below predates the current Engram and attention reductions. The incremental check exercised the current attention, rotary and residual kernels at position four. The full prompt has yet to be rerun with them.
 
 A one-token replay reproduced the first position of the four-token trace in all 40 blocks. The [extended GPU test](../../src/deepseek/mod.rs) additionally compares a three-token prefix and an 18 MiB single-expert cache against automatic sizing. It rebuilds the source and, when needed, its independent indexer in a fresh cache for each of the 34 blocks that reuse KV. The expected additional transfer is 31,528 bytes of shared KV and position IDs. The full 40-block stress test remains unverified.
 

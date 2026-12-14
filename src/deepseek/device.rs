@@ -3,6 +3,7 @@
 mod cache;
 mod chunks;
 mod experts;
+mod transform;
 use crate::gpu::{
     Gpu,
     buffer::{binding, try_storage},
@@ -19,6 +20,11 @@ use wgpu::*;
 // The largest incremental weight chunk is 10 MiB (1,024 BF16 head rows).
 pub(super) const CHUNK: usize = 1024;
 
+const SHADER: &str = concat!(
+    include_str!("block.wgsl"),
+    "\n",
+    include_str!("transform.wgsl")
+);
 const MAX_VALUES: usize = 64 * 512;
 const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
 
@@ -51,6 +57,9 @@ pub struct Device {
     index: ComputePipeline,
     router: ComputePipeline,
     activate: ComputePipeline,
+    normalize: ComputePipeline,
+    transform: ComputePipeline,
+    vectors: OnceCell<transform::Vectors>,
     experts: OnceCell<experts::Scratch>,
     input: Buffer,
     output: Buffer,
@@ -89,7 +98,7 @@ impl Device {
         });
         let module = dev.create_shader_module(ShaderModuleDescriptor {
             label: Some("DeepSeek block"),
-            source: ShaderSource::Wgsl(include_str!("block.wgsl").into()),
+            source: ShaderSource::Wgsl(SHADER.into()),
         });
         let pipeline = |entry: &str| {
             dev.create_compute_pipeline(&ComputePipelineDescriptor {
@@ -121,6 +130,9 @@ impl Device {
             index: pipeline("score_index"),
             router: pipeline("route"),
             activate: pipeline("expert_activation"),
+            normalize: pipeline("normalize_stream"),
+            transform: pipeline("transform_heads"),
+            vectors: OnceCell::new(),
             experts: OnceCell::new(),
             input: try_storage(dev, "block input", MAX_VALUES * 4)?,
             output: try_storage(dev, "block output", MAX_VALUES * 4)?,
@@ -479,7 +491,7 @@ mod tests {
 
     #[test]
     fn shader_is_valid_without_an_adapter() {
-        let source = include_str!("block.wgsl");
+        let source = SHADER;
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         naga::valid::Validator::new(

@@ -61,7 +61,7 @@ impl<'a> Packed<'a> {
 }
 
 #[derive(Default)]
-struct Batch {
+pub(super) struct Batch {
     chunks: usize,
     rows: usize,
     bytes: usize,
@@ -77,7 +77,14 @@ pub(super) fn batch_limits(paced: bool) -> (usize, usize, usize) {
 }
 
 impl Batch {
-    fn fits(&self, rows: usize, cols: usize, bytes: usize, paced: bool) -> bool {
+    pub(super) fn record(&mut self, rows: usize, cols: usize, bytes: usize) {
+        self.chunks += 1;
+        self.rows += rows;
+        self.bytes += bytes;
+        self.terms += rows * cols;
+    }
+
+    pub(super) fn fits(&self, rows: usize, cols: usize, bytes: usize, paced: bool) -> bool {
         // The original largest chunk has 8,192 columns (attn.wo_b).
         // Keep even a multi-dispatch paced batch within that work limit
         // and the existing 10 MiB vocabulary upload bound, cache hits included.
@@ -151,10 +158,7 @@ impl Device {
                 }
                 let chunk = chunks.next().unwrap();
                 matrices.push(self.weight(chunk.key, chunk.data, chunk.scales)?);
-                batch.chunks += 1;
-                batch.rows += rows;
-                batch.bytes += bytes;
-                batch.terms += rows * cols;
+                batch.record(rows, cols, bytes);
             }
             ensure!(batch.chunks > 0, "projection chunk exceeds batch limit");
             let jobs: Vec<_> = matrices
