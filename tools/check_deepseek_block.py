@@ -18,6 +18,16 @@ from fetch_deepseek_block import TOKENS, REVISION, REPO, engram_rows
 ACCUM = np.float64
 PAIRWISE_MIX = False
 TOLERANCE = 0.005
+LAYERS = 14
+
+
+def source_layer(layer):
+    """Pinned text backbone, through the second ratio-two group."""
+    if not 0 <= layer < LAYERS:
+        raise ValueError(f"unsupported block {layer}")
+    if layer < 2:
+        return None
+    return 2 if layer < 8 else 8
 
 
 def read(path):
@@ -135,8 +145,9 @@ def selected_mask(indices, n):
 
 
 def attention(t, x, layer, shared):
-    compressed = layer >= 2
-    if ("attn.compressor.wkv.weight" in t) != (layer == 2):
+    source = source_layer(layer)
+    compressed = source is not None
+    if ("attn.compressor.wkv.weight" in t) != (layer == source):
         raise ValueError(f"unexpected compressor ownership at block {layer}")
     qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
     q = rotate(linear(t, "attn.wq_b", qr).reshape(len(x), 64, 512), 1, compressed)
@@ -144,12 +155,12 @@ def attention(t, x, layer, shared):
     kv = quant(rotate(kv[:, None, :], 1, compressed).reshape(len(x), 512))
     mask = np.tri(len(x), dtype=bool) & ~np.tri(len(x), k=-128, dtype=bool)
     details = {}
-    if layer == 2:
+    if layer == source:
         details = compressed_kv(t, x, qr)
         shared = (details["compressed"], details["indices"])
     if compressed:
         if shared is None:
-            raise ValueError("missing block 2 attention state")
+            raise ValueError(f"missing block {source} attention state")
         extra, indices = shared
         kv = np.concatenate((kv, extra))
         mask = np.concatenate((mask, selected_mask(indices, len(extra))), axis=1)
@@ -215,8 +226,7 @@ def engram(directory, x):
     return bf(x + kv[:, None, -5120:] / (1 + np.exp(-gate[:, :, None])))
 
 
-def reference(directory, only_routes, layer, previous):
-    t = read(directory / f"block-{layer}.safetensors")
+def block_input(directory, t, layer, previous):
     if layer == 0:
         emb = np.stack([t[f"embed.{i}.weight"] for i in TOKENS]).astype(np.float32)
         streams = np.repeat(emb[:, None, :], 4, axis=1)
@@ -225,8 +235,25 @@ def reference(directory, only_routes, layer, previous):
         if layer == 1:
             streams = engram(directory, streams)
         emb = bf((streams * previous["next_pre"][:, :, None]).sum(1))
+    return streams, emb
+
+
+def expert_streams(directory, layer, t, ids, weights, x, streams, post, comb):
+    y = np.zeros_like(x)
+    for i in np.unique(ids):
+        rows, cols = np.where(ids == i)
+        tensors = read(directory / f"expert-{layer}-{i}.safetensors")
+        y[rows] += expert(tensors, f"ffn.experts.{i}", x[rows], weights[rows, cols, None])
+    y += expert(t, "ffn.shared_experts", x, 1)
+    return bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*bf(y)[:, None, :])
+
+
+def reference(directory, only_routes, layer, previous):
+    t = read(directory / f"block-{layer}.safetensors")
+    streams, emb = block_input(directory, t, layer, previous)
     pre, post, comb = mixes(t, "hc_attn", streams)
-    shared = previous["shared"] if layer >= 3 else None
+    source = source_layer(layer)
+    shared = previous["shared"] if source is not None and layer != source else None
     attn, details, shared = attention(t, rms(emb, t["attn_norm.weight"]), layer, shared)
     streams = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*attn[:, None, :])
     next_pre, post, comb = mixes(t, "hc_ffn", streams)
@@ -240,14 +267,9 @@ def reference(directory, only_routes, layer, previous):
     print("Required experts", np.unique(ids).tolist())
     if only_routes:
         return {"experts": ids}
-    y = np.zeros_like(x)
-    for i in np.unique(ids):
-        rows, cols = np.where(ids == i)
-        tensors = read(directory / f"expert-{layer}-{i}.safetensors")
-        y[rows] += expert(tensors, f"ffn.experts.{i}", x[rows], weights[rows, cols, None])
-    y += expert(t, "ffn.shared_experts", x, 1)
-    out = bf(comb.transpose(0, 2, 1) @ streams + post[:, :, None]*bf(y)[:, None, :])
-    return {"tokens": TOKENS, "experts": ids, "weights": weights,
+    ffn = (x, streams, post, comb)
+    out = expert_streams(directory, layer, t, ids, weights, *ffn)
+    return {"tokens": TOKENS, "experts": ids, "weights": weights, "ffn": ffn,
             "attention": attn, "next_pre": next_pre, "streams": out, "shared": shared, **details}
 
 
@@ -290,8 +312,9 @@ def replay_input(actual, layer):
     prev = actual[layer - 1]
     result = {"streams": np.asarray(prev["streams"], dtype=np.float32).reshape(len(TOKENS), 4, -1),
               "next_pre": np.asarray(prev["next_pre"], dtype=np.float32)}
-    if layer >= 3:
-        src = actual[2]
+    source = source_layer(layer)
+    if source is not None and layer != source:
+        src = actual[source]
         result["shared"] = (np.asarray(src["compressed"], dtype=np.float32), src["indices"])
     return result
 
@@ -303,17 +326,81 @@ def check_shared_reports(actual):
         if (result["layer"], result["model"], result["revision"]) != (layer, REPO, REVISION):
             raise ValueError("checkpoint or layer mismatch")
         np.testing.assert_array_equal(result["tokens"], TOKENS)
-        if layer < 2:
+        source = source_layer(layer)
+        if source is None:
             if "shared_attention" in result:
                 raise ValueError("local block received compressed rows")
             continue
-        expected = {"source_layer": 2, "kv_rows": rows, "index_entries": entries,
-                    "uploaded_bytes": rows * 288 + entries * 4 if layer == 2 else 0}
+        expected = {"source_layer": source, "kv_rows": rows, "index_entries": entries,
+                    "uploaded_bytes": rows * 288 + entries * 4 if layer == source else 0}
         if result.get("shared_attention") != expected:
             raise ValueError(f"invalid shared attention report at block {layer}")
         for field in ("compressed", "indices", "index_scores"):
-            if (field in result) != (layer == 2):
+            if (field in result) != (layer == source):
                 raise ValueError(f"unexpected {field} ownership at block {layer}")
+
+
+def drift_inputs(chained, isolated):
+    """Hold GPU inputs fixed except for one field from the preceding CPU block."""
+    yield "isolated", isolated
+    for field in ("streams", "next_pre", "shared"):
+        if field in isolated:
+            yield field, {**isolated, field: chained[field]}
+    yield "chained", chained
+
+
+def route_control(directory, actual, layer, previous):
+    """Replace just the previous CPU router multipliers, never the expert inputs."""
+    if "ffn" not in previous:
+        return None  # The previous block was a GPU seed.
+    gpu = actual[layer - 1]
+    ids = previous["experts"]
+    if not np.array_equal(ids, gpu["experts"]):
+        return None
+    t = read(directory / f"block-{layer - 1}.safetensors")
+    weights = np.asarray(gpu["weights"], dtype=np.float32)
+    replay = expert_streams(directory, layer - 1, t, ids, weights, *previous["ffn"])
+    target = np.asarray(gpu["streams"], dtype=np.float32).reshape(replay.shape)
+    print("Previous block changed stream elements before and after using GPU route weights",
+          (previous["streams"] != target).sum((1, 2)).tolist(),
+          (replay != target).sum((1, 2)).tolist())
+    return {**previous, "streams": replay}
+
+
+def diagnose(directory, actual, layer, previous):
+    """Recompute attention under controlled substitutions at the first failure."""
+    if layer == 0:
+        print("No earlier block to substitute")
+        return
+    isolated = replay_input(actual, layer)
+    t = read(directory / f"block-{layer}.safetensors")
+    target = np.asarray(actual[layer]["attention"], dtype=np.float32)
+    if "shared" in isolated:
+        rows, ids = isolated["shared"]
+        cpu_rows, cpu_ids = previous["shared"]
+        print("Shared KV values changed", np.count_nonzero(cpu_rows != rows),
+              "same index lists", cpu_ids == ids)
+    probes = list(drift_inputs(previous, isolated))
+    control = route_control(directory, actual, layer, previous)
+    if control is not None:
+        probes.append(("chained_with_gpu_route_weights", control))
+    print("CPU inputs substituted into GPU replay inputs, per token")
+    for name, inputs in probes:
+        _, emb = block_input(directory, t, layer, inputs)
+        normalized = rms(emb, t["attn_norm.weight"])
+        packed = quant(normalized)
+        if name == "isolated":
+            base_emb, base_packed = emb, packed
+        result = attention(t, normalized, layer, inputs.get("shared"))[0]
+        error = relative_l2(result, target)
+        print(name, "changed BF16 inputs", (emb != base_emb).sum(-1).tolist(),
+              "changed FP8 inputs", (packed != base_packed).sum(-1).tolist(),
+              "attention error vs GPU", " ".join(f"{value:.6%}" for value in error))
+
+
+def relative_l2(got, expected):
+    divisor = np.linalg.norm(expected, axis=1)
+    return np.linalg.norm(expected - got, axis=1) / np.maximum(divisor, 1e-20)
 
 
 def main():
@@ -322,17 +409,21 @@ def main():
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
-    parser.add_argument("--layers", type=int, choices=range(1, 9), default=8)
+    parser.add_argument("--layers", type=int, choices=range(1, LAYERS + 1), default=LAYERS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pairwise-fp32", action="store_true", help="use FP32 with pairwise mHC reduction")
     mode.add_argument("--fp32", action="store_true", help="use the original host BLAS FP32 dot products")
-    parser.add_argument("--from-block", type=int, default=0, choices=range(8),
+    parser.add_argument("--from-block", type=int, default=0, choices=range(LAYERS),
                         help="seed the reference once with the GPU inputs of this block")
     parser.add_argument("--isolate", action="store_true",
                         help="start each block from the preceding Rust output")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="at the first chained failure substitute each CPU input separately")
     parser.add_argument("--compare-references", action="store_true",
                         help="compare the chosen FP32 reference with FP64 without GPU output")
     args = parser.parse_args()
+    if args.diagnose and (not args.output or args.isolate or args.routes_only):
+        parser.error("--diagnose requires a chained comparison with --output")
     if args.compare_references:
         if args.output or args.isolate or args.from_block or args.routes_only or not (args.fp32 or args.pairwise_fp32):
             parser.error("use --compare-references with --fp32 or --pairwise-fp32 only")
@@ -359,9 +450,15 @@ def main():
         if layer and (args.isolate or layer == args.from_block):
             ref = replay_input(actual, layer)
         routes = args.routes_only and layer == args.layers - 1
-        ref = reference(args.dir, routes, layer, ref)
+        previous = ref
+        ref = reference(args.dir, routes, layer, previous)
         if actual is not None and not routes:
-            compare(actual[layer], ref)
+            try:
+                compare(actual[layer], ref)
+            except (AssertionError, ValueError):
+                if args.diagnose:
+                    diagnose(args.dir, actual, layer, previous)
+                raise
 
 
 def compare(actual, ref):
@@ -382,8 +479,7 @@ def compare(actual, ref):
         else:
             expected = ref[name].reshape(len(ref[name]), -1)
             got = np.asarray(actual[name]).reshape(expected.shape)
-        divisor = np.linalg.norm(expected, axis=1)
-        err = np.linalg.norm(expected - got, axis=1) / np.maximum(divisor, 1e-20)
+        err = relative_l2(got, expected)
         print(name, "max relative L2", float(err.max()))
         if not np.all(np.isfinite(err)) or err.max() > TOLERANCE:
             failed.append(name)

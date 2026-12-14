@@ -1,5 +1,9 @@
 """Small CPU checks for the optional DeepSeek reference environment."""
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
 
 try:
     import check_deepseek_block as check
@@ -22,19 +26,68 @@ class DeepSeekReferenceTests(unittest.TestCase):
 
     def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
         reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
-                        tokens=check.TOKENS) for i in range(8)]
-        for i in range(2, 8):
-            reports[i]["shared_attention"] = dict(source_layer=2, kv_rows=2, index_entries=4,
-                                                   uploaded_bytes=592 if i == 2 else 0)
-        reports[2].update(compressed=[], indices=[], index_scores=[])
+                        tokens=check.TOKENS) for i in range(14)]
+        for source in (2, 8):
+            for i in range(source, source + 6):
+                reports[i]["shared_attention"] = dict(source_layer=source, kv_rows=2, index_entries=4,
+                                                       uploaded_bytes=592 if i == source else 0)
+            reports[source].update(compressed=[], indices=[], index_scores=[])
         check.check_shared_reports(reports)
         reports[4]["shared_attention"]["uploaded_bytes"] = 592
         with self.assertRaisesRegex(ValueError, "block 4"):
             check.check_shared_reports(reports)
         reports[4]["shared_attention"]["uploaded_bytes"] = 0
+        reports[9]["shared_attention"]["source_layer"] = 2
+        with self.assertRaisesRegex(ValueError, "block 9"):
+            check.check_shared_reports(reports)
+        reports[9]["shared_attention"]["source_layer"] = 8
         reports[7]["indices"] = []
         with self.assertRaisesRegex(ValueError, "block 7"):
             check.check_shared_reports(reports)
+
+    def test_isolated_input_uses_the_correct_group(self):
+        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(14)]
+        for i in (2, 8):
+            reports[i].update(compressed=[[i]], indices=[[0]])
+        for i in (2, 8):
+            self.assertNotIn("shared", check.replay_input(reports, i))
+            for layer in range(i + 1, i + 6):
+                rows, ids = check.replay_input(reports, layer)["shared"]
+                self.assertEqual(rows.tolist(), [[i]])
+                self.assertEqual(ids, [[0]])
+        with self.assertRaises(ValueError):
+            check.source_layer(14)
+
+    def test_drift_probes_vary_one_input_at_a_time(self):
+        gpu = {"streams": 1, "next_pre": 2, "shared": 3}
+        cpu = {"streams": 4, "next_pre": 5, "shared": 6}
+        probes = dict(check.drift_inputs(cpu, gpu))
+        self.assertEqual(probes["isolated"], gpu)
+        self.assertEqual(probes["chained"], cpu)
+        for key in gpu:
+            self.assertEqual(probes[key], {**gpu, key: cpu[key]})
+        self.assertNotIn("shared", dict(check.drift_inputs(cpu, {"streams": 1, "next_pre": 2})))
+
+    def test_route_control_requires_matching_expert_order(self):
+        actual = [{"experts": [[1, 2]]}]
+        self.assertIsNone(check.route_control(None, actual, 1, {}))
+        previous = {"ffn": (), "experts": [[2, 1]]}
+        self.assertIsNone(check.route_control(None, actual, 1, previous))
+
+    def test_route_control_keeps_the_previous_cpu_inputs(self):
+        np = check.np
+        gpu = dict(experts=[[1]], weights=[[0.25]], streams=[[2.]])
+        original = np.ones((1, 1, 1))
+        previous = dict(experts=np.array([[1]]), streams=original, ffn=(1, 2, 3, 4))
+        replacement = original * 2
+        with patch.object(check, "read", return_value={}), redirect_stdout(StringIO()), \
+                patch.object(check, "expert_streams", return_value=replacement) as replay:
+            probe = check.route_control(Path("."), [gpu], 1, previous)
+        self.assertIs(probe["streams"], replacement)
+        self.assertIs(previous["streams"], original)
+        self.assertEqual(replay.call_args.args[1], 0)
+        np.testing.assert_array_equal(replay.call_args.args[4], gpu["weights"])
+        self.assertEqual(replay.call_args.args[5:], previous["ffn"])
 
     def test_minimum_error_bounds(self):
         gap = check.reference_gap([[0], [1], [-1], [4]], [[0], [1], [1], [5]])

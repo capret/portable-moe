@@ -7,7 +7,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 | Basalt entry | Native text generation | Architecture or remaining work |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | Planned | Larger Qwen4-style sparse attention, 512 experts and top-10 routing |
-| DeepSeek-V4.1-Flash | In development | [Blocks 0–7](deepseek.md) run on real weights, including the first shared compressed attention group. Later layers and generation are pending |
+| DeepSeek-V4.1-Flash | In development | [Blocks 0–13](deepseek.md) run on real weights, including two groups sharing compressed attention. Chained numerical drift and later layers remain open |
 | Qwen3.8-27B | [CLI](native.md#qwen38-27b) | 64 dense blocks, gated DeltaNet and causal attention |
 | Qwen4-35B-A3B | [CLI and console](native.md#native-qwen4-generation) | Sparse attention, per-layer embeddings, hyper-connections and optional DFlash 2 |
 | Qwen3.6-35B-A3B | [CLI and console](native.md#qwen35-and-qwen36) | Gated DeltaNet, full attention and mixed K-quant experts |
@@ -21,7 +21,7 @@ The table follows the [models in Basalt’s README](https://github.com/jesdga95/
 
 ## Staging the remaining work
 
-1. **DeepSeek-V4.1-Flash.** Validate the handoff to a new compressed cache at block 8, then the later source layers, candidate selection and remaining text backbone. Check final logits and greedy decoding against an independent reference.
+1. **DeepSeek-V4.1-Flash.** Trace the rounding differences amplified by routing and FP8 inputs. Block 14 needs a second Engram table and a new compressed attention group. Later layers add candidate selection and independent index sources. Check final logits and greedy decoding against an independent reference.
 2. **Dense and sliding-window attention.** Start with Gemma 4 12B. Validate its tokenizer, normalization, attention pattern and output logits before extending to 31B and 26B A4B.
 3. **Variable MoE geometry.** Generalize layer counts, expert counts, router selection and physical state ownership for Qwen3.8-Flash-Next and Inkling 2 Mini.
 4. **Compressed and latent attention.** Introduce the distinct attention and indexing kernels needed by Hy4, ERNIE and GLM. Validate each family separately.

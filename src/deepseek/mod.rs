@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
-//! layers and the first group sharing compressed KV and index selections.
+//! layers and the first two groups sharing compressed KV and index selections.
 mod compression;
 mod device;
 mod engram;
@@ -20,6 +20,7 @@ const WINDOW: usize = 128;
 // Include the first query with more completed pairs than the indexer
 // can select. The replay keeps full intermediate tensors for comparison.
 const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
+pub const BLOCKS: usize = 14;
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
@@ -52,16 +53,27 @@ impl<'a> Attention<'a> {
         tokens: usize,
         group: &'a mut Option<shared::Cache>,
     ) -> Result<Self> {
-        let history = match w.layer {
-            0 | 1 => History::Local,
-            shared::SOURCE => History::Source(
-                group.insert(shared::Cache::new(dev, tokens)?),
-                Box::new(compression::Compressor::load(dev, w, tokens)?),
-            ),
-            3..=shared::LAST_CONSUMER => {
-                History::Consumer(group.as_ref().context("missing compressed source block")?)
+        let history = match shared::source_for(w.layer)? {
+            None => History::Local,
+            Some(source) if source == w.layer => {
+                let cache = match group {
+                    Some(cache) => {
+                        cache.restart(source, tokens)?;
+                        cache
+                    }
+                    None => group.insert(shared::Cache::new(dev, tokens, source)?),
+                };
+                History::Source(
+                    cache,
+                    Box::new(compression::Compressor::load(dev, w, tokens)?),
+                )
             }
-            _ => anyhow::bail!("unsupported DeepSeek layer {}", w.layer),
+            Some(source) => History::Consumer(
+                group
+                    .as_ref()
+                    .context("missing compressed source block")?
+                    .for_consumer(source, tokens)?,
+            ),
         };
         Ok(Self {
             rope: Rotary::new(!matches!(history, History::Local)),
@@ -228,7 +240,7 @@ pub struct Output {
     pub compression: Option<compression::Trace>,
 }
 
-/// Run through the first compressed group. All source files
+/// Run through the first two compressed groups. All source files
 /// must stay immutable until this returns. One layer's weights reside on
 /// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
@@ -238,8 +250,8 @@ pub fn run(
     layers: usize,
 ) -> Result<Vec<Output>> {
     ensure!(
-        (1..=shared::LAST_CONSUMER + 1).contains(&layers),
-        "expected one to eight DeepSeek blocks"
+        (1..=BLOCKS).contains(&layers),
+        "expected 1..={BLOCKS} DeepSeek blocks"
     );
     ensure!(
         !tokens.is_empty() && tokens.len() <= MAX_REPLAY && tokens.iter().all(|&id| id < 129280),
@@ -282,8 +294,12 @@ fn run_block(
         .transpose()?;
     let attn_mix = Mixing::load(dev, &w, "attn")?;
     let ffn_mix = Mixing::load(dev, &w, "ffn")?;
-    let uploaded_before = group.as_ref().map_or(0, shared::Cache::uploaded_bytes);
     let mut attn = Attention::load(dev, &w, tokens.len(), group)?;
+    let uploaded_before = match &attn.history {
+        History::Local => 0,
+        History::Source(cache, _) => cache.uploaded_bytes(),
+        History::Consumer(cache) => cache.uploaded_bytes(),
+    };
     let ffn_norm = w.norm("ffn_norm.weight", WIDTH)?;
     let router = w.unscaled(dev, "ffn.gate.weight", [384, WIDTH], Dtype::BF16)?;
     let bias = w.vector(dev, "ffn.gate.bias", 384)?;
@@ -381,7 +397,7 @@ mod tests {
             (&[][..], 1),
             (&[129280][..], 2),
             (&REPLAY[..], 0),
-            (&REPLAY[..], 9),
+            (&REPLAY[..], BLOCKS + 1),
         ] {
             assert!(run(Path::new(DEFAULT_DIR), tokens, None, layers).is_err());
         }
@@ -391,7 +407,6 @@ mod tests {
     #[ignore = "Vulkan and the DeepSeek checkpoint slices"]
     fn deepseek_block_replay() -> Result<()> {
         let root = Path::new(DEFAULT_DIR);
-        const BLOCKS: usize = shared::LAST_CONSUMER + 1;
         let auto = run(root, &REPLAY, None, BLOCKS)?;
         let limited = run(root, &REPLAY, Some(18), BLOCKS)?;
         let expected = [
@@ -414,15 +429,17 @@ mod tests {
                 [222, 44, 90, 284, 353, 202],
             ],
         ];
-        let trace = auto[2].compression.as_ref().unwrap();
-        assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
-        assert_eq!(trace.compressed.len(), 2);
-        // An incomplete pair must stay invisible. Removing the final
-        // token cannot change any earlier local or compressed result.
+        // The two source traces outlive the reused GPU buffer.
+        assert_ne!(auto[2].compression, auto[8].compression);
         let short = run(root, &REPLAY[..3], None, BLOCKS)?;
-        let prefix = short[2].compression.as_ref().unwrap();
-        assert_eq!(prefix.compressed, trace.compressed[..1]);
-        assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+        for source in [2, 8] {
+            let trace = auto[source].compression.as_ref().unwrap();
+            assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
+            assert_eq!(trace.compressed.len(), 2);
+            let prefix = short[source].compression.as_ref().unwrap();
+            assert_eq!(prefix.compressed, trace.compressed[..1]);
+            assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+        }
         for (block, ids) in auto.iter().zip(expected) {
             assert_eq!(block.report.experts, ids);
         }
@@ -432,21 +449,20 @@ mod tests {
             assert_eq!(short[layer].streams, a.streams[..3]);
             assert_eq!(short[layer].attention, a.attention[..3]);
             assert_eq!(a.report.shared_attention, b.report.shared_attention);
-            assert_eq!(a.compression.is_some(), layer == shared::SOURCE);
-            if layer < shared::SOURCE {
-                assert!(a.report.shared_attention.is_none());
-            } else {
+            let owner = shared::source_for(layer)?;
+            assert_eq!(a.compression.is_some(), owner == Some(layer));
+            if let Some(source) = owner {
                 let info = a.report.shared_attention.as_ref().unwrap();
                 assert_eq!(
                     (info.source_layer, info.kv_rows, info.index_entries),
-                    (2, 2, 4)
+                    (source, 2, 4)
                 );
                 let earlier = short[layer].report.shared_attention.as_ref().unwrap();
                 assert_eq!((earlier.kv_rows, earlier.index_entries), (1, 2));
-                if layer > shared::SOURCE {
-                    assert_eq!(info.uploaded_bytes, 0);
-                }
+                assert_eq!(info.uploaded_bytes, if layer == source { 592 } else { 0 });
                 uploaded += info.uploaded_bytes;
+            } else {
+                assert!(a.report.shared_attention.is_none());
             }
             assert_eq!(a.report.experts, b.report.experts);
             assert_eq!(a.report.weights, b.report.weights);
@@ -463,26 +479,32 @@ mod tests {
                 a.report.cache.loads as u64 * Expert::BYTES
             );
         }
-        assert_eq!(uploaded, 592);
+        assert_eq!(uploaded, 2 * 592);
 
         // Control: discard all cached state before each consumer, then
-        // recompute the source from the original block 1 output. This
+        // recompute the source from its original input. This
         // isolates sharing from CPU/GPU rounding differences.
         let dev = Device::new()?;
         let mut rebuilt_bytes = 0;
-        for layer in shared::SOURCE + 1..BLOCKS {
+        for layer in 0..BLOCKS {
+            let Some(owner) = shared::source_for(layer)? else {
+                continue;
+            };
+            if layer == owner {
+                continue;
+            }
             let mut fresh = None;
             let source = run_block(
                 &dev,
                 root,
                 &REPLAY,
                 None,
-                shared::SOURCE,
-                Some(&auto[shared::SOURCE - 1]),
+                owner,
+                Some(&auto[owner - 1]),
                 &mut fresh,
             )?;
             rebuilt_bytes += source.report.shared_attention.unwrap().uploaded_bytes;
-            assert_eq!(source.compression, auto[shared::SOURCE].compression);
+            assert_eq!(source.compression, auto[owner].compression);
             let control = run_block(
                 &dev,
                 root,

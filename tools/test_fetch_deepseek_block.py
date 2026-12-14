@@ -10,7 +10,7 @@ import fetch_deepseek_block as fetch
 class DeepSeekFixtureTests(unittest.TestCase):
     def test_manifest_covers_each_routed_expert_and_table(self):
         names = {"engram-1.safetensors", "engram-map.bin"}
-        self.assertEqual(len(fetch.EXPERTS), 8)
+        self.assertEqual(len(fetch.EXPERTS), 14)
         for layer, experts in enumerate(fetch.EXPERTS):
             names.add(f"block-{layer}.safetensors")
             self.assertEqual(list(experts), sorted(set(experts)))

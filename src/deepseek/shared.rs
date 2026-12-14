@@ -1,5 +1,5 @@
-//! One replay owns a single compressed buffer across a source block
-//! and its consumers. The local ring and attention sinks remain private.
+//! One replay owns a single compressed buffer across both source
+//! groups. The local ring and attention sinks remain private.
 //! All indices are relative to the compressed rows, independent of window length.
 use super::{
     MAX_REPLAY,
@@ -11,8 +11,16 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::ops::Range;
 
-pub const SOURCE: usize = 2;
-pub const LAST_CONSUMER: usize = 7;
+// The first two compressed groups share both KV and index ownership.
+// Later groups need separate scheduling for Engram and candidate selection.
+pub fn source_for(layer: usize) -> Result<Option<usize>> {
+    match layer {
+        0..=1 => Ok(None),
+        2..=7 => Ok(Some(2)),
+        8..=13 => Ok(Some(8)),
+        _ => anyhow::bail!("unsupported DeepSeek layer {layer}"),
+    }
+}
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Report {
@@ -75,6 +83,7 @@ pub struct Selection<'a> {
 }
 
 pub struct Cache {
+    source: usize,
     storage: wgpu::Buffer,
     layout: Layout,
     published: usize,
@@ -82,7 +91,8 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn new(dev: &Device, tokens: usize) -> Result<Self> {
+    pub fn new(dev: &Device, tokens: usize, source: usize) -> Result<Self> {
+        ensure!(source_for(source)? == Some(source), "invalid shared source");
         let layout = Layout::new(tokens)?;
         let storage = try_storage(
             &dev.gpu.raw_device,
@@ -90,11 +100,38 @@ impl Cache {
             layout.bytes.max(4),
         )?;
         Ok(Self {
+            source,
             storage,
             layout,
             published: 0,
             uploaded: 0,
         })
+    }
+
+    // The new source overwrites the same ranges in queue order. Reset
+    // visibility first: every valid ID must refer to a newly written row.
+    pub fn restart(&mut self, source: usize, tokens: usize) -> Result<()> {
+        ensure!(
+            source > self.source
+                && source_for(source)? == Some(source)
+                && tokens == self.layout.indices.len()
+                && self.published == tokens,
+            "invalid shared cache handoff to block {source}"
+        );
+        self.source = source;
+        self.published = 0;
+        self.uploaded = 0;
+        Ok(())
+    }
+
+    pub fn for_consumer(&self, source: usize, tokens: usize) -> Result<&Self> {
+        ensure!(
+            self.source == source
+                && self.published == tokens
+                && self.layout.indices.len() == tokens,
+            "missing completed history from block {source}"
+        );
+        Ok(self)
     }
 
     // The source is the only block with mutable access. Queue writes
@@ -150,7 +187,7 @@ impl Cache {
             "incomplete compressed cache"
         );
         Ok(Report {
-            source_layer: SOURCE,
+            source_layer: self.source,
             kv_rows: self.layout.rows,
             index_entries: (self.layout.bytes - self.layout.rows * PACKED_BYTES) / 4,
             uploaded_bytes: self
@@ -164,6 +201,20 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_schedule_stops_before_second_engram() -> Result<()> {
+        for (i, owner) in [None, None]
+            .into_iter()
+            .chain([Some(2); 6])
+            .chain([Some(8); 6])
+            .enumerate()
+        {
+            assert_eq!(source_for(i)?, owner);
+        }
+        assert!(source_for(super::super::BLOCKS).is_err());
+        Ok(())
+    }
 
     #[test]
     fn index_spans_include_only_completed_pairs() -> Result<()> {

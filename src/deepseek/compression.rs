@@ -253,7 +253,7 @@ mod tests {
     #[ignore = "Vulkan"]
     fn deepseek_shared_history_keeps_per_token_indices() -> Result<()> {
         let dev = Device::new()?;
-        let mut history = shared::Cache::new(&dev, 4)?;
+        let mut history = shared::Cache::new(&dev, 4, 2)?;
         let a = pack_latent(&mut [3.; HEAD]);
         let b = pack_latent(&mut [-6.; HEAD]);
         assert!(history.selection(0).is_err());
@@ -284,6 +284,28 @@ mod tests {
             }
         }
         assert_eq!(history.report(snapshot)?.uploaded_bytes, 0);
+
+        // The second group binds the same buffer. Its first pair must
+        // replace both the first group's values and its visibility.
+        let original = history.selection(3)?.buffer.clone();
+        assert!(history.for_consumer(8, 4).is_err());
+        assert!(history.restart(8, 3).is_err());
+        history.restart(8, 4)?;
+        assert!(history.selection(0).is_err());
+        assert!(history.for_consumer(8, 4).is_err());
+        history.publish(&dev, 0, None, &[])?;
+        history.publish(&dev, 1, Some(&b), &[0])?;
+        assert!(history.selection(2).is_err());
+        let local = dev.local_window(&[0.; 64])?;
+        let selection = history.selection(1)?;
+        assert_eq!(selection.buffer, &original);
+        let out = dev.attend(&q, &local, 1, Some(selection))?;
+        assert!(out.iter().all(|v| *v == -2.));
+        history.publish(&dev, 2, None, &[0])?;
+        history.publish(&dev, 3, Some(&a), &[0, 1])?;
+        assert!(history.for_consumer(2, 4).is_err());
+        let info = history.for_consumer(8, 4)?.report(0)?;
+        assert_eq!((info.source_layer, info.uploaded_bytes), (8, 592));
         Ok(())
     }
 
@@ -310,7 +332,7 @@ mod tests {
         let ids = select(&scores);
         assert_eq!(ids, (1..=TOPK as u32).collect::<Vec<_>>());
 
-        let mut history = shared::Cache::new(&dev, n * 2)?;
+        let mut history = shared::Cache::new(&dev, n * 2, 2)?;
         let all: Vec<u32> = (0..TOPK as u32).collect();
         for pos in 0..2 * n {
             let visible = pos.div_ceil(2);

@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Model coverage](models.md) · [Rust implementation](../../src/deepseek/)
 
-`deepseek-block` runs blocks 0 through 7 of the 40-block [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. It cannot generate text, serve requests or measure full-model throughput.
+`deepseek-block` runs blocks 0 through 13 of the 40-block [DeepSeek-V4.1-Flash-1017 text backbone](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/08c8657f02291e11b6f6b63e0e16014f8e748518/config.json). It returns four residual streams per input token. It cannot generate text, serve requests or measure full-model throughput.
 
 ## Run the check
 
@@ -15,11 +15,11 @@ cargo run --release --locked -- deepseek-block --output artifacts/deepseek41/rep
 python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json --isolate
 ```
 
-The [downloader](../../tools/fetch_deepseek_block.py) requests specific byte ranges from the pinned checkpoint on Hugging Face. It verifies [SHA-256 checksums](../../tools/deepseek41.sha256) before publishing or reusing each slice. The default fixture occupies about 4.25 GB under `artifacts/deepseek41`. It covers the beginning-of-sequence token and `Hello world!` (IDs `0,19923,2058,3`). The router scores all 384 experts. The fixture includes 144 layer-specific routed experts for this sequence. Missing weights cause an error.
+The [downloader](../../tools/fetch_deepseek_block.py) requests specific byte ranges from the pinned checkpoint on Hugging Face. It verifies [SHA-256 checksums](../../tools/deepseek41.sha256) before publishing or reusing each slice. The default fixture occupies about 7.39 GB under `artifacts/deepseek41`. It covers the beginning-of-sequence token and `Hello world!` (IDs `0,19923,2058,3`). The router scores all 384 experts. The fixture includes 256 layer-specific routed experts for this sequence. Missing weights cause an error.
 
 - Use a new filename on each run. The CLI refuses to overwrite an existing output. Without `--output` it prints only a JSON summary.
-- Choose the same `--layers` value from 1 through 8 for the downloader, executable and reference checker. A three-block replay takes about 1.65 GB. Use `--dir PATH` consistently for a different directory.
-- The block check accepts up to 1,026 token IDs via `--ids`. This diagnostic limit reaches the first 513 completed pairs and keeps the intermediate data bounded. Other sequences may require different experts and Engram rows. The loader also accepts original Safetensors shards 2 through 10 and 47 with a prepared `engram-map.bin` for the eight-block run. Only sliced files have been tested. Leave all source files unchanged during a run.
+- Choose the same `--layers` value from 1 through 14 for the downloader, executable and reference checker. For a smaller check, three blocks take about 1.65 GB and eight take about 4.25 GB. Use `--dir PATH` consistently for a different directory.
+- The block check accepts up to 1,026 token IDs via `--ids`. This diagnostic limit reaches the first 513 completed pairs and keeps the intermediate data bounded. Other sequences may require different experts and Engram rows. The loader also accepts original Safetensors shards 2 through 16 and 47 with a prepared `engram-map.bin` for the 14-block run. Only sliced files have been tested. Leave all source files unchanged during a run.
 
 ## Execution
 
@@ -37,21 +37,26 @@ The implementation follows the official [model](https://huggingface.co/deepseek-
 
 This diagnostic reads intermediate results back to the host between GPU passes. The elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
 
-## How blocks 3–7 share attention
+## Sharing and replacing the compressed history
 
-[Block 2](../../src/deepseek/compression.rs) builds one [GPU buffer](../../src/deepseek/shared.rs) per replay with all compressed rows followed by a compact list of selected row IDs for each token. At offset `p` the query can see at most `floor((p+1)/2)` completed pairs. The shader reads only that position’s list even when later rows already exist. The compressor, index projections and temporary index keys are released after block 2.
+| Source | Read-only consumers | Four-token upload |
+| ---: | --- | ---: |
+| 2 | 3–7 | 592 bytes |
+| 8 | 9–13 | 592 bytes |
 
-Each consumer has read-only access to that buffer. Its query, local 128-token window and attention sinks come from its own weights. The sinks sit after the local ring, so the shader uses the same number of storage bindings as before. It reads four adjacent values per FP4 lookup and accumulates 16 partial dot products before reducing them in pairs.
+Each [source](../../src/deepseek/compression.rs) packs two 288-byte rows and four 32-bit indices for the four-token replay. The [GPU buffer](../../src/deepseek/shared.rs) holds the compressed rows followed by one list of selected row IDs per token. At offset `p` the query can see at most `floor((p+1)/2)` completed pairs. The shader reads only that position’s list even when later rows exist.
 
-In the four-token replay, block 2 uploads two 288-byte rows and four 32-bit indices, **592 bytes total**. Each of blocks 3–7 uploads zero bytes for that state. The `shared_attention` report shows these writes separately from model weights, activations and local KV traffic. The JSON contains the full compressed trace only once, under block 2.
+Block 8 reuses the allocation after block 7 finishes. It resets visibility to zero and writes its own rows and index lists in queue order. Each consumer checks the source ID and requires a complete history. The compressor, index projections and temporary index keys are released after each source finishes. Queries, the 128-token local window and attention sinks remain specific to each block.
+
+Only blocks 2 and 8 include compressed traces in the JSON. The `shared_attention` reports show 1,184 bytes uploaded across the two sources and zero additional bytes for the ten consumers. These counts exclude weights, activations and local KV traffic.
 
 ## Validation on the Radeon RX 9070 XT
 
-The four-token replay uses real checkpoint slices on wgpu over Vulkan. The shader uses portable FP32 arithmetic and integer unpacking. Only this adapter has been tested for the shared group.
+The replay uses wgpu over Vulkan, portable FP32 arithmetic and integer unpacking. Only this adapter has been tested for the two groups.
 
-**Does sharing change the result?** The [GPU replay test](../../src/deepseek/mod.rs) rebuilds block 2 from the same block 1 streams in a fresh cache before each consumer. It then runs that consumer with the same input as in the shared run. All five consumers match exactly on attention, ordered expert IDs, routing weights, next mixing coefficients and output streams. Rebuilding transfers an additional 592 bytes per consumer, or 2,960 bytes total. This measures shared-state traffic only.
+**Does sharing change the result?** The [GPU replay test](../../src/deepseek/mod.rs) rebuilds each consumer’s source in a fresh cache from the same inputs. All ten consumers match exactly on attention, ordered expert IDs, routing weights, next mixing coefficients and output streams. Rebuilding transfers an additional 5,920 bytes of shared state. A single expert slot (`--expert-cache-mib 18`) also reproduces the results from automatic cache sizing.
 
-**Can a token see a future pair?** The four tokens see 0, 1, 1 and 2 compressed rows. The one-token and three-token prefixes reproduce the corresponding outputs in all eight blocks. [Synthetic GPU tests](../../src/deepseek/compression.rs) read positions in reverse after the source finishes, vary the local window by consumer and check the top 512 out of 513 keys across softmax tiles. The real replay also gives identical results with a single expert slot (`--expert-cache-mib 18`) and automatic cache sizing.
+**Can a token see a future pair?** The four tokens see 0, 1, 1 and 2 compressed rows. The one-token and three-token prefixes reproduce the corresponding outputs in all 14 blocks. [Synthetic GPU tests](../../src/deepseek/compression.rs) check that the same buffer hides old rows at the handoff, read positions in reverse, vary the local window by consumer and check the top 512 out of 513 keys across softmax tiles.
 
 ```sh
 cargo test --release --locked --lib -- --ignored --test-threads=1 deepseek_window_and_router deepseek_block_replay deepseek_shared_history_keeps_per_token_indices deepseek_sparse_selection_and_tiled_softmax
@@ -61,7 +66,7 @@ cargo test --release --locked --lib -- --ignored --test-threads=1 deepseek_windo
 
 The [NumPy checker](../../tools/check_deepseek_block.py) requires exact ordered expert IDs and selected positions. It checks a 0.5% relative L2 limit per token for routing weights, attention, the next mixing coefficients and the four output streams together. It also checks each compressed row and visible index score. Like the checkpoint kernel, it multiplies attention scores by a precomputed FP32 inverse square root before softmax.
 
-With `--isolate`, each block receives the preceding GPU output. Blocks 3–7 also receive block 2’s compressed rows and selections, which the checker independently verifies at the source. All eight blocks pass with wide accumulation, `--fp32` and `--pairwise-fp32`. All 192 ordered expert IDs match in each run. The table shows maximum errors over the four tokens with wide accumulation for the reference projections.
+With `--isolate`, each block receives the preceding GPU output. Each consumer also receives its source’s compressed rows and selections. The checker independently verifies both sources. All 14 blocks pass with wide accumulation, `--fp32` and `--pairwise-fp32`. All 336 ordered expert IDs match in each run. The table shows maximum errors over the four tokens with wide accumulation for the reference projections.
 
 | Block | Compressed attention | Attention error | Stream error | Expert loads / hits |
 | ---: | --- | ---: | ---: | ---: |
@@ -73,18 +78,31 @@ With `--isolate`, each block receives the preceding GPU output. Blocks 3–7 als
 | 5 | Shared | <0.00001% | 0.00304% | 19 / 5 |
 | 6 | Shared | 0.188% | 0.453% | 17 / 7 |
 | 7 | Shared | <0.00001% | 0.00788% | 18 / 6 |
+| 8 | Source | 0.000128% | 0.000027% | 21 / 3 |
+| 9 | Shared | 0.000607% | 0.00291% | 16 / 8 |
+| 10 | Shared | <0.00001% | 0.00933% | 19 / 5 |
+| 11 | Shared | 0.00218% | 0.102% | 20 / 4 |
+| 12 | Shared | <0.00001% | 0.00279% | 18 / 6 |
+| 13 | Shared | 0.000041% | 0.000078% | 18 / 6 |
 
-### Limits of the chained comparison
+### Where the chained checks diverge
 
-The chained checks below **fail** on the same replay. The first starts from the embedding and uses pairwise FP32 reduction for stream mixing. Blocks 0–2 pass, then experts 65 and 200 exchange rank at the second token of block 3. The second check seeds the CPU reference once with block 2’s GPU outputs and carries the CPU streams through the consumers. Blocks 3–5 pass, then block 6 reaches 4.04% attention error and 1.54% stream error.
+Both commands below **fail** the strict comparison. The first starts from the embedding and uses pairwise FP32 reduction for stream mixing. The second seeds the CPU once with block 7’s GPU output, then computes the new history at block 8 and carries its own outputs forward.
 
 ```sh
-python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json --pairwise-fp32
-python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json --from-block 3
+python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json --pairwise-fp32 --diagnose
+python tools/check_deepseek_block.py --output artifacts/deepseek41/replay.json --from-block 8 --diagnose
 ```
 
-These checks measure accumulated differences across blocks. Small changes near a BF16 rounding midpoint can change a later FP8 input. Use `--compare-references --pairwise-fp32` or `--compare-references --fp32` without `--output` to measure the disagreement between CPU accumulation methods alone. Exact agreement with a rebuilt GPU cache establishes reuse correctness for this replay. End-to-end numerical agreement remains open.
+| First failing block | Observation | Changed FP8 attention inputs at the affected token |
+| ---: | --- | ---: |
+| 3, second token | Experts 65 and 200 exchange rank | 34 of 5,120 |
+| 11, fourth token | 4.38% attention error and 1.09% stream error | 24 of 5,120 |
+
+At both failures, the CPU and GPU compressed values and selected positions match exactly. `--diagnose` recomputes attention with one CPU field at a time, keeping the other inputs from the GPU replay. The FP8 counts compare NumPy reconstructions from those inputs with the isolated reconstruction. On the fourth token at block 11, substituting the CPU residual streams alone changes 23 FP8 inputs. Substituting the mixing coefficients alone changes one. Substituting shared history alone changes none. Starting directly at block 9 with the GPU’s block 8 history reproduces the block 11 failure.
+
+A second probe reruns the preceding CPU experts with the GPU routing weights when their ordered expert IDs match. At block 10, the number of differing stream elements for the fourth token falls from 239 to 28. Two FP8 inputs still differ at block 11 and attention error relative to the GPU remains 4.24%. Routing weights amplify small upstream differences. Matching those weights alone does not restore agreement. These probes run only after a comparison fails and preserve the failure status.
 
 ## Remaining work
 
-Block 8 starts the next group and must replace the shared rows and selections with its own. Later blocks require additional KV and index sources, a second Engram table, candidate selection and a ratio-one compressor. Final logits, text generation, vision and DSpark remain outside this check. A full-model comparison requires an independent upstream run and a separate memory and storage plan.
+Block 14 requires the second Engram table and starts the next compressed group. Later blocks add independent index sources, candidate selection and a ratio-one compressor. Final logits, text generation, vision and DSpark remain outside this check. Full-model validation requires an independent upstream run and a separate memory and storage plan.
