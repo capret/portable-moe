@@ -15,6 +15,31 @@ except ModuleNotFoundError as exc:
 
 @unittest.skipIf(check is None, "requires the DeepSeek reference dependencies")
 class DeepSeekReferenceTests(unittest.TestCase):
+    def test_head_collapses_only_last_token_and_checks_all_logits(self):
+        np = check.np
+        state = {"streams": np.zeros((2, 4, 2), np.float32),
+                 "next_pre": np.ones((2, 4), np.float32)}
+        state["streams"][0] = 10
+        state["streams"][1, 0] = [1, 2]
+        state["streams"][1, 1] = [2, -1]
+        state["next_pre"][1, 1] = 2
+        matrix = np.zeros((257, 2), np.float32)
+        matrix[-1] = [1, 1]
+        scores = check.head_logits({"norm.weight": np.ones(2, np.float32),
+                                    "head.weight": matrix}, state)
+        self.assertEqual(scores.argmax(), 256)
+        self.assertEqual(scores[256], 1.4140625)
+        actual = dict(model=check.REPO, revision=check.REVISION, tokens=list(check.TOKENS),
+                      next_token=256, logits=scores.tolist())
+        with redirect_stdout(StringIO()):
+            check.compare_head(actual, scores, exact=True)
+            actual["logits"][17] = 0.00001
+            with self.assertRaisesRegex(ValueError, "vocabulary"):
+                check.compare_head(actual, scores, exact=True)
+            actual["next_token"] = 0
+            with self.assertRaisesRegex(ValueError, "greedy"):
+                check.compare_head(actual, scores, exact=False)
+
     def test_engram_table_selection_and_hashes(self):
         np = check.np
         vocab = np.arange(129280, dtype=np.int64)
@@ -53,22 +78,34 @@ class DeepSeekReferenceTests(unittest.TestCase):
 
     def test_rejects_reported_consumer_reuploads_and_duplicate_indices(self):
         reports = [dict(layer=i, model=check.REPO, revision=check.REVISION,
-                        tokens=check.TOKENS) for i in range(24)]
+                        tokens=check.TOKENS) for i in range(40)]
         for source in (2, 8, 14):
             for i in range(source, source + 6):
-                reports[i]["shared_attention"] = dict(source_layer=source, kv_rows=2, index_entries=4,
+                reports[i]["shared_attention"] = dict(source_layer=source, index_source_layer=source,
+                                                       kv_rows=2, index_entries=4,
                                                        uploaded_bytes=592 if i == source else 0)
             reports[source].update(compressed=[], indices=[], index_scores=[])
-        reports[20].update(compressed=[], indices=[], index_scores=[],
-                           shared_attention=dict(source_layer=20, kv_rows=4, index_entries=10,
-                                                 uploaded_bytes=1192))
+        reports[20].update(compressed=[], index_keys=[], indices=[], index_scores=[],
+                           shared_attention=dict(source_layer=20, index_source_layer=20, kv_rows=4,
+                                                 index_entries=10, uploaded_bytes=1192))
         with self.assertRaisesRegex(ValueError, "candidate ownership"):
             check.check_shared_reports(reports)
         reports[20]["candidate_blocks"] = [[0]] * 4
-        for i in range(21, 24):
-            reports[i]["shared_attention"] = dict(source_layer=20, kv_rows=4, index_entries=10,
-                                                   uploaded_bytes=0)
+        for i in range(21, 40):
+            owner = i // 4 * 4
+            reports[i]["shared_attention"] = dict(source_layer=20, index_source_layer=owner,
+                                                   kv_rows=4, index_entries=10, uploaded_bytes=0)
+            if i == owner:
+                reports[i].update(indices=[], index_scores=[])
         check.check_shared_reports(reports)
+        reports[25]["shared_attention"]["index_source_layer"] = 20
+        with self.assertRaisesRegex(ValueError, "block 25"):
+            check.check_shared_reports(reports)
+        reports[25]["shared_attention"]["index_source_layer"] = 24
+        reports[24]["compressed"] = []
+        with self.assertRaisesRegex(ValueError, "compressed ownership"):
+            check.check_shared_reports(reports)
+        del reports[24]["compressed"]
         reports[21]["shared_attention"]["uploaded_bytes"] = 1192
         with self.assertRaisesRegex(ValueError, "block 21"):
             check.check_shared_reports(reports)
@@ -90,16 +127,35 @@ class DeepSeekReferenceTests(unittest.TestCase):
             check.check_shared_reports(reports)
 
     def test_isolated_input_uses_the_correct_group(self):
-        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(24)]
-        for source, stop in ((2, 8), (8, 14), (14, 20), (20, 24)):
-            reports[source].update(compressed=[[source]], indices=[[0]])
+        reports = [dict(streams=[[0] * 4] * 4, next_pre=[[0] * 4] * 4) for _ in range(40)]
+        for source, stop in ((2, 8), (8, 14), (14, 20), (20, 40)):
+            reports[source].update(compressed=[[source]], indices=[[source]])
+            if source == 20:
+                reports[source].update(index_keys=[[20]], candidate_blocks=[[0]])
             self.assertNotIn("shared", check.replay_input(reports, source))
             for layer in range(source + 1, stop):
-                rows, ids = check.replay_input(reports, layer)["shared"]
-                self.assertEqual(rows.tolist(), [[source]])
-                self.assertEqual(ids, [[0]])
+                shared = check.replay_input(reports, layer)["shared"]
+                self.assertEqual(shared["compressed"].tolist(), [[source]])
+                owner = (layer - 1) // 4 * 4 if source == 20 else source
+                self.assertEqual(shared["indices"], [[owner]])
+                if source == 20:
+                    self.assertEqual(shared["index_keys"].tolist(), [[20]])
+                    if layer % 4 == 0:
+                        reports[layer]["indices"] = [[layer]]
         with self.assertRaises(ValueError):
-            check.source_layer(24)
+            check.source_layer(40)
+
+    def test_refresh_filters_groups_and_preserves_absolute_positions(self):
+        np = check.np
+        scores = np.arange(16385, dtype=np.float32)
+        # Group one was pruned by the source but scores highest at refresh.
+        scores[8:16] = 1e6
+        masked = check.filter_candidates(scores, [0] + list(range(2, 2049)))
+        self.assertTrue(np.isneginf(masked[8:16]).all())
+        self.assertEqual(masked.argmax(), 16384)
+        self.assertEqual(len(masked), len(scores))
+        with self.assertRaises(ValueError):
+            check.filter_candidates(scores, [1])
 
     def test_ordered_routing_rounds_normalization_before_scaling(self):
         np = check.np

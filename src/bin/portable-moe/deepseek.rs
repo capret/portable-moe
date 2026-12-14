@@ -1,21 +1,79 @@
 use super::CliResult;
 use portable_moe::deepseek;
 use std::{
-    fs::OpenOptions,
-    io::{BufWriter, Write},
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io::{BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
 };
+
+// Reject accidental repeats before starting a full replay. Still use
+// create_new when writing, in case the path appeared during inference.
+fn check_output(path: Option<&Path>) -> CliResult<()> {
+    if let Some(path) = path
+        && path.try_exists()?
+    {
+        return Err(format!("output already exists: {}", path.display()).into());
+    }
+    Ok(())
+}
+
+fn save(path: &Path, result: &impl serde::Serialize) -> CliResult<()> {
+    let mut writer = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+    serde_json::to_writer(&mut writer, result)?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub(super) fn head(mut args: impl Iterator<Item = String>) -> CliResult<()> {
+    let mut dir = PathBuf::from(deepseek::DEFAULT_DIR);
+    let mut input = None;
+    let mut output = None;
+    while let Some(flag) = args.next() {
+        if matches!(flag.as_str(), "--help" | "-h") {
+            println!(
+                "portable-moe deepseek-head --input REPLAY.json [--dir PATH] [--output LOGITS.json]\n  Predict one token on the CPU from a complete deepseek-block trace.\n  Download the output weights with tools/fetch_deepseek_block.py --head-only."
+            );
+            return Ok(());
+        }
+        let path = PathBuf::from(
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))?,
+        );
+        match flag.as_str() {
+            "--dir" => dir = path,
+            "--input" => input = Some(path),
+            "--output" => output = Some(path),
+            _ => return Err(format!("unknown deepseek-head option {flag}").into()),
+        }
+    }
+    check_output(output.as_deref())?;
+    let trace = File::open(input.ok_or("deepseek-head requires --input REPLAY.json")?)?;
+    let result = deepseek::predict_from_trace(&dir, BufReader::new(trace))?;
+    if let Some(output) = output {
+        save(&output, &result)?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "next_token": result.next_token,
+            "logit": result.logits[result.next_token],
+            "vocabulary_size": result.logits.len(),
+        })
+    );
+    Ok(())
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut dir = PathBuf::from(deepseek::DEFAULT_DIR);
     let mut output = None;
     let mut cache = None;
+    let mut dispatch_pause_ms = 0;
     let mut layers = deepseek::BLOCKS;
     let mut ids = deepseek::REPLAY.to_vec();
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "--help" | "-h") {
             println!(
-                "portable-moe deepseek-block [--layers 1..24] [--dir PATH] [--expert-cache-mib N] [--ids 0,19923,2058,3] [--output FILE.json]\n  Checks the first twenty-four DeepSeek-V4.1-Flash-1017 blocks by default. Run tools/fetch_deepseek_block.py for the weights.\n  The default input is BOS followed by Hello world! The fixture only covers this replay.\n  --output saves all four streams and attention values for the independent numerical check."
+                "portable-moe deepseek-block [--layers 1..40] [--dir PATH] [--expert-cache-mib N] [--dispatch-pause-ms N] [--ids 0,19923,2058,3] [--output FILE.json]\n  Checks the forty DeepSeek-V4.1-Flash-1017 text blocks by default. Run tools/fetch_deepseek_block.py for the weights.\n  The default input is BOS followed by Hello world! The fixture only covers this replay.\n  --dispatch-pause-ms waits after each GPU compute readback (0 by default). Block times include the wait.\n  --output saves all four streams and attention values for the independent numerical check."
             );
             return Ok(());
         }
@@ -26,23 +84,57 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             "--layers" => layers = value.parse()?,
             "--dir" => dir = PathBuf::from(value),
             "--expert-cache-mib" => cache = Some(value.parse()?),
+            "--dispatch-pause-ms" => {
+                dispatch_pause_ms = value.parse::<u16>().map_err(
+                    |_| "--dispatch-pause-ms expects a whole number from 0 through 65535",
+                )?;
+            }
             "--ids" => ids = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "--output" => output = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown deepseek-block option {flag}").into()),
         }
     }
-    let result = deepseek::run(&dir, &ids, cache, layers)?;
+    check_output(output.as_deref())?;
+    let result = deepseek::run_paced(&dir, &ids, cache, layers, dispatch_pause_ms)?;
     if let Some(output) = output {
-        let mut writer = BufWriter::new(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(output)?,
-        );
-        serde_json::to_writer(&mut writer, &result)?;
-        writer.flush()?;
+        save(&output, &result)?;
     }
     let reports: Vec<_> = result.iter().map(|r| &r.report).collect();
     println!("{}", serde_json::to_string_pretty(&reports)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_output_stops_a_repeat_before_inference() {
+        let error = run(["--output", "Cargo.toml", "--layers", "0"]
+            .map(String::from)
+            .into_iter())
+        .unwrap_err();
+        assert!(error.to_string().contains("output already exists"));
+    }
+
+    #[test]
+    fn validates_pause_before_opening_the_adapter() {
+        // --help terminates parsing before any device access.
+        let check = |value: &str| {
+            run(["--dispatch-pause-ms", value, "--help"]
+                .map(String::from)
+                .into_iter())
+        };
+        for valid in ["0", "10", "65535"] {
+            check(valid).unwrap();
+        }
+        for invalid in ["-1", "0.5", "65536", ""] {
+            assert!(
+                check(invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--dispatch-pause-ms")
+            );
+        }
+    }
 }

@@ -48,10 +48,28 @@ EXPERTS = (
     (10, 21, 23, 29, 61, 79, 91, 95, 105, 107, 161, 164, 170, 193, 214, 258, 266, 315, 320, 377, 378),
     (42, 80, 81, 113, 120, 121, 148, 163, 183, 189, 280, 288, 289, 296, 321, 330, 333, 345),
     (37, 54, 67, 98, 104, 145, 160, 165, 167, 182, 188, 189, 239, 251, 268, 274, 290, 378),
+    (12, 73, 77, 86, 100, 112, 123, 127, 158, 168, 171, 181, 197, 204, 212, 213, 215, 224, 245, 255, 271, 283, 339),
+    (0, 55, 82, 115, 119, 130, 131, 134, 158, 239, 244, 247, 276, 299, 303, 315, 326),
+    (39, 40, 78, 79, 82, 126, 157, 170, 179, 217, 249, 277, 286, 302, 324, 347, 349, 357, 361),
+    (16, 22, 39, 49, 54, 64, 87, 103, 136, 171, 174, 223, 249, 256, 279, 293, 305, 380),
+    (7, 11, 16, 19, 25, 46, 58, 107, 109, 115, 154, 183, 184, 188, 287, 345, 382, 383),
+    (31, 35, 45, 55, 66, 80, 91, 119, 133, 156, 190, 205, 227, 243, 257, 260, 300, 330, 379),
+    (13, 50, 63, 78, 90, 123, 125, 151, 165, 173, 204, 205, 221, 235, 259, 278, 305, 322, 327),
+    (4, 62, 75, 84, 86, 87, 111, 141, 162, 167, 173, 208, 217, 280, 285, 290, 295, 303, 325, 370, 383),
+    (5, 19, 34, 40, 45, 46, 50, 52, 101, 132, 149, 164, 183, 184, 249, 253, 258, 355, 361, 368),
+    (30, 48, 56, 66, 79, 84, 115, 119, 138, 161, 180, 199, 203, 223, 224, 236, 237, 254, 286, 307, 315, 325, 332, 371),
+    (7, 45, 61, 96, 112, 131, 148, 154, 166, 188, 230, 251, 256, 262, 291, 324, 325, 344, 351, 361),
+    (4, 6, 15, 17, 51, 54, 109, 133, 135, 159, 160, 169, 171, 199, 235, 259, 286, 305, 316, 333, 364),
+    (9, 22, 24, 41, 43, 94, 111, 114, 123, 126, 171, 186, 215, 221, 232, 249, 278, 336, 366, 370),
+    (42, 59, 64, 68, 94, 115, 119, 127, 131, 161, 230, 247, 252, 272, 290, 308, 313, 344, 355),
+    (0, 16, 35, 67, 79, 100, 119, 134, 154, 173, 182, 199, 220, 239, 283, 295, 299, 310, 316, 326, 344, 383),
+    (14, 27, 44, 58, 70, 94, 99, 106, 120, 130, 149, 155, 173, 174, 197, 215, 221, 268, 302, 322, 329, 343),
 )
 # Text layer -> (original table shard, row count), in prime allocation order.
 ENGRAM = {1: (47, 384006168), 14: (48, 384016682)}
 CHUNK = 8 << 20
+HEAD_FILE = "model-00043-of-00048.safetensors"
+HEAD_BYTES = 1_323_837_624
 
 
 def verify(path, name=None):
@@ -125,17 +143,31 @@ def write_slice(path, tensors, workers, layer):
         offset += size
     encoded = json.dumps(meta, separators=(",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
+    write_ranges(path, jobs, workers, offset, struct.pack("<Q", len(encoded)) + encoded)
+
+
+def fetch_head(directory, workers):
+    """Shard 43 contains just norm.weight and head.weight. Keep its original bytes."""
+    path = directory / HEAD_FILE
+    if path.exists():
+        verify(path)
+        return
+    jobs = [(i, 43, i, min(CHUNK, HEAD_BYTES - i)) for i in range(0, HEAD_BYTES, CHUNK)]
+    write_ranges(path, jobs, workers, HEAD_BYTES)
+
+
+def write_ranges(path, jobs, workers, size, prefix=b""):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
         temp = Path(file.name)
-        file.write(struct.pack("<Q", len(encoded)) + encoded)
-        file.truncate(8 + len(encoded) + offset)
+        file.write(prefix)
+        file.truncate(len(prefix) + size)
 
     def download(job):
         out, shard, pos, count = job
         data = read_range(shard, pos, count)
         with temp.open("r+b") as f:
-            f.seek(8 + len(encoded) + out)
+            f.seek(len(prefix) + out)
             f.write(data)
 
     try:
@@ -143,7 +175,7 @@ def write_slice(path, tensors, workers, layer):
             list(pool.map(download, jobs))
         verify(temp, path.name)
         os.replace(temp, path)
-        print(f"{path}  {offset:,} tensor bytes", flush=True)
+        print(f"{path}  {len(prefix) + size:,} bytes", flush=True)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -234,10 +266,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--workers", type=int, choices=range(1, 13), default=6)
-    parser.add_argument("--base-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--base-only", action="store_true")
+    mode.add_argument("--head-only", action="store_true",
+                      help="Download just the optional final RMS norm and vocabulary projection")
     parser.add_argument("--layers", type=int, choices=range(1, len(EXPERTS) + 1), default=len(EXPERTS))
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
+    if args.head_only:
+        fetch_head(args.dir, args.workers)
+        print("Verified DeepSeek output weights in", args.dir)
+        return
     for layer in range(args.layers):
         shard = 3 + layer
         output = args.dir / f"block-{layer}.safetensors"

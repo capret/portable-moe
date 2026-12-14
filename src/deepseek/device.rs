@@ -5,6 +5,7 @@ use crate::gpu::{
     buffer::{binding, try_storage},
 };
 use anyhow::{Result, ensure};
+use std::time::Duration;
 use wgpu::*;
 
 const MAX_VALUES: usize = 64 * 512;
@@ -12,6 +13,7 @@ const SINK_OFFSET: usize = super::WINDOW * 512 * 4;
 
 pub struct Device {
     pub gpu: &'static Gpu,
+    pub(super) dispatch_pause_ms: u16,
     layout: BindGroupLayout,
     projection: ComputePipeline,
     fixed: ComputePipeline,
@@ -76,6 +78,7 @@ impl Device {
         };
         Ok(Self {
             gpu,
+            dispatch_pause_ms: 0,
             layout,
             projection: pipeline("project"),
             fixed: pipeline("project_fixed"),
@@ -197,6 +200,11 @@ impl Device {
             values.iter().all(|v| v.is_finite()),
             "nonfinite result in DeepSeek block"
         );
+        // Wait only after the queue has finished and the staging buffer
+        // is unmapped. This spaces out submissions without busy-waiting.
+        if self.dispatch_pause_ms != 0 {
+            std::thread::sleep(Duration::from_millis(self.dispatch_pause_ms.into()));
+        }
         Ok(values)
     }
 

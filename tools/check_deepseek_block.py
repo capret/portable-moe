@@ -11,7 +11,7 @@ import struct
 import ml_dtypes as ml
 import numpy as np
 
-from fetch_deepseek_block import ENGRAM, TOKENS, REVISION, REPO, engram_rows
+from fetch_deepseek_block import ENGRAM, HEAD_FILE, TOKENS, REVISION, REPO, engram_rows
 
 # Accumulate long dot products in double precision to avoid dependency
 # on the host BLAS reduction order. Keep layer boundaries in model dtypes.
@@ -20,12 +20,12 @@ PAIRWISE_MIX = False
 WIDE_QK = False
 ORDERED = False
 TOLERANCE = 0.005
-LAYERS = 24
+LAYERS = 40
 CANDIDATE_SOURCE = 20
 
 
 def source_layer(layer):
-    """KV and top-k share a source up to (but excluding) the block 24 refresh."""
+    """Layer that projects compressed values and index keys."""
     if not 0 <= layer < LAYERS:
         raise ValueError(f"unsupported block {layer}")
     if layer < 2:
@@ -35,10 +35,17 @@ def source_layer(layer):
     return 2 + 6 * ((layer - 2) // 6)
 
 
-def read(path):
-    blob = path.read_bytes()
+def index_source(layer):
+    owner = source_layer(layer)
+    if owner == CANDIDATE_SOURCE:
+        return layer - (layer - CANDIDATE_SOURCE) % 4
+    return owner
+
+
+def read(path, *, mapped=False):
+    blob = np.memmap(path, mode="r", dtype=np.uint8) if mapped else path.read_bytes()
     size, = struct.unpack_from("<Q", blob)
-    header = json.loads(blob[8:8 + size])
+    header = json.loads(bytes(blob[8:8 + size]))
     types = {"F32": "<f4", "BF16": ml.bfloat16, "I8": np.uint8,
              "F8_E4M3": ml.float8_e4m3fn, "F8_E8M0": ml.float8_e8m0fnu}
     arrays = {}
@@ -128,6 +135,30 @@ def candidate_blocks(scores):
     return np.sort(ranked).tolist()
 
 
+def filter_candidates(scores, groups):
+    """Expand block IDs into a causal mask for one query."""
+    valid = np.isin(np.arange(len(scores)) // 8, groups)
+    if valid.sum() < min(512, len(scores)):
+        raise ValueError("not enough visible candidates")
+    return np.where(valid, scores, -np.inf)
+
+
+def score_index(t, x, query, key, ratio, candidates=None):
+    q = linear(t, "attn.indexer.wq_b", query).reshape(len(x), 32, 128)
+    q = fp4(rotate(q, 1, True), 32)
+    projection = t["attn.indexer.weights_proj.weight"].astype(ACCUM)
+    weights = bf(bf((x.astype(ACCUM) @ projection.T).astype(np.float32)) / 64)
+    contributions = bf(bf(np.maximum(q @ key.T, 0)) * weights[:, :, None])
+    scores = bf(contributions.sum(1))
+    visible = [row[:(i + 1) // ratio] for i, row in enumerate(scores)]
+    selected = []
+    for i, row in enumerate(visible):
+        ranked = row if candidates is None else filter_candidates(row, candidates[i])
+        ids = np.argsort(-ranked, kind="stable")[:512]
+        selected.append(np.sort(ids).tolist())
+    return {"indices": selected, "index_scores": visible}
+
+
 def compressed_kv(t, x, query, ratio):
     def dense(name, src):
         w = t["attn." + name + ".weight"].astype(ACCUM)
@@ -146,19 +177,11 @@ def compressed_kv(t, x, query, ratio):
     latent = rms(bf(pooled), t["attn.compressor.norm.weight"])
     key = rms(bf(dense("indexer.wk", latent)), t["attn.indexer.k_norm.weight"])
     key = fp4(rotate(key[:, None, :], 1, True, ratio)[:, 0], 32)
-    q = linear(t, "attn.indexer.wq_b", query).reshape(len(x), 32, 128)
-    q = fp4(rotate(q, 1, True), 32)
-    weights = bf(bf(dense("indexer.weights_proj", x)) / 64)
-    contributions = bf(bf(np.maximum(q @ key.T, 0)) * weights[:, :, None])
-    scores = bf(contributions.sum(1))
-    valid = np.arange(n) < ((np.arange(len(x))[:, None] + 1) // ratio)
-    ranks = np.argsort(-np.where(valid, scores, -np.inf), axis=1, kind="stable")
-    selected = [np.sort(row[:min((i + 1) // ratio, 512)]).tolist() for i, row in enumerate(ranks)]
-    compressed = fp4(rotate(latent[:, None, :], 1, True, ratio)[:, 0], 16)
-    visible = [row[ok] for row, ok in zip(scores, valid)]
-    details = {"compressed": compressed, "indices": selected, "index_scores": visible}
+    details = score_index(t, x, query, key, ratio)
+    details["compressed"] = fp4(rotate(latent[:, None, :], 1, True, ratio)[:, 0], 16)
     if ratio == 1:
-        details["candidate_blocks"] = [candidate_blocks(row) for row in visible]
+        details["index_keys"] = key
+        details["candidate_blocks"] = [candidate_blocks(row) for row in details["index_scores"]]
     return details
 
 
@@ -187,7 +210,7 @@ def attention(t, x, layer, shared):
     ratio = 1 if source == CANDIDATE_SOURCE else 2
     if ("attn.compressor.wkv.weight" in t) != (layer == source):
         raise ValueError(f"unexpected compressor ownership at block {layer}")
-    if ("attn.indexer.wq_b.weight" in t) != (layer == source):
+    if ("attn.indexer.wq_b.weight" in t) != (layer == index_source(layer)):
         raise ValueError(f"unexpected indexer ownership at block {layer}")
     qr = rms(linear(t, "attn.wq_a", x), t["attn.q_norm.weight"])
     q = rotate(linear(t, "attn.wq_b", qr).reshape(len(x), 64, 512), 1, compressed)
@@ -197,11 +220,14 @@ def attention(t, x, layer, shared):
     details = {}
     if layer == source:
         details = compressed_kv(t, x, qr, ratio)
-        shared = (details["compressed"], details["indices"])
+        shared = {k: v for k, v in details.items() if k != "index_scores"}
     if compressed:
         if shared is None:
             raise ValueError(f"missing block {source} attention state")
-        extra, indices = shared
+        if layer != source and layer == index_source(layer):
+            details = score_index(t, x, qr, shared["index_keys"], ratio, shared["candidate_blocks"])
+            shared = {**shared, "indices": details["indices"]}
+        extra, indices = shared["compressed"], shared["indices"]
         kv = np.concatenate((kv, extra))
         mask = np.concatenate((mask, selected_mask(indices, len(extra), ratio)), axis=1)
     # model.py passes head_dim**-0.5 to sparse_attn. kernel.py multiplies
@@ -386,7 +412,13 @@ def replay_input(actual, layer):
     source = source_layer(layer)
     if source is not None and layer != source:
         src = actual[source]
-        result["shared"] = (np.asarray(src["compressed"], dtype=np.float32), src["indices"])
+        positions = actual[index_source(layer - 1)]["indices"]
+        history = {"compressed": np.asarray(src["compressed"], dtype=np.float32),
+                   "indices": positions}
+        if source == CANDIDATE_SOURCE:
+            history["index_keys"] = np.asarray(src["index_keys"], dtype=np.float32)
+            history["candidate_blocks"] = src["candidate_blocks"]
+        result["shared"] = history
     return result
 
 
@@ -396,7 +428,7 @@ def check_shared_reports(actual):
             raise ValueError("checkpoint or layer mismatch")
         np.testing.assert_array_equal(result["tokens"], TOKENS)
         source = source_layer(layer)
-        if ("candidate_blocks" in result) != (layer == CANDIDATE_SOURCE):
+        if any((k in result) != (layer == CANDIDATE_SOURCE) for k in ("candidate_blocks", "index_keys")):
             raise ValueError(f"unexpected candidate ownership at block {layer}")
         if source is None:
             if "shared_attention" in result:
@@ -405,12 +437,16 @@ def check_shared_reports(actual):
         ratio = 1 if source == CANDIDATE_SOURCE else 2
         rows = len(TOKENS) // ratio
         entries = sum(min(i // ratio, 512) for i in range(1, len(TOKENS) + 1))
-        expected = {"source_layer": source, "kv_rows": rows, "index_entries": entries,
+        # Every token of the four-token replay fits inside top-k, so a
+        # refresh reuses every position list already resident on the GPU.
+        expected = {"source_layer": source, "index_source_layer": index_source(layer),
+                    "kv_rows": rows, "index_entries": entries,
                     "uploaded_bytes": rows * 288 + entries * 4 if layer == source else 0}
         if result.get("shared_attention") != expected:
             raise ValueError(f"invalid shared attention report at block {layer}")
         for field in ("compressed", "indices", "index_scores"):
-            if (field in result) != (layer == source):
+            owner = source if field == "compressed" else index_source(layer)
+            if (field in result) != (layer == owner):
                 raise ValueError(f"unexpected {field} ownership at block {layer}")
 
 
@@ -450,10 +486,9 @@ def diagnose(directory, actual, layer, previous):
     t = read(directory / f"block-{layer}.safetensors")
     target = np.asarray(actual[layer]["attention"], dtype=np.float32)
     if "shared" in isolated:
-        rows, ids = isolated["shared"]
-        cpu_rows, cpu_ids = previous["shared"]
-        print("Shared KV values changed", np.count_nonzero(cpu_rows != rows),
-              "same index lists", cpu_ids == ids)
+        gpu, cpu = isolated["shared"], previous["shared"]
+        print("Shared KV values changed", np.count_nonzero(cpu["compressed"] != gpu["compressed"]),
+              "same index lists", cpu["indices"] == gpu["indices"])
     probes = list(drift_inputs(previous, isolated))
     control = route_control(directory, actual, layer, previous)
     if control is not None:
@@ -477,12 +512,42 @@ def relative_l2(got, expected):
     return np.linalg.norm(expected - got, axis=1) / np.maximum(divisor, 1e-20)
 
 
+def head_logits(t, state):
+    """Collapse the last position once, then stream the vocabulary in small batches."""
+    final = state["streams"][-1].reshape(4, -1)
+    x = bf((final * state["next_pre"][-1, :, None]).sum(0))
+    x = rms(x, t["norm.weight"]).astype(ACCUM)
+    matrix = t["head.weight"]
+    logits = np.empty(len(matrix), dtype=np.float32)
+    for start in range(0, len(matrix), 256):
+        logits[start:start+256] = matrix[start:start+256].astype(ACCUM) @ x
+    return logits
+
+
+def compare_head(actual, expected, *, exact):
+    if (actual["revision"] != REVISION or actual["model"] != REPO
+            or actual["tokens"] != list(TOKENS)):
+        raise ValueError("head checkpoint or input mismatch")
+    got = np.asarray(actual["logits"], dtype=np.float32)
+    if got.shape != expected.shape or not np.isfinite(got).all() or not np.isfinite(expected).all():
+        raise ValueError("invalid vocabulary scores")
+    winner = int(expected.argmax())
+    if actual["next_token"] != winner or got.argmax() != winner:
+        raise ValueError("greedy token mismatch")
+    error = relative_l2(got[None], expected[None])[0]
+    changed = np.count_nonzero(got != expected)
+    print("Next token", winner, "logits", len(got), "unequal FP32 values", changed, "relative L2", error)
+    if not np.isfinite(error) or error > TOLERANCE or (exact and changed):
+        raise ValueError("vocabulary score mismatch")
+
+
 def main():
     global ACCUM, PAIRWISE_MIX, WIDE_QK, ORDERED
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=Path("artifacts/deepseek41"))
     parser.add_argument("--routes-only", action="store_true")
     parser.add_argument("--output", type=Path, help="JSON from deepseek-block --output")
+    parser.add_argument("--head", type=Path, help="also check JSON from deepseek-head --output")
     parser.add_argument("--layers", type=int, choices=range(1, LAYERS + 1), default=LAYERS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pairwise-fp32", action="store_true", help="use FP32 with pairwise mHC reduction")
@@ -510,6 +575,8 @@ def main():
         print("Attention QK reduction in FP64")
     if args.exact and not args.output:
         parser.error("--exact requires --output")
+    if args.head and (not args.output or args.routes_only or args.layers != LAYERS):
+        parser.error("--head needs a complete block replay with --output")
     if args.diagnose and (not args.output or args.isolate or args.routes_only):
         parser.error("--diagnose requires a chained comparison with --output")
     if args.compare_references:
@@ -547,6 +614,11 @@ def main():
                 if args.diagnose:
                     diagnose(args.dir, actual, layer, previous)
                 raise
+    if args.head:
+        tensors = read(args.dir / HEAD_FILE, mapped=True)
+        if tensors["head.weight"].shape != (129280, 5120) or tensors["norm.weight"].shape != (5120,):
+            raise ValueError("invalid DeepSeek head shape")
+        compare_head(json.loads(args.head.read_text()), head_logits(tensors, ref), exact=args.exact)
 
 
 def compare(actual, ref, *, exact=False):
@@ -558,7 +630,8 @@ def compare(actual, ref, *, exact=False):
     if "indices" in ref:
         if actual["indices"] != ref["indices"]:
             raise ValueError("selected compressed positions differ")
-        fields.extend(["compressed", "index_scores"])
+        fields.append("index_scores")
+        fields.extend(k for k in ("compressed", "index_keys") if k in ref)
         if "candidate_blocks" in ref and actual["candidate_blocks"] != ref["candidate_blocks"]:
             raise ValueError("candidate blocks differ")
     for name in fields:

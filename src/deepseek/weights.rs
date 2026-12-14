@@ -22,7 +22,7 @@ pub struct Source {
     embed: Option<Mmap>,
 }
 
-fn open(path: &Path) -> Result<Mmap> {
+pub(super) fn open(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     // SAFETY: read-only model files must remain immutable during inference.
     Ok(unsafe { Mmap::map(&file)? })
@@ -95,7 +95,7 @@ impl Source {
     }
 }
 
-fn bf16_values(bytes: &[u8]) -> Vec<f32> {
+pub(super) fn bf16_values(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(2)
         .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())

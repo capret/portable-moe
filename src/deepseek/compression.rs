@@ -8,7 +8,7 @@ use super::{
     weights::Weights,
 };
 use crate::gpu::buffer::try_storage;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use safetensors::Dtype;
 use serde::Serialize;
 
@@ -88,6 +88,11 @@ fn quantize_index(values: &mut [f32]) {
 
 fn top_positions(scores: &[f32], limit: usize) -> Vec<u32> {
     let mut ids: Vec<_> = (0..scores.len() as u32).collect();
+    rank(scores, &mut ids, limit);
+    ids
+}
+
+fn rank(scores: &[f32], ids: &mut Vec<u32>, limit: usize) {
     if ids.len() > limit {
         ids.select_nth_unstable_by(limit, |&a, &b| {
             scores[b as usize]
@@ -97,7 +102,30 @@ fn top_positions(scores: &[f32], limit: usize) -> Vec<u32> {
         ids.truncate(limit);
         ids.sort_unstable();
     }
-    ids
+}
+
+// Re-rank individual positions only within the source's retained groups.
+// IDs remain relative to the KV buffer even when some groups were dropped.
+fn select_candidates(scores: &[f32], groups: &[u32]) -> Result<Vec<u32>> {
+    let count = scores.len().div_ceil(CANDIDATE_SIZE);
+    ensure!(
+        groups.len() == count.min(CANDIDATE_LIMIT)
+            && groups.windows(2).all(|w| w[0] < w[1])
+            && groups
+                .last()
+                .is_some_and(|&last| last as usize + 1 == count),
+        "invalid candidate groups"
+    );
+    if groups.len() == count {
+        return Ok(select(scores));
+    }
+    let mut ids = Vec::with_capacity(groups.len() * CANDIDATE_SIZE);
+    for &group in groups {
+        let start = group as usize * CANDIDATE_SIZE;
+        ids.extend((start..(start + CANDIDATE_SIZE).min(scores.len())).map(|i| i as u32));
+    }
+    rank(scores, &mut ids, TOPK);
+    Ok(ids)
 }
 
 fn select(scores: &[f32]) -> Vec<u32> {
@@ -121,8 +149,8 @@ fn candidate_blocks(scores: &[f32]) -> Vec<u32> {
 #[derive(Default, Serialize, PartialEq, Debug)]
 pub struct Trace {
     pub compressed: Vec<Vec<f32>>,
-    pub indices: Vec<Vec<u32>>,
-    pub index_scores: Vec<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_keys: Option<Vec<Vec<f32>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_blocks: Option<Vec<Vec<u32>>>,
 }
@@ -146,14 +174,77 @@ impl PairInput {
     }
 }
 
+#[derive(Default, Serialize, PartialEq, Debug)]
+pub struct IndexTrace {
+    pub indices: Vec<Vec<u32>>,
+    pub index_scores: Vec<Vec<f32>>,
+}
+
+pub struct Indexer {
+    query: Matrix,
+    weights: Matrix,
+    pub trace: IndexTrace,
+}
+
+impl Indexer {
+    pub fn load(dev: &Device, w: &Weights<'_>) -> Result<Self> {
+        Ok(Self {
+            query: w.packed(dev, "attn.indexer.wq_b", [32 * INDEX_HEAD, 1280], false)?,
+            weights: w.unscaled(
+                dev,
+                "attn.indexer.weights_proj.weight",
+                [32, WIDTH],
+                Dtype::BF16,
+            )?,
+            trace: IndexTrace::default(),
+        })
+    }
+
+    fn scores(
+        &self,
+        dev: &Device,
+        rope: &Rotary,
+        x: &[f32],
+        qr: &[f32],
+        keys: &wgpu::Buffer,
+        count: usize,
+    ) -> Result<Vec<f32>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut q = project(dev, &self.query, qr)?;
+        rope.rotate::<INDEX_HEAD>(&mut q, self.trace.indices.len(), false);
+        quantize_index(&mut q);
+        q.extend(project(dev, &self.weights, x)?.into_iter().map(|v| v / 64.));
+        dev.index_scores(&q, keys, count)
+    }
+
+    pub fn refresh(
+        &mut self,
+        dev: &Device,
+        cache: &mut shared::Cache,
+        rope: &Rotary,
+        x: &[f32],
+        qr: &[f32],
+    ) -> Result<()> {
+        let pos = self.trace.indices.len();
+        let (keys, groups) = cache.refresh_inputs(pos)?;
+        let scores = self.scores(dev, rope, x, qr, keys, pos + 1)?;
+        let ids = select_candidates(&scores, groups)?;
+        cache.publish(dev, pos, None, &ids)?;
+        self.trace.index_scores.push(scores);
+        self.trace.indices.push(ids);
+        Ok(())
+    }
+}
+
 pub struct Compressor {
     values: Matrix,
     gate: Option<Matrix>,
     norm: Vec<f32>,
-    query: Matrix,
+    pub indexer: Indexer,
     key: Matrix,
     key_norm: Vec<f32>,
-    weights: Matrix,
     keys: wgpu::Buffer,
     pending: Option<PairInput>,
     pub trace: Trace,
@@ -169,10 +260,9 @@ impl Compressor {
                 .then(|| dense("attn.compressor.wgate.weight", [HEAD, WIDTH]))
                 .transpose()?,
             norm: w.norm("attn.compressor.norm.weight", HEAD)?,
-            query: w.packed(dev, "attn.indexer.wq_b", [32 * INDEX_HEAD, 1280], false)?,
+            indexer: Indexer::load(dev, w)?,
             key: dense("attn.indexer.wk.weight", [INDEX_HEAD, HEAD])?,
             key_norm: w.norm("attn.indexer.k_norm.weight", INDEX_HEAD)?,
-            weights: dense("attn.indexer.weights_proj.weight", [32, WIDTH])?,
             keys: try_storage(
                 &dev.gpu.raw_device,
                 "DeepSeek index keys",
@@ -181,9 +271,19 @@ impl Compressor {
             pending: None,
             trace: Trace {
                 candidate_blocks: (w.layer == shared::CANDIDATE_SOURCE).then(Vec::new),
-                ..Trace::default()
+                index_keys: (w.layer == shared::CANDIDATE_SOURCE).then(Vec::new),
+                compressed: Vec::new(),
             },
         })
+    }
+
+    pub fn finish(self, cache: &mut shared::Cache) -> Result<(Trace, IndexTrace)> {
+        if let Some(candidates) = &self.trace.candidate_blocks {
+            // Transfer ownership of the existing GPU buffer. The host
+            // trace of keys is only for independent numerical validation.
+            cache.retain_index(self.keys, candidates)?;
+        }
+        Ok((self.trace, self.indexer.trace))
     }
 
     pub fn step(
@@ -194,7 +294,7 @@ impl Compressor {
         x: &[f32],
         qr: &[f32],
     ) -> Result<()> {
-        let pos = self.trace.indices.len();
+        let pos = self.indexer.trace.indices.len();
         let completed = if let Some(gate) = &self.gate {
             let current = PairInput {
                 values: dev.project(&self.values, x)?,
@@ -221,6 +321,9 @@ impl Compressor {
                 (id * INDEX_HEAD * 4) as u64,
                 bytemuck::cast_slice(&key),
             );
+            if let Some(keys) = &mut self.trace.index_keys {
+                keys.push(key);
+            }
             rope.rotate::<HEAD>(&mut latent, first_pos, false);
             let packed = pack_latent(&mut latent);
             self.trace.compressed.push(latent);
@@ -229,15 +332,7 @@ impl Compressor {
             None
         };
         let count = self.trace.compressed.len();
-        let scores = if count > 0 {
-            let mut q = project(dev, &self.query, qr)?;
-            rope.rotate::<INDEX_HEAD>(&mut q, pos, false);
-            quantize_index(&mut q);
-            q.extend(project(dev, &self.weights, x)?.into_iter().map(|v| v / 64.));
-            dev.index_scores(&q, &self.keys, count)?
-        } else {
-            vec![]
-        };
+        let scores = self.indexer.scores(dev, rope, x, qr, &self.keys, count)?;
         // Only later indexers are filtered by the candidates. This
         // source chooses its own top positions from the full prefix.
         if let Some(candidates) = &mut self.trace.candidate_blocks {
@@ -245,8 +340,8 @@ impl Compressor {
         }
         let ids = select(&scores);
         cache.publish(dev, pos, packed.as_ref(), &ids)?;
-        self.trace.index_scores.push(scores);
-        self.trace.indices.push(ids);
+        self.indexer.trace.index_scores.push(scores);
+        self.indexer.trace.indices.push(ids);
         Ok(())
     }
 }
@@ -380,6 +475,12 @@ mod tests {
         // A high last element puts the first block above the second by
         // maximum but below it by mean. The newest partial block scores zero.
         keys[7 * INDEX_HEAD] = 4.;
+        // A new query prefers the excluded group. The newest partial
+        // group should win once we restrict the selection to candidates.
+        for i in 8..16 {
+            keys[i * INDEX_HEAD + 1] = 6.;
+        }
+        keys[(n - 1) * INDEX_HEAD + 1] = 5.;
         let mut q = vec![0.; 32 * INDEX_HEAD + 32];
         q[0] = 1.;
         q[32 * INDEX_HEAD] = 1.;
@@ -394,6 +495,46 @@ mod tests {
         assert_eq!(direct.len(), TOPK);
         assert_eq!(direct[0], 7);
         assert!(!direct.contains(&(n as u32 - 1)));
+        q[0] = 0.;
+        q[1] = 1.;
+        let refreshed = dev.index_scores(&q, &k, n)?;
+        assert!(select(&refreshed).contains(&8));
+        let picked = select_candidates(&refreshed, &candidates)?;
+        assert_eq!(picked.len(), TOPK);
+        assert!(picked.iter().all(|id| !(8..16).contains(id)));
+        assert_eq!(picked.last(), Some(&(n as u32 - 1)));
+        assert!(select_candidates(&refreshed, &candidates[..2047]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan"]
+    fn deepseek_attention_sink_bf16_tie() -> Result<()> {
+        // Two scores from block 28 put the normalized value exactly halfway
+        // between BF16 neighbors. One extra ulp on the sink breaks the tie.
+        let dev = Device::new()?;
+        let kv = dev.local_window(&[-0.13951997; 64])?;
+        let mut rows = vec![0f32; 2 * HEAD];
+        rows[..3].fill(1.);
+        rows[HEAD + 3..HEAD + 6].fill(1.);
+        rows[6] = 0.25;
+        rows[HEAD + 6] = -1.125;
+        dev.gpu
+            .queue
+            .write_buffer(&kv, 0, bytemuck::cast_slice(&rows));
+        let mut queries = vec![0.; 64 * HEAD];
+        for row in queries.chunks_exact_mut(HEAD) {
+            row[..6].copy_from_slice(&[
+                50.5,
+                157. / 16384.,
+                -3. / 131072.,
+                -9.9375,
+                185. / 8192.,
+                3. / 262144.,
+            ]);
+        }
+        let out = dev.attend(&queries, &kv, 2, None)?;
+        assert!(out.chunks_exact(HEAD).all(|row| row[6] == 0.1484375));
         Ok(())
     }
 
@@ -455,6 +596,57 @@ mod tests {
             }
             assert_eq!(cache.report(snapshot)?.uploaded_bytes, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Vulkan"]
+    fn deepseek_refresh_replaces_only_sparse_indices() -> Result<()> {
+        let dev = Device::new()?;
+        let n = TOPK + 1;
+        let mut cache = shared::Cache::new(&dev, n, shared::CANDIDATE_SOURCE)?;
+        let ids: Vec<u32> = (0..n as u32).collect();
+        let first = pack_latent(&mut [6.; HEAD]);
+        let rest = pack_latent(&mut [0.; HEAD]);
+        let mut candidates = Vec::new();
+        for pos in 0..n {
+            let row = if pos == 0 { &first } else { &rest };
+            cache.publish(&dev, pos, Some(row), &ids[..TOPK.min(pos + 1)])?;
+            candidates.push(candidate_blocks(&vec![0.; pos + 1]));
+        }
+        let keys = dev.upload(
+            "retained keys",
+            bytemuck::cast_slice(&vec![1f32; n * INDEX_HEAD]),
+        )?;
+        let original = cache.selection(TOPK)?.buffer.clone();
+        let q = vec![0.; 64 * HEAD];
+        let kv = dev.local_window(&[0.; 64])?;
+        let before = dev.attend(&q, &kv, 1, Some(cache.selection(TOPK)?))?;
+        assert!(before.iter().all(|v| *v > 0.));
+        assert!(cache.begin_refresh(24, n).is_err());
+        cache.retain_index(keys.clone(), &candidates)?;
+        assert!(cache.begin_refresh(25, n).is_err());
+        assert!(cache.begin_refresh(24, n - 1).is_err());
+        cache.begin_refresh(24, n)?;
+        assert!(cache.selection(0).is_err());
+        assert!(cache.publish(&dev, 0, Some(&first), &[0]).is_err());
+        assert!(cache.begin_refresh(28, n).is_err());
+        for (pos, expected) in candidates.iter().enumerate() {
+            let (buffer, groups) = cache.refresh_inputs(pos)?;
+            assert_eq!(buffer, &keys);
+            assert_eq!(groups, expected);
+            // Only position 512 can change. Every earlier query fits.
+            let end = pos + 1;
+            cache.publish(&dev, pos, None, &ids[end.saturating_sub(TOPK)..end])?;
+        }
+        assert!(cache.for_consumer(20, n).is_err());
+        let updated = cache.for_consumer(24, n)?;
+        assert_eq!(updated.selection(TOPK)?.buffer, &original);
+        assert_eq!(updated.report(0)?.uploaded_bytes, TOPK * 4);
+        let after = dev.attend(&q, &kv, 1, Some(updated.selection(TOPK)?))?;
+        assert!(after.iter().all(|v| *v == 0.));
+        let early = dev.attend(&q, &kv, 1, Some(updated.selection(0)?))?;
+        assert!(early.iter().all(|v| *v == 2.));
         Ok(())
     }
 

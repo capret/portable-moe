@@ -244,6 +244,50 @@ fn score_qk(base:u32, row:u32) -> f32 {
     return fixed_float(sum, i32(peak) - 174);
 }
 
+// Limit the exponential's range reduction error before the final BF16
+// rounding. Native exp may first round x * log2(e), losing several ulps.
+// Split 2^(i/16) into the nearest FP32 value and its small residual.
+const EXP_TABLE = array<vec2f,16>(
+    vec2f(1.0000000000e+0, 0.0000000000e+0),
+    vec2f(1.0442737341e+0, 4.8334701575e-8),
+    vec2f(1.0905077457e+0, -1.3077539940e-8),
+    vec2f(1.1387885809e+0, 5.3862223126e-8),
+    vec2f(1.1892070770e+0, 3.7976352729e-8),
+    vec2f(1.2418577671e+0, 4.4968381019e-8),
+    vec2f(1.2968395948e+0, -4.0189995332e-8),
+    vec2f(1.3542555571e+0, -1.0123349270e-8),
+    vec2f(1.4142135382e+0, 2.4203234972e-8),
+    vec2f(1.4768261909e+0, -4.5008988536e-8),
+    vec2f(1.5422108173e+0, 8.0709048333e-9),
+    vec2f(1.6104903221e+0, 9.8362171741e-9),
+    vec2f(1.6817928553e+0, -2.4755326677e-8),
+    vec2f(1.7562521696e+0, -9.2357703707e-9),
+    vec2f(1.8340080976e+0, -1.1239277953e-8),
+    vec2f(1.9152065516e+0, 9.8453281083e-9)
+);
+
+fn attention_exp(x:f32) -> f32 {
+    // Include the initial empty tile and extreme sink differences.
+    if (x < -87. || x > 88.) { return exp(x); }
+    let n = round(x * 23.0831206542);
+    // ln(2)/16 split so n times the high part is exact. The remainder
+    // lies within +/- ln(2)/32, small enough for a degree-five series.
+    // Reconstruct the sign to discourage folding the split constants
+    // into a single rounded multiply on relaxed-math backends.
+    let hi = x - n * 0.0433197021484375;
+    let r = select(abs(hi), -abs(hi), hi < 0.) - n * 1.996636559080e-6;
+    let p = 0.5 + r * (1./6. + r * (1./24. + r * (1./120.)));
+    let t = EXP_TABLE[u32(i32(n) & 15)];
+    // Add the small correction in ulps to prevent reassociation from
+    // dropping the table residual. Only the first entry can cross 1.0.
+    let scale = select(8388608., 16777216., t.x == 1. && r < 0.);
+    let bits = bitcast<i32>(t.x);
+    let fraction = scale * (t.y + t.x * (r + r*r*p));
+    let parity = bits & 1;
+    let change = i32(round(fraction + f32(parity))) - parity;
+    return ldexp(bitcast<f32>(bits + change), i32(n) >> 4u);
+}
+
 // Online softmax over 64-row tiles. Keep the running denominator in
 // FP32, rounding only the value-product numerators to BF16. The sink
 // joins the denominator once, after all local and compressed rows.
@@ -268,10 +312,10 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
             workgroupBarrier();
         }
         let next = max(peak,partial[0]);
-        let rescale = exp(peak-next);
+        let rescale = attention_exp(peak-next);
         peak = next;
         workgroupBarrier();
-        let w = select(0.,exp(score-peak),lane<n);
+        let w = select(0.,attention_exp(score-peak),lane<n);
         if (lane<64u) { probs[lane]=bf(w); }
         partial[lane] = w;
         workgroupBarrier();
@@ -286,7 +330,7 @@ fn window(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
     }
-    denom += exp(bitcast<f32>(weights[SINK_BASE+group.x])-peak);
+    denom += attention_exp(bitcast<f32>(weights[SINK_BASE+group.x])-peak);
     for (var k=0u; k<4u; k++) {
         out[base+lane*4u+k] = bf(values[k]/denom);
     }

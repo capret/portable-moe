@@ -8,9 +8,26 @@ import fetch_deepseek_block as fetch
 
 
 class DeepSeekFixtureTests(unittest.TestCase):
+    def test_head_download_preserves_shard_and_reuses_verified_file(self):
+        payload = b"original shard"
+        with TemporaryDirectory() as directory, patch.object(fetch, "CHUNK", 4), \
+                patch.object(fetch, "HEAD_BYTES", len(payload)), \
+                patch.object(fetch, "verify") as verify, patch.object(fetch, "read_range") as read:
+            root = Path(directory)
+            read.side_effect = lambda shard, start, size: payload[start:start+size]
+            fetch.fetch_head(root, 1)
+            self.assertEqual((root / fetch.HEAD_FILE).read_bytes(), payload)
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [(43, 0, 4), (43, 4, 4), (43, 8, 4), (43, 12, 2)])
+            verify.assert_called_once()
+            read.reset_mock()
+            fetch.fetch_head(root, 1)
+            read.assert_not_called()
+            verify.assert_called_with(root / fetch.HEAD_FILE)
+
     def test_manifest_covers_each_routed_expert_and_table(self):
-        names = {"engram-1.safetensors", "engram-14.safetensors", "engram-map.bin"}
-        self.assertEqual(len(fetch.EXPERTS), 24)
+        names = {"engram-1.safetensors", "engram-14.safetensors", "engram-map.bin", fetch.HEAD_FILE}
+        self.assertEqual(len(fetch.EXPERTS), 40)
         for layer, experts in enumerate(fetch.EXPERTS):
             names.add(f"block-{layer}.safetensors")
             self.assertEqual(list(experts), sorted(set(experts)))

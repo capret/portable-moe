@@ -1,14 +1,16 @@
 //! DeepSeek-V4.1-Flash-1017 checkpoint-backed validation of the local
-//! layers, three paired KV groups and the first ratio-one group.
+//! layers, shared compressed KV and independent index refreshes.
 mod compression;
 mod device;
 mod engram;
+mod head;
 mod math;
 mod shared;
 mod weights;
 
 use anyhow::{Context, Result, ensure};
 use device::{Device, Matrix};
+pub use head::{Prediction, predict_from_trace};
 use math::{Mixing, Rotary, bf, collapse, norm, project, quantize};
 use safetensors::Dtype;
 use serde::Serialize;
@@ -20,15 +22,16 @@ const WINDOW: usize = 128;
 // Include the first query with more completed pairs than the indexer
 // can select. The replay keeps full intermediate tensors for comparison.
 const MAX_REPLAY: usize = 2 * (compression::TOPK + 1);
-pub const BLOCKS: usize = 24;
+pub const BLOCKS: usize = 40;
 pub const DEFAULT_DIR: &str = "artifacts/deepseek41";
 pub const REPLAY: [u32; 4] = [0, 19923, 2058, 3];
 
-// Only the source can publish positions. The compressor and its index
-// keys are dropped before entering the first read-only consumer.
+// The KV source projects rows and keys. A later indexer only updates
+// the selected positions. Other layers receive read-only access.
 enum History<'a> {
     Local,
     Source(&'a mut shared::Cache, Box<compression::Compressor>),
+    Refresh(&'a mut shared::Cache, Box<compression::Indexer>),
     Consumer(&'a shared::Cache),
 }
 
@@ -53,8 +56,13 @@ impl<'a> Attention<'a> {
         tokens: usize,
         group: &'a mut Option<shared::Cache>,
     ) -> Result<Self> {
-        let history = match shared::source_for(w.layer)? {
+        let history = match shared::index_for(w.layer)? {
             None => History::Local,
+            Some(index) if index == w.layer && index > shared::CANDIDATE_SOURCE => {
+                let cache = group.as_mut().context("missing candidate source")?;
+                cache.begin_refresh(index, tokens)?;
+                History::Refresh(cache, Box::new(compression::Indexer::load(dev, w)?))
+            }
             Some(source) if source == w.layer => {
                 let cache = match group {
                     Some(cache) => {
@@ -92,7 +100,8 @@ impl<'a> Attention<'a> {
 
     fn step(&mut self, dev: &Device, embedding: &[f32], pos: usize) -> Result<Vec<f32>> {
         let mut x = norm(embedding, &self.input_norm);
-        let unquantized = matches!(self.history, History::Source(..)).then(|| x.clone());
+        let unquantized =
+            matches!(self.history, History::Source(..) | History::Refresh(..)).then(|| x.clone());
         quantize(&mut x);
         let mut latent = norm(&project(dev, &self.query_a, &x)?, &self.query_norm);
         quantize(&mut latent);
@@ -110,6 +119,16 @@ impl<'a> Attention<'a> {
             History::Local => None,
             History::Source(cache, c) => {
                 c.step(
+                    dev,
+                    cache,
+                    &self.rope,
+                    unquantized.as_deref().unwrap(),
+                    &latent,
+                )?;
+                Some(cache.selection(pos)?)
+            }
+            History::Refresh(cache, index) => {
+                index.refresh(
                     dev,
                     cache,
                     &self.rope,
@@ -225,6 +244,7 @@ pub struct Report {
     pub cache: CacheStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_attention: Option<shared::Report>,
+    pub dispatch_pause_ms: u16,
     pub elapsed_ms: f64,
 }
 
@@ -238,9 +258,11 @@ pub struct Output {
     pub streams: Vec<Vec<f32>>,
     #[serde(flatten)]
     pub compression: Option<compression::Trace>,
+    #[serde(flatten)]
+    pub index: Option<compression::IndexTrace>,
 }
 
-/// Run through the first group sharing ratio-one KV and selections. All source files
+/// Run a prefix of the text backbone. All source files
 /// must stay immutable until this returns. One layer's weights reside on
 /// the GPU at a time. The shared cache belongs to this invocation only.
 pub fn run(
@@ -248,6 +270,19 @@ pub fn run(
     tokens: &[u32],
     cap_mib: Option<u32>,
     layers: usize,
+) -> Result<Vec<Output>> {
+    run_paced(root, tokens, cap_mib, layers, 0)
+}
+
+/// Run the same check with an optional idle interval after each compute
+/// readback. The reported block time includes the pauses. Individual
+/// dispatches and transfer sizes are unchanged.
+pub fn run_paced(
+    root: &Path,
+    tokens: &[u32],
+    cap_mib: Option<u32>,
+    layers: usize,
+    dispatch_pause_ms: u16,
 ) -> Result<Vec<Output>> {
     ensure!(
         (1..=BLOCKS).contains(&layers),
@@ -257,7 +292,8 @@ pub fn run(
         !tokens.is_empty() && tokens.len() <= MAX_REPLAY && tokens.iter().all(|&id| id < 129280),
         "expected 1..={MAX_REPLAY} token IDs below 129280 for a block check"
     );
-    let dev = Device::new()?;
+    let mut dev = Device::new()?;
+    dev.dispatch_pause_ms = dispatch_pause_ms;
     let mut outputs = Vec::with_capacity(layers);
     let mut group = None;
     for layer in 0..layers {
@@ -297,7 +333,7 @@ fn run_block(
     let mut attn = Attention::load(dev, &w, tokens.len(), group)?;
     let uploaded_before = match &attn.history {
         History::Local => 0,
-        History::Source(cache, _) => cache.uploaded_bytes(),
+        History::Source(cache, _) | History::Refresh(cache, _) => cache.uploaded_bytes(),
         History::Consumer(cache) => cache.uploaded_bytes(),
     };
     let ffn_norm = w.norm("ffn_norm.weight", WIDTH)?;
@@ -368,10 +404,18 @@ fn run_block(
         streams.push(final_streams);
         next_pre.push(f.pre);
     }
-    let (shared_attention, compression) = match attn.history {
-        History::Local => (None, None),
-        History::Source(cache, c) => (Some(cache.report(uploaded_before)?), Some(c.trace)),
-        History::Consumer(cache) => (Some(cache.report(uploaded_before)?), None),
+    let (shared_attention, compression, index) = match attn.history {
+        History::Local => (None, None, None),
+        History::Source(cache, c) => {
+            let (kv, index) = c.finish(cache)?;
+            (Some(cache.report(uploaded_before)?), Some(kv), Some(index))
+        }
+        History::Refresh(cache, index) => (
+            Some(cache.report(uploaded_before)?),
+            None,
+            Some(index.trace),
+        ),
+        History::Consumer(cache) => (Some(cache.report(uploaded_before)?), None, None),
     };
     let report = Report {
         shared_attention,
@@ -383,11 +427,13 @@ fn run_block(
         experts,
         weights,
         cache: cache.stats,
+        dispatch_pause_ms: dev.dispatch_pause_ms,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.,
     };
     Ok(Output {
         report,
         compression,
+        index,
         attention,
         next_pre,
         streams,
@@ -442,23 +488,43 @@ mod tests {
         let short = run(root, &REPLAY[..3], None, BLOCKS)?;
         for source in [2, 8, 14] {
             let trace = auto[source].compression.as_ref().unwrap();
-            assert_eq!(trace.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
+            let index = auto[source].index.as_ref().unwrap();
+            assert_eq!(index.indices, [vec![], vec![0], vec![0], vec![0, 1]]);
             assert_eq!(trace.compressed.len(), 2);
             assert!(trace.candidate_blocks.is_none());
             let prefix = short[source].compression.as_ref().unwrap();
             assert_eq!(prefix.compressed, trace.compressed[..1]);
-            assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+            assert_eq!(
+                short[source].index.as_ref().unwrap().index_scores,
+                index.index_scores[..3]
+            );
         }
         let trace = auto[20].compression.as_ref().unwrap();
         assert_eq!(trace.compressed.len(), 4);
         assert_eq!(
-            trace.indices,
+            auto[20].index.as_ref().unwrap().indices,
             [vec![0], vec![0, 1], vec![0, 1, 2], vec![0, 1, 2, 3]]
         );
         assert_eq!(trace.candidate_blocks.as_ref().unwrap(), &vec![vec![0]; 4]);
         let prefix = short[20].compression.as_ref().unwrap();
         assert_eq!(prefix.compressed, trace.compressed[..3]);
-        assert_eq!(prefix.index_scores, trace.index_scores[..3]);
+        assert_eq!(
+            prefix.index_keys.as_ref().unwrap(),
+            &trace.index_keys.as_ref().unwrap()[..3]
+        );
+        for layer in [20, 24, 28, 32, 36] {
+            let index = auto[layer].index.as_ref().unwrap();
+            assert_eq!(
+                short[layer].index.as_ref().unwrap().index_scores,
+                index.index_scores[..3]
+            );
+            if layer > 20 {
+                assert_ne!(
+                    index.index_scores,
+                    auto[layer - 4].index.as_ref().unwrap().index_scores
+                );
+            }
+        }
         assert_eq!(prefix.candidate_blocks.as_ref().unwrap(), &vec![vec![0]; 3]);
         for (block, ids) in auto.iter().zip(expected) {
             assert_eq!(block.report.experts, ids);
@@ -473,10 +539,14 @@ mod tests {
             assert_eq!(short[layer].next_pre, a.next_pre[..3]);
             assert_eq!(a.report.shared_attention, b.report.shared_attention);
             let owner = shared::source_for(layer)?;
+            let index = shared::index_for(layer)?;
+            assert_eq!(a.index.is_some(), index == Some(layer));
+            assert_eq!(a.index, b.index);
             assert_eq!(a.compression.is_some(), owner == Some(layer));
             if let Some(source) = owner {
                 let info = a.report.shared_attention.as_ref().unwrap();
                 assert_eq!(info.source_layer, source);
+                assert_eq!(Some(info.index_source_layer), index);
                 let earlier = short[layer].report.shared_attention.as_ref().unwrap();
                 if source == 20 {
                     assert_eq!(
@@ -538,6 +608,19 @@ mod tests {
             )?;
             rebuilt_bytes += source.report.shared_attention.unwrap().uploaded_bytes;
             assert_eq!(source.compression, auto[owner].compression);
+            let index = shared::index_for(layer)?.unwrap();
+            if index != owner && layer != index {
+                let refreshed = run_block(
+                    &dev,
+                    root,
+                    &REPLAY,
+                    None,
+                    index,
+                    Some(&auto[index - 1]),
+                    &mut fresh,
+                )?;
+                assert_eq!(refreshed.index, auto[index].index);
+            }
             let control = run_block(
                 &dev,
                 root,
@@ -547,13 +630,14 @@ mod tests {
                 Some(&auto[layer - 1]),
                 &mut fresh,
             )?;
+            assert_eq!(control.index, auto[layer].index);
             assert_eq!(control.report.experts, auto[layer].report.experts);
             assert_eq!(control.report.weights, auto[layer].report.weights);
             assert_eq!(control.attention, auto[layer].attention);
             assert_eq!(control.next_pre, auto[layer].next_pre);
             assert_eq!(control.streams, auto[layer].streams);
         }
-        assert_eq!(rebuilt_bytes, 5 * 3 * 592 + 3 * 1192);
+        assert_eq!(rebuilt_bytes, 5 * 3 * 592 + 19 * 1192);
         Ok(())
     }
 

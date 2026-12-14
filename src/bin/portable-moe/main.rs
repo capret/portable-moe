@@ -42,6 +42,9 @@ fn main() -> CliResult<()> {
     if command == "deepseek-block" {
         return deepseek::run(args);
     }
+    if command == "deepseek-head" {
+        return deepseek::head(args);
+    }
     if command == "native" {
         return native::run(args);
     }
@@ -66,11 +69,11 @@ fn main() -> CliResult<()> {
             "info" | "check" | "bench" | "--help" | "-h"
         )
     {
-        return Err("usage: portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|native|console]".into());
+        return Err("usage: portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|native|console]".into());
     }
     if command == "--help" || command == "-h" {
         println!(
-            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 through 23 (see deepseek-block --help)\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
+            "portable-moe [--adapter INDEX] [adapters|info|check|bench|qwen-expert|deepseek-block|deepseek-head|native|console]\n  adapters     List Vulkan device indices for separate workers\n  info         Show the Vulkan adapter\n  check        Compare GPU expert output with FP64 reference\n  bench        Time synthetic expert calls\n  qwen-expert  Validate extracted Qwen weights on this GPU\n  deepseek-block  Check DeepSeek-V4.1-Flash blocks 0 through 39 (see deepseek-block --help)\n  deepseek-head   Predict a token on the CPU from a DeepSeek block trace\n  native       Generate text on wgpu (see native --help)\n  console      Start the local monitoring console (see README)"
         );
         return Ok(());
     }

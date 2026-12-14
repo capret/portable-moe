@@ -23,22 +23,30 @@ pub fn source_for(layer: usize) -> Result<Option<usize>> {
         2..=7 => Ok(Some(2)),
         8..=13 => Ok(Some(8)),
         14..=19 => Ok(Some(14)),
-        // Blocks 21–23 have no indexer. They use the final positions
-        // from block 20. The first candidate-filtered refresh is at 24.
-        CANDIDATE_SOURCE..=23 => Ok(Some(CANDIDATE_SOURCE)),
+        CANDIDATE_SOURCE..super::BLOCKS => Ok(Some(CANDIDATE_SOURCE)),
         _ => anyhow::bail!("unsupported DeepSeek layer {layer}"),
     }
+}
+
+// The last KV owner projects all keys once. Every fourth block has its
+// own query weights and publishes a new selection for the next group.
+pub fn index_for(layer: usize) -> Result<Option<usize>> {
+    Ok(match source_for(layer)? {
+        Some(CANDIDATE_SOURCE) => Some(layer - (layer - CANDIDATE_SOURCE) % 4),
+        owner => owner,
+    })
 }
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Report {
     pub source_layer: usize,
+    pub index_source_layer: usize,
     pub kv_rows: usize,
     pub index_entries: usize,
     pub uploaded_bytes: usize,
 }
 
-// Store the rows first, then one tightly packed, immutable selection
+// Store the rows first, then one tightly packed, replaceable selection
 // per query. Only complete compression groups are visible.
 struct Layout {
     ratio: usize,
@@ -93,8 +101,15 @@ pub struct Selection<'a> {
     pub count: u32,
 }
 
+struct Retained {
+    keys: wgpu::Buffer,
+    candidates: Vec<Vec<u32>>,
+}
+
 pub struct Cache {
     source: usize,
+    index_source: usize,
+    retained: Option<Retained>,
     storage: wgpu::Buffer,
     layout: Layout,
     published: usize,
@@ -112,6 +127,8 @@ impl Cache {
         )?;
         Ok(Self {
             source,
+            index_source: source,
+            retained: None,
             storage,
             layout,
             published: 0,
@@ -134,23 +151,69 @@ impl Cache {
             return Ok(());
         }
         self.source = source;
+        self.index_source = source;
         self.published = 0;
         self.uploaded = 0;
         Ok(())
     }
 
-    pub fn for_consumer(&self, source: usize, tokens: usize) -> Result<&Self> {
+    pub fn retain_index(&mut self, keys: wgpu::Buffer, candidates: &[Vec<u32>]) -> Result<()> {
         ensure!(
-            self.source == source
+            self.source == CANDIDATE_SOURCE
+                && self.index_source == self.source
+                && self.published == self.layout.rows
+                && self.retained.is_none()
+                && candidates.len() == self.published,
+            "incomplete candidate source"
+        );
+        self.retained = Some(Retained {
+            keys,
+            candidates: candidates.to_vec(),
+        });
+        Ok(())
+    }
+
+    // Reuse the key and KV buffers. Hide the old index ranges until each
+    // query has run the new indexer, even when the entire prefix fits.
+    pub fn begin_refresh(&mut self, layer: usize, tokens: usize) -> Result<()> {
+        ensure!(
+            self.retained.is_some()
+                && layer > self.index_source
+                && source_for(layer)? == Some(self.source)
+                && index_for(layer)? == Some(layer)
+                && self.published == tokens
+                && self.layout.rows == tokens,
+            "invalid index refresh at block {layer}"
+        );
+        self.index_source = layer;
+        self.published = 0;
+        self.uploaded = 0;
+        Ok(())
+    }
+
+    pub fn refresh_inputs(&self, pos: usize) -> Result<(&wgpu::Buffer, &[u32])> {
+        ensure!(
+            self.index_source != self.source && pos == self.published && pos < self.layout.rows,
+            "invalid refresh position {pos}"
+        );
+        let state = self
+            .retained
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing index keys"))?;
+        Ok((&state.keys, &state.candidates[pos]))
+    }
+
+    pub fn for_consumer(&self, index_source: usize, tokens: usize) -> Result<&Self> {
+        ensure!(
+            self.index_source == index_source
                 && self.published == tokens
                 && self.layout.indices.len() == tokens,
-            "missing completed history from block {source}"
+            "missing completed selection from block {index_source}"
         );
         Ok(self)
     }
 
-    // The source is the only block with mutable access. Queue writes
-    // precede the source attention dispatch for this token.
+    // Queue writes precede the attention dispatch for this token.
     pub fn publish(
         &mut self,
         dev: &Device,
@@ -162,7 +225,12 @@ impl Cache {
             pos == self.published,
             "out-of-order compressed position {pos}"
         );
-        self.layout.validate(pos, row.is_some(), ids)?;
+        let refresh = self.index_source != self.source;
+        ensure!(
+            !refresh || row.is_none(),
+            "an index refresh cannot modify KV"
+        );
+        self.layout.validate(pos, row.is_some() || refresh, ids)?;
         if let Some(row) = row {
             dev.gpu.queue.write_buffer(
                 &self.storage,
@@ -171,7 +239,9 @@ impl Cache {
             );
             self.uploaded += PACKED_BYTES;
         }
-        if !ids.is_empty() {
+        // Up to TOPK the only valid sorted selection is the full prefix.
+        // For later queries replace just the list, never the KV rows.
+        if !ids.is_empty() && (!refresh || pos >= TOPK) {
             let offset = u64::from(self.layout.indices[pos].start) * 4;
             let data = bytemuck::cast_slice(ids);
             dev.gpu.queue.write_buffer(&self.storage, offset, data);
@@ -199,12 +269,18 @@ impl Cache {
     }
 
     pub fn report(&self, before: usize) -> Result<Report> {
+        let expected = if self.source == self.index_source {
+            self.layout.bytes
+        } else {
+            self.layout.rows.saturating_sub(TOPK) * TOPK * 4
+        };
         ensure!(
-            self.published == self.layout.indices.len() && self.uploaded == self.layout.bytes,
+            self.published == self.layout.indices.len() && self.uploaded == expected,
             "incomplete compressed cache"
         );
         Ok(Report {
             source_layer: self.source,
+            index_source_layer: self.index_source,
             kv_rows: self.layout.rows,
             index_entries: (self.layout.bytes - self.layout.rows * PACKED_BYTES) / 4,
             uploaded_bytes: self
@@ -226,10 +302,24 @@ mod tests {
             .chain([Some(2); 6])
             .chain([Some(8); 6])
             .chain([Some(14); 6])
-            .chain([Some(20); 4])
+            .chain([Some(20); 20])
             .enumerate()
         {
             assert_eq!(source_for(i)?, owner);
+        }
+        for (start, stop) in [
+            (2, 8),
+            (8, 14),
+            (14, 20),
+            (20, 24),
+            (24, 28),
+            (28, 32),
+            (32, 36),
+            (36, 40),
+        ] {
+            for layer in start..stop {
+                assert_eq!(index_for(layer)?, Some(start));
+            }
         }
         assert!(source_for(super::super::BLOCKS).is_err());
         Ok(())
