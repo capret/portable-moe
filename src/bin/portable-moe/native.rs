@@ -50,6 +50,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut dflash = false;
     let mut output = None;
     let mut profile = false;
+    let mut host_profile = false;
     let mut batch = None;
     let mut kernel = PrefillKernel::default();
     let mut expert_kernel = ExpertKernel::default();
@@ -69,13 +70,17 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
             dflash = true;
             continue;
         }
+        if flag == "--profile-host" {
+            host_profile = true;
+            continue;
+        }
         if flag == "--profile" {
             profile = true;
             continue;
         }
         if flag == "-h" || flag == "--help" {
             println!(
-                "portable-moe native [--dir GGUF_DIR] [--prompt TEXT | --messages-file FILE.json] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves GPU-planned Q4_K fills with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
+                "portable-moe native [--dir GGUF_DIR] [--prompt TEXT | --messages-file FILE.json] [--tokens 32] [--slots adaptive|auto|8..256] [--expert-host-mib N] [--vram-reserve-mib 1024] [--cache-policy lru|adaptive] [--cache-layout uniform|profiled|resident|tiered] [--overlap-transfers] [--gpu-route-layers 0] [--cpu-expert-layers 0] [--dflash] [--draft auto|0..7] [--profile|--profile-host] [--prefill-batch N] [--prefill-kernel standard|tiled|f16|matrix] [--prefill-routing auto|cpu|gpu] [--expert-kernel standard|matrix] [--output FILE.json]\n  --cache-layout profiled, resident or tiered supports an average of 64..256 slots per layer\n  --cache-layout tiered trades extra slots for GPU routing under --expert-host-mib\n  --overlap-transfers interleaves GPU-planned Q4_K fills with scalar gate calculations\n  --slots auto sizes the cache after loading. Adaptive scales the reserve with heap size and rebalances at idle. Auto reserves 1024 MiB (minimum 512). Fixed default 64\n  --cpu-expert-layers 0..40 runs first-time singleton misses on CPU in the final N decode layers (experimental, default 0)\n  --draft auto loads DFlash 2 and chooses between neural and greedy steps\n  --prefill-routing auto routes 9–63 rows on packed layers and 512+ rows with matrix experts and all 40 banks. Fully resident matrix layers also handle 64–511 rows. GPU routing requires at least 64 slots on average. Use gpu to force longer chunks onto enabled layers."
             );
             println!(
                 "  --draft-vocab full|reduced|guarded loads DFlash 2. Reduced scores 24K plus conversation tokens. Guarded switches back to full when coverage drops (default full)."
@@ -166,6 +171,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     let draft = draft.unwrap_or(DraftMode::Fixed(if dflash { 7 } else { 0 }));
     dflash |= draft == DraftMode::Auto;
     let start = Instant::now();
+    if profile && host_profile {
+        return Err("choose one profiling mode".into());
+    }
     let loaded = Engine::load_configured(
         &dir,
         LoadOptions {
@@ -197,7 +205,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> CliResult<()> {
     engine.set_cache_policy(policy);
     let bank_ms = loaded.bank_ms;
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
-    engine.set_profiling(profile);
+    if host_profile {
+        engine.set_host_profiling();
+    } else {
+        engine.set_profiling(profile);
+    }
     if let Some(n) = batch {
         engine.set_prefill_batch(n)?;
     }

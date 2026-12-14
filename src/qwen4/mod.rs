@@ -15,6 +15,7 @@ pub use cache::CachePolicy;
 mod device;
 mod draft;
 mod draft_vocab;
+mod embedding;
 pub use draft_vocab::DraftVocab;
 mod expert_kernel;
 pub use draft::{DRAFT_DIR, DraftHead};
@@ -42,6 +43,7 @@ mod routing;
 mod session;
 pub use session::valid_session_id;
 mod speculation;
+mod staging;
 mod target_rows;
 pub use profile::{GpuTimings, Profile, Timings};
 use profile::{Profiler, ms};
@@ -63,7 +65,7 @@ fn shader_validation() {
 use crate::gpu::Gpu;
 use anyhow::{Result, ensure};
 use cache::{EXPERT_BYTES, EXPERTS, TOP};
-use device::{BATCH, DeviceGraph, PLE, POSITION, STREAM, STRIDE};
+use device::{BATCH, DeviceGraph};
 use gguf::Checkpoint;
 use layer::{Head, Layer};
 use std::path::Path;
@@ -112,6 +114,7 @@ pub struct Engine {
     tokenizer: Tokenizer,
     layers: Vec<Layer>,
     head: Head,
+    expand_prompt: device::Dispatch,
     prefill_batch: usize,
     prefill_kernel: PrefillKernel,
     prefill_routing: PrefillRouting,
@@ -242,12 +245,17 @@ impl Engine {
             graph.expert_kernel = expert_kernel;
         }
         let pipeline = mode.compile(&graph)?;
+        if mode == PrefillKernel::Matrix {
+            graph.panel = Some(prefill::Panel::new(&graph)?);
+        }
         let tokenizer = Tokenizer::new(&mut weights, context.tokens)?;
         let layers = (0..LAYERS)
             .map(|i| Layer::load_dense(&mut graph, &weights, i))
             .collect::<Result<Vec<_>>>()?;
         let head = Head::load(&graph, &weights, &layers[0].state)?;
+        let expand_prompt = embedding::build(&graph, &weights, &layers[0].state);
         let mut engine = Self {
+            expand_prompt,
             turns: (0..context.running_slots).map(|_| None).collect(),
             prefill_batch: graph.prefill_limit,
             prefill_kernel: PrefillKernel::Standard,
@@ -292,8 +300,7 @@ impl Engine {
             engine.graph.queue.submit([encoder.finish()]);
         }
         let start = Instant::now();
-        // A fixed full layer can skip allocating a host bank completely.
-        // With automatic sizing, wait for the final allocation before releasing it.
+        // Fully resident layers use identity slots and need no host bank.
         let limits = engine.graph.device.limits();
         let bank_support = engine
             .graph
@@ -313,14 +320,26 @@ impl Engine {
         let placement = layout::Placement::new(cache_layout, requested, expert_host_mib);
         let planned = placement.capacities(slots.minimum())?;
         let initial_routed = tiers::prefix(requested, &planned, expert_host_mib);
-        let banks = engine.load_banks(initial_routed, &planned)?;
-        let bank_ms = ms(start);
         // Leave room for all pages plus one layer during a grow-and-copy.
         let future = if pooled {
             context.attention_reserve_bytes
         } else {
             0
         };
+        let banks = if initial_routed > 0
+            && slots.automatic()
+            && budget::defer_banks(
+                slots,
+                gpu.discrete(),
+                gpu.memory_budget(),
+                reserve_mib,
+                future,
+            ) {
+            Vec::new()
+        } else {
+            engine.load_banks(initial_routed, &planned)?
+        };
+        let bank_ms = ms(start);
         // On integrated adapters, charge unallocated streaming storage against
         // the same heap as the device. The already bound banks are in the probe.
         let future = if !gpu.discrete() && expert_host_mib.is_some() {
@@ -504,6 +523,11 @@ impl Engine {
         self.profiler = Profiler::new(&self.graph.device, &self.graph.queue, enabled);
     }
 
+    /// Report host timings while preserving pass grouping and recording ahead.
+    pub fn set_host_profiling(&mut self) {
+        self.profiler = Profiler::host();
+    }
+
     pub fn context_plan(&self) -> ContextPlan {
         self.graph.context
     }
@@ -596,25 +620,21 @@ impl Engine {
             self.graph
                 .write(device::SEGMENTS + slot * 2, &[offset as f32, n as f32]);
         }
-        for t in 0..n {
-            let (embedding, extra) = self.weights.embeddings(tokens, start + t)?;
-            let row = (offset + t) * STRIDE;
-            let position = [(start + t) as f32, slot as f32];
-            if let Some(pool) = &self.graph.pages
-                && self.graph.context.host_attention_bytes != 0
-            {
-                // The fourth word selects a rotating sample only for decode anchors.
-                let phase = if t == 0 { pool.sample_phase(slot) } else { 0 };
-                self.graph.write(
-                    row + POSITION,
-                    &[position[0], position[1], 0., phase as f32],
-                );
-            } else {
-                self.graph.write(row + POSITION, &position);
-            }
-            self.graph.write(row + STREAM, &embedding.repeat(4));
-            self.graph.write(row + PLE, &extra);
-        }
+        let phase = self
+            .graph
+            .pages
+            .as_ref()
+            .filter(|_| self.graph.context.host_attention_bytes != 0)
+            .map_or(0, |pool| pool.sample_phase(slot));
+        embedding::upload(
+            &self.graph,
+            &self.weights,
+            offset,
+            tokens,
+            start..start + n,
+            slot,
+            phase,
+        )?;
         self.profiler.stats.embedding_ms += ms(start_embedding);
         Ok(())
     }
@@ -671,7 +691,16 @@ impl Engine {
         let all_matrix_layers = (self.gpu_layers == LAYERS
             || (self.gpu_layers > 0 && self.tier_limit.is_some()))
             && self.graph.prompt_matrices(n).is_some();
-        let prompt = outputs <= 1 && self.prefill_routing.eligible(n, budget, all_matrix_layers);
+        // Permanent pools use the parallel prompt planner even for a short
+        // last chunk. Keep the conservative threshold on streaming layers.
+        let resident = all_matrix_layers
+            && n < 512
+            && self.gpu_layers == LAYERS
+            && self.layers.iter().all(|l| l.cache.permanent());
+        let prompt = outputs <= 1
+            && self
+                .prefill_routing
+                .eligible(n, budget, all_matrix_layers, resident);
         // Wide verification can use multiple waves where the layer's cache
         // cannot hold all top-eight assignments at once.
         let predict = n == outputs
@@ -709,20 +738,28 @@ impl Engine {
                 self.profiler.stats.gpu_verify_batches += 1;
                 self.profiler.stats.gpu_verify_rows += n as u64;
             }
-            let mut maps = vec![0.; cache::MAP_LEN * routed];
+            // Identity slots need no upload. Keep the original layer offsets
+            // for mixed plans and trim any fully resident suffix.
+            let map_layers = self.layers[..routed]
+                .iter()
+                .rposition(|layer| !layer.cache.permanent())
+                .map_or(0, |i| i + 1);
+            let mut maps = vec![0.; cache::MAP_LEN * map_layers];
             for (layer, map) in self
                 .layers
                 .iter()
                 .zip(maps.chunks_exact_mut(cache::MAP_LEN))
             {
-                if layer.cache.fits_window(n) {
+                if !layer.cache.permanent() && layer.cache.fits_window(n) {
                     layer.cache.routing_map(map, n);
                 }
             }
             if self.cache_layout != CacheLayout::Uniform && n * TOP > layout::MIN_POOL {
                 prompt::prepare_small(&self.graph, &self.layers[..routed], n);
             }
-            self.graph.write(routing::MAP_START, &maps);
+            if !maps.is_empty() {
+                self.graph.write(routing::MAP_START, &maps);
+            }
             self.profiler.stats.routing_ms += ms(t);
         }
         let result = if let Some(commands) = lookahead
@@ -751,6 +788,10 @@ impl Engine {
         progress: &mut impl FnMut(&Self, usize) -> bool,
     ) -> Result<Vec<u32>> {
         let mut encoder = self.graph.encoder();
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            self.expand_prompt.run(&mut pass, n, false);
+        }
         // Keep separate passes for stage timestamps. A grouped decode
         // still executes the same ordered dispatches and memory dependencies.
         let group = self.graph.group_decode
@@ -758,6 +799,9 @@ impl Engine {
             && (n <= BATCH || self.graph.active_mask != 0)
             && self.layers[0].cache.decoding()
             && !self.profiler.has_gpu_timers();
+        let overlap =
+            n >= 128 && routed == LAYERS && self.layers.iter().all(|layer| layer.cache.permanent());
+        let mut pending = None;
         let mut index = 0;
         while index < self.layers.len() {
             if group && index < routed && self.layers[index].cache.fits_window(n) {
@@ -792,14 +836,25 @@ impl Engine {
             // buffer duration. These fences transfer no data to the host.
             if n >= 128 && index + 1 < routed && (index + 1) % 8 == 0 {
                 let t = Instant::now();
-                self.graph.queue.submit([encoder.finish()]);
+                let submitted = self.graph.queue.submit([encoder.finish()]);
                 self.profiler.stats.submit_ms += ms(t);
-                let t = Instant::now();
-                self.graph
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely())?;
-                self.profiler.stats.wait_and_map_ms += ms(t);
-                self.profiler.stats.prompt_fences += 1;
+                // A permanent pool cannot be evicted while the next group
+                // is being recorded. Bound the queue to two groups and wait
+                // on the older submission. The last readback drains both.
+                let fence = if overlap {
+                    pending.replace(submitted)
+                } else {
+                    Some(submitted)
+                };
+                if let Some(index) = fence {
+                    let t = Instant::now();
+                    self.graph.device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(index),
+                        timeout: None,
+                    })?;
+                    self.profiler.stats.wait_and_map_ms += ms(t);
+                    self.profiler.stats.prompt_fences += 1;
+                }
                 encoder = self.graph.encoder();
             }
             // Large prefill batches can span seconds. Flush any queued work

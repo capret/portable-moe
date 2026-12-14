@@ -6,10 +6,23 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from bench_cold import CASES, LENGTHS, basalt_response, check_answer, digest, messages, rates, read_events, server_url
+from bench_cold import CASES, LENGTHS, basalt_response, check_answer, digest, messages, native_flags, rates, read_events, server_url
 
 
 class ColdBenchTests(unittest.TestCase):
+    def test_kernel_selection_and_draft_isolation(self):
+        dense = ["--prefill-kernel", "f16"]
+        experts = ["--expert-kernel", "matrix", "--overlap-transfers"]
+        self.assertEqual(native_flags("standard", "native", "full"), [])
+        self.assertEqual(native_flags("f16", "native", "full"), dense)
+        self.assertEqual(native_flags("matrix", "native", "full"), dense + experts)
+        both = ["--prefill-kernel", "matrix"] + experts
+        self.assertEqual(native_flags("matrix-all", "native", "reduced"), both)
+        flags = native_flags("matrix-all", "dflash", "reduced")
+        self.assertEqual(flags[:len(both)], both)
+        self.assertEqual(flags[flags.index("--draft-vocab") + 1], "reduced")
+        self.assertEqual(flags[flags.index("--verify-window") + 1], "adaptive")
+
     def test_request_and_decode_clocks_are_distinct(self):
         result = rates(200, 101, 2.0, 2.5)
         self.assertEqual(result["prefill_tps"], 100)
@@ -55,6 +68,21 @@ class ColdBenchTests(unittest.TestCase):
                 self.assertGreater(port, 0)
                 self.assertEqual(url, f"http://127.0.0.1:{port}")
             start.return_value.terminate.assert_called_once()
+
+    def test_lookup_position_changes_only_the_requested_key(self):
+        for case in LENGTHS:
+            original = messages(case)[0]["content"]
+            rows = original.splitlines()[1:-1]
+            middle, center_code = rows[len(rows) // 2].split()
+            self.assertEqual(messages(case), messages(case, 50))
+            for percent in (25, 75):
+                key, code = rows[len(rows) * percent // 100].split()
+                shifted = messages(case, percent)[0]["content"]
+                self.assertEqual(shifted, original.replace(f"key {middle}.", f"key {key}."))
+                self.assertTrue(check_answer(case, code, percent))
+                self.assertFalse(check_answer(case, center_code, percent))
+                self.assertFalse(check_answer(case, "x" * 80 + code, percent))
+        self.assertEqual(messages("conversation"), messages("conversation", 75))
 
     def test_messages_and_checks(self):
         self.assertEqual(len(messages("conversation")), 3)

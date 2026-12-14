@@ -34,9 +34,127 @@ pub(super) const MIN_ROWS: usize = 64;
 pub(super) fn eligible(rows: usize, config: [u32; 4], logits: usize) -> bool {
     let [_, dst, cols, kind] = config;
     (dst as usize) < logits
-        && rows.is_multiple_of(TILE)
+        && (rows.is_multiple_of(TILE) || rows == 260)
         && cols.is_multiple_of(TILE as u32)
         && matches!(kind, gguf::Q8 | gguf::BF16)
+}
+
+// Reuse a single FP16 workspace. Only dense matrix prefill uses this
+// binding. At most one projection is live, even with multiple sessions.
+pub(super) struct Panel {
+    pub storage: wgpu::Buffer,
+    pack: ComputePipeline,
+    product: PanelProduct,
+}
+
+enum PanelProduct {
+    General(ComputePipeline),
+    Wave32 {
+        narrow: ComputePipeline,
+        wide: ComputePipeline,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct Projection {
+    pack: ComputePipeline,
+    product: ComputePipeline,
+    width: u32,
+    tile: [u32; 2],
+}
+
+impl Projection {
+    pub fn run(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bindings: &wgpu::BindGroup,
+        columns: u32,
+        rows: u32,
+    ) {
+        let padded = rows.next_multiple_of(TILE as u32) + columns.next_multiple_of(TILE as u32);
+        pass.set_pipeline(&self.pack);
+        pass.set_bind_group(0, bindings, &[]);
+        pass.dispatch_workgroups(self.width / 256, padded, 1);
+        pass.set_pipeline(&self.product);
+        pass.dispatch_workgroups(
+            columns.div_ceil(self.tile[0]),
+            rows.div_ceil(self.tile[1]),
+            1,
+        );
+    }
+}
+
+impl Panel {
+    pub fn new(graph: &DeviceGraph) -> Result<Self> {
+        let device = &graph.device;
+        let source = concat!(
+            "enable f16;\nenable wgpu_cooperative_matrix;\n",
+            include_str!("kernels/common.wgsl"),
+            "\n",
+            include_str!("kernels/core.wgsl"),
+            "\n",
+            include_str!("kernels/panel.wgsl")
+        )
+        .replace("LOGIT_OFFSET", &graph.logits.to_string())
+        .replace("JOB_OFFSET", &super::device::JOBS.to_string());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dense prompt panel"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dense prompt panel"),
+            bind_group_layouts: &[Some(&graph.layout)],
+            immediate_size: 0,
+        });
+        let compile = |name: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pack = compile("pack_panel");
+        let product = if graph.fixed_wave32 {
+            PanelProduct::Wave32 {
+                narrow: compile("project_narrow"),
+                wide: compile("project_wide"),
+            }
+        } else {
+            PanelProduct::General(compile("project_panel"))
+        };
+        if let Some(err) = cubecl::future::block_on(scope.pop()) {
+            anyhow::bail!("creating dense prompt panel pipelines: {err}");
+        }
+        let bytes = 2 * (2048 * 12288 + 8192 * graph.prefill_limit.next_multiple_of(TILE));
+        let storage = super::device::storage(device, "temporary dense prompt panel", bytes);
+        Ok(Self {
+            storage,
+            pack,
+            product,
+        })
+    }
+    pub fn projection(&self, width: u32, columns: usize) -> Projection {
+        let (kernel, tile) = match &self.product {
+            PanelProduct::General(p) => (p, [32, 32]),
+            PanelProduct::Wave32 { wide, .. } if columns.is_multiple_of(64) => (wide, [64, 32]),
+            PanelProduct::Wave32 { narrow, .. } => (narrow, [32, 16]),
+        };
+        Projection {
+            pack: self.pack.clone(),
+            product: kernel.clone(),
+            width,
+            tile,
+        }
+    }
+    pub fn fits(&self, graph: &DeviceGraph, cols: usize, rows: usize) -> bool {
+        cols.is_multiple_of(256)
+            && (rows.next_multiple_of(TILE) + graph.prefill_limit.next_multiple_of(TILE)) * cols * 2
+                <= self.storage.size() as usize
+    }
 }
 
 impl PrefillKernel {
@@ -125,7 +243,7 @@ impl Engine {
 
     pub(super) fn use_prefill(&mut self, mode: PrefillKernel, pipeline: Option<&ComputePipeline>) {
         for layer in &mut self.layers {
-            layer.select_prefill(pipeline);
+            layer.select_prefill(pipeline, mode == PrefillKernel::Matrix);
         }
         // An existing recurrent cursor may have been computed at another precision.
         self.sessions.clear();
@@ -153,13 +271,14 @@ mod tests {
 
     fn check_projections(matrix: bool) -> Result<()> {
         let gpu = Gpu::open_for_prefill(matrix);
-        let graph = DeviceGraph::new(gpu);
+        let mut graph = DeviceGraph::new(gpu);
         let mut modes = vec![PrefillKernel::Tiled];
         if gpu.shader_f16() {
             modes.push(PrefillKernel::F16);
         }
         if matrix {
             PrefillKernel::Matrix.gpu()?;
+            graph.panel = Some(Panel::new(&graph)?);
             modes.push(PrefillKernel::Matrix);
         }
         let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
@@ -173,21 +292,33 @@ mod tests {
         for mode in modes {
             eprintln!("Compiling {mode:?}");
             let pipe = mode.compile(&graph)?.unwrap();
-            for kind in [gguf::Q8, gguf::BF16] {
-                const ROWS: usize = 96;
-                const WIDTH: usize = 256;
+            for (kind, rows, width) in [
+                (gguf::Q8, 128, 256),
+                (gguf::BF16, 128, 256),
+                (gguf::Q8, 96, 256),
+                (gguf::BF16, 96, 256),
+                (gguf::Q8, 260, 256),
+                (gguf::BF16, 260, 256),
+                // Force the non-panel path, including a partial last tile.
+                (gguf::Q8, 260, 128),
+                (gguf::BF16, 96, 128),
+            ] {
                 let mut bytes = vec![];
                 if kind == gguf::BF16 {
-                    for _ in 0..ROWS * WIDTH {
+                    for _ in 0..rows * width {
                         bytes.extend(half::bf16::from_f32(value()).to_le_bytes());
                     }
                 } else {
-                    for _ in 0..ROWS * WIDTH / 32 {
+                    for _ in 0..rows * width / 32 {
                         bytes.extend(half::f16::from_f32(0.008 * value().abs()).to_le_bytes());
                         bytes.extend((0..32).map(|_| (value() * 255.) as i8 as u8));
                     }
                 }
-                let weights = graph.upload("test matrix", &bytes);
+                let weights = if kind == gguf::Q8 {
+                    graph.upload_q8("test matrix", &[&bytes])
+                } else {
+                    graph.upload("test matrix", &bytes)
+                };
                 let mut b = Builder {
                     graph: &graph,
                     checkpoint: &checkpoint,
@@ -197,9 +328,9 @@ mod tests {
                 };
                 b.dispatch(
                     "project",
-                    ROWS,
+                    rows,
                     Some(&weights),
-                    [512, 2048, WIDTH as u32, kind],
+                    [512, 2048, width as u32, kind],
                 );
                 let mut op = b.ops.pop().unwrap();
                 for n in [1, 8, 31, 32, 33, 63, 64, 65, 96, 97] {
@@ -207,22 +338,28 @@ mod tests {
                     for t in 0..n {
                         graph.write(
                             t * STRIDE + 512,
-                            &(0..WIDTH).map(|_| value()).collect::<Vec<_>>(),
+                            &(0..width).map(|_| value()).collect::<Vec<_>>(),
                         );
                     }
                     let mut run = |pipeline: Option<&wgpu::ComputePipeline>| -> Result<Vec<f32>> {
-                        op.select_prefill(pipeline);
+                        op.select_prefill(pipeline, mode == PrefillKernel::Matrix);
                         for t in 0..=n {
-                            graph.write(t * STRIDE + 2048, &[f32::NAN; ROWS]);
+                            graph.write(t * STRIDE + 2048, &vec![f32::NAN; rows + 32]);
                         }
                         let mut enc = graph.encoder();
                         {
                             let mut pass = enc.begin_compute_pass(&Default::default());
                             op.run(&mut pass, n, true);
                         }
-                        let mut data = graph.read(enc, 2048, STRIDE, ROWS, n + 1, &mut profiler)?;
-                        assert!(data.drain(n * ROWS..).all(|v| v.is_nan()), "tail overwrite");
-                        Ok(data)
+                        let data =
+                            graph.read(enc, 2048, STRIDE, rows + 32, n + 1, &mut profiler)?;
+                        let mut out = Vec::with_capacity(rows * n);
+                        for (t, row) in data.chunks_exact(rows + 32).enumerate() {
+                            let valid = if t < n { rows } else { 0 };
+                            assert!(row[valid..].iter().all(|v| v.is_nan()), "tail overwrite");
+                            out.extend_from_slice(&row[..valid]);
+                        }
+                        Ok(out)
                     };
                     let expected = run(None)?;
                     let actual = run(Some(&pipe))?;
@@ -244,7 +381,9 @@ mod tests {
                         assert_eq!(actual, expected);
                     }
                     if n == 97 {
-                        eprintln!("{mode:?} kind={kind} n={n} relative L2 error={rel}");
+                        eprintln!(
+                            "{mode:?} kind={kind} rows={rows} width={width} n={n} relative L2 error={rel}"
+                        );
                     }
                 }
             }
@@ -254,7 +393,8 @@ mod tests {
     #[test]
     fn projection_requirements() {
         assert!(eligible(512, [0, 256, 2048, gguf::Q8], 65536));
-        assert!(!eligible(260, [0, 256, 8192, gguf::BF16], 65536));
+        assert!(eligible(260, [0, 256, 8192, gguf::BF16], 65536));
+        assert!(!eligible(261, [0, 256, 8192, gguf::BF16], 65536));
         assert!(!eligible(512, [0, 65536, 2048, gguf::Q8], 65536));
         assert!(!eligible(256, [0, 0, 2048, gguf::F32], 65536));
         assert!(PrefillKernel::Standard.check(Features::empty()).is_ok());

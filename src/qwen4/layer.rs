@@ -6,9 +6,12 @@ use super::{
     gguf::*,
     routing::{self, Experts, Router},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::time::Instant;
 use wgpu::{Buffer, CommandEncoder, ComputePass};
+
+#[cfg(test)]
+mod timeline;
 
 const NORM: u32 = 8704;
 const LOW: u32 = 16896;
@@ -22,9 +25,9 @@ const KEY: u32 = 51200;
 // Keep in sync with the per-rank output region in kernels/common.wgsl.
 const PARTS: usize = 64096;
 const SHARED_GATE: u32 = 81000;
-const SHARED_UP: u32 = 81512;
 const SHARED_MIX: u32 = 82024;
 const SHARED_OUT: u32 = 82536;
+#[cfg(test)]
 const SHARED_SCALE: u32 = 84584;
 
 // In sync with kernels/recovery.wgsl. PLE exists only in layer one.
@@ -47,6 +50,7 @@ pub(super) struct Layer {
     before: Vec<Dispatch>,
     recovery: Option<Recovery>,
     mixer_range: std::ops::Range<usize>,
+    recurrent_projection: Option<Dispatch>,
     after: Vec<Dispatch>,
     compact: Option<Compact>,
     decode_experts: Option<[Dispatch; 2]>,
@@ -110,9 +114,37 @@ impl Builder<'_> {
         self.dispatch("ple_conv", 128, Some(&conv), [0; 4]);
         Ok(())
     }
-    fn recurrent(&mut self) -> Result<()> {
-        self.matrix("attn_qkv_gate", Q8, 2048, 12288, MIX, QKV)?;
-        self.matrix("ssm_beta_alpha", BF16, 2048, 64, MIX, BA)?;
+    fn recurrent(&mut self) -> Result<Option<Dispatch>> {
+        let qkv = self.tensor("attn_qkv_gate.weight", &[2048, 12288], Q8)?;
+        let rates = self.checkpoint.data(
+            &format!("{}ssm_beta_alpha.weight", self.prefix),
+            &[2048, 64],
+            BF16,
+        )?;
+        let dt = self
+            .checkpoint
+            .data(&format!("{}ssm_dt.bias", self.prefix), &[32], F32)?;
+        // The normal projection reads exactly 64 rows. The compact pass
+        // consumes the same weights followed by the 32 softplus biases.
+        let coeff = self
+            .graph
+            .upload("recurrent coefficients", &[rates, dt].concat());
+        let params = [MIX, QKV, 2048, Q8];
+        self.dispatch("project", 12288, Some(&qkv), params);
+        self.dispatch("project", 64, Some(&coeff), [MIX, BA, 2048, BF16]);
+        let combined = if self.graph.recurrent_projection() {
+            let mut b = Builder {
+                graph: self.graph,
+                checkpoint: self.checkpoint,
+                state: &coeff,
+                prefix: String::new(),
+                ops: vec![],
+            };
+            b.dispatch("stripe_recurrent_1", (12288 + 64) / 2, Some(&qkv), params);
+            b.ops.pop()
+        } else {
+            None
+        };
         let conv = self.tensor("ssm_conv1d.weight", &[4, 8192], F32)?;
         let bias = self.tensor("ssm_dt.bias", &[32], F32)?;
         let decay = self.tensor("ssm_a", &[32], F32)?;
@@ -122,7 +154,8 @@ impl Builder<'_> {
         self.dispatch("softplus", 1, Some(&bias), [0; 4]);
         self.dispatch("delta_net", 128, Some(&decay), [0; 4]);
         self.dispatch("delta_gate", 32, Some(&norm), [0; 4]);
-        self.matrix("ssm_out", Q8, 4096, 2048, ATTN, BLOCK)
+        self.matrix("ssm_out", Q8, 4096, 2048, ATTN, BLOCK)?;
+        Ok(combined)
     }
     fn attention(&mut self, index: usize) -> Result<()> {
         // The indexer sees the same input as ordinary Q/K/V. Raw keys
@@ -153,9 +186,7 @@ impl Builder<'_> {
         for op in &mut self.ops[queries..] {
             op.index_work = IndexWork::Select;
         }
-        self.matrix("attn_q", Q8, 2048, 8192, MIX, QKV)?;
-        self.matrix("attn_k", Q8, 2048, 512, MIX, QKV + 8192)?;
-        self.matrix("attn_v", Q8, 2048, 512, MIX, QKV + 8704)?;
+        self.stacked_q8(QKV, &[("attn_q", 8192), ("attn_k", 512), ("attn_v", 512)])?;
         let q = self.tensor("attn_q_norm.weight", &[256], F32)?;
         let k = self.tensor("attn_k_norm.weight", &[256], F32)?;
         self.dispatch("rope", 16, Some(&q), [QKV, 0, 512, 0]);
@@ -164,13 +195,59 @@ impl Builder<'_> {
         self.op("attention_values", self.graph.kv_cache.value_groups());
         self.matrix("attn_output", Q8, 4096, 2048, ATTN, BLOCK)
     }
+    // The shared gate and expert logits consume the same normalized MIX
+    // vector. Append the single FP32 gate to the 256 router rows so the
+    // GPU can compute it alongside them without another tiny dispatch.
+    fn router(&mut self) -> Result<()> {
+        let rows = self.checkpoint.data(
+            &format!("{}ffn_gate_inp.weight", self.prefix),
+            &[2048, EXPERTS],
+            F32,
+        )?;
+        let gate = self.checkpoint.data(
+            &format!("{}ffn_gate_inp_shexp.weight", self.prefix),
+            &[2048],
+            F32,
+        )?;
+        let weights = self
+            .graph
+            .upload("router and shared gate", &[rows, gate].concat());
+        self.dispatch(
+            "project_router",
+            EXPERTS + 1,
+            Some(&weights),
+            [MIX, 0, 2048, F32],
+        );
+        Ok(())
+    }
+    // Contiguous Q8 outputs with the same input can share one dispatch.
+    // Upload their rows together, preserving every original scale and code.
+    fn stacked_q8(&mut self, dst: u32, parts: &[(&str, usize)]) -> Result<()> {
+        let mut rows = 0;
+        let mut data = Vec::with_capacity(parts.len());
+        for &(name, n) in parts {
+            data.push(self.checkpoint.data(
+                &format!("{}{name}.weight", self.prefix),
+                &[2048, n],
+                Q8,
+            )?);
+            rows += n;
+        }
+        let weights = self.graph.upload_q8("stacked Q8 projection", &data);
+        self.dispatch("project", rows, Some(&weights), [MIX, dst, 2048, Q8]);
+        Ok(())
+    }
+
     fn shared_ffn(&mut self) -> Result<()> {
-        self.matrix("ffn_gate_shexp", Q8, 2048, 512, MIX, SHARED_GATE)?;
-        self.matrix("ffn_up_shexp", Q8, 2048, 512, MIX, SHARED_UP)?;
+        // The shared gate and up projections have the same input. Stack
+        // their Q8 rows so prefill can use one dense product, and decode can
+        // compute both outputs and the activation in the same workgroup.
+        self.stacked_q8(
+            SHARED_GATE,
+            &[("ffn_gate_shexp", 512), ("ffn_up_shexp", 512)],
+        )?;
         self.op("shared_act", 8);
         self.matrix("ffn_down_shexp", Q8, 512, 2048, SHARED_MIX, SHARED_OUT)?;
-        let gate = self.tensor("ffn_gate_inp_shexp.weight", &[2048], F32)?;
-        self.dispatch("project", 1, Some(&gate), [MIX, SHARED_SCALE, 2048, F32]);
         self.op("combine_experts", 32);
         self.op("inject", 128);
         Ok(())
@@ -263,6 +340,15 @@ impl Layer {
             }
         }
     }
+    #[cfg(test)]
+    pub(super) fn select_expert_decode(&mut self, graph: &DeviceGraph, packed: bool) {
+        self.decode_experts = if packed {
+            Dispatch::decode_experts(graph, &self.after)
+        } else {
+            Some(Dispatch::previous_experts(graph, &self.after))
+        };
+    }
+
     #[cfg(test)]
     pub fn expert_lanes(&mut self, graph: &DeviceGraph, lanes: u32) {
         for op in &mut self.after[..2] {
@@ -403,9 +489,13 @@ impl Layer {
             op.reductions(graph, dense, experts);
         }
     }
-    pub(super) fn select_prefill(&mut self, pipeline: Option<&wgpu::ComputePipeline>) {
+    pub(super) fn select_prefill(
+        &mut self,
+        pipeline: Option<&wgpu::ComputePipeline>,
+        matrix: bool,
+    ) {
         for dispatch in self.before.iter_mut().chain(&mut self.after) {
-            dispatch.select_prefill(pipeline);
+            dispatch.select_prefill(pipeline, matrix);
         }
     }
     pub fn uses_prompt_delta(&self, n: usize, tiled: bool) -> bool {
@@ -451,15 +541,16 @@ impl Layer {
         }
         b.hyper("hc_attn", Q8)?;
         let begin = b.ops.len();
-        if recurrent {
-            b.recurrent()?;
+        let recurrent_projection = if recurrent {
+            b.recurrent()?
         } else {
             b.attention(index)?;
-        }
+            None
+        };
         let mixer_range = begin..b.ops.len();
         b.op("inject", 128);
         b.hyper("hc_ffn", BF16)?;
-        b.matrix("ffn_gate_inp", F32, 2048, 256, MIX, 0)?;
+        b.router()?;
         let before = std::mem::take(&mut b.ops);
         b.shared_ffn()?;
         let after = std::mem::take(&mut b.ops);
@@ -470,6 +561,7 @@ impl Layer {
             before,
             recovery: None,
             mixer_range,
+            recurrent_projection,
             after,
             compact: None,
             decode_experts: None,
@@ -565,8 +657,22 @@ impl Layer {
     fn prepare_compact(&mut self, graph: &DeviceGraph) {
         // Keep the mixer intact so profiling can measure it separately.
         let mut before = Dispatch::compact(graph, &self.before[..self.mixer_range.start]);
-        let mixer = before.len()..before.len() + self.mixer_range.len();
-        before.extend_from_slice(&self.before[self.mixer_range.clone()]);
+        let start = before.len();
+        let ops = &self.before[self.mixer_range.clone()];
+        if let Some(projection) = &self.recurrent_projection {
+            let [qkv, rates, conv, norm, plus, tail @ ..] = ops else {
+                unreachable!()
+            };
+            debug_assert_eq!(
+                [qkv.name, rates.name, conv.name, norm.name, plus.name],
+                ["project", "project", "conv", "l2_norm", "softplus"]
+            );
+            before.extend([projection.clone(), conv.clone(), norm.clone()]);
+            before.extend_from_slice(tail);
+        } else {
+            before.extend_from_slice(ops);
+        }
+        let mixer = start..before.len();
         before.extend(Dispatch::compact(
             graph,
             &self.before[self.mixer_range.end..],
@@ -817,7 +923,10 @@ impl Layer {
         let choices = scores
             .chunks_exact(EXPERTS)
             .map(route)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+            .with_context(|| {
+                format!("expert routing failed in layer {} for {n} rows", self.index)
+            })?;
         let ids: Vec<_> = choices.iter().flatten().map(|&(id, _)| id).collect();
         let experts = Experts::load(weights, self.index)?;
         let mut waves = self.cache.schedule(&ids);
@@ -831,11 +940,15 @@ impl Layer {
         for (index, wave) in waves.iter().enumerate() {
             let t = Instant::now();
             let selections: Vec<_> = wave.iter().map(|&i| ids[i]).collect();
-            let mut staging = 0.;
             let decode = self.cache.decoding();
-            let slots = self.cache.lookup(&selections, |id, slot| {
-                let upload = Instant::now();
-                if let Some(router) = &self.router {
+            let mut misses = Vec::new();
+            let slots = self
+                .cache
+                .lookup(&selections, |id, slot| misses.push((id, slot)))?;
+            let upload = Instant::now();
+            profiler.stats.uploaded_bytes += (misses.len() * EXPERT_BYTES) as u64;
+            if let Some(router) = &self.router {
+                for (id, slot) in misses {
                     next.copy_buffer_to_buffer(
                         &router.backing,
                         (id * EXPERT_BYTES) as u64,
@@ -844,18 +957,37 @@ impl Layer {
                         EXPERT_BYTES as u64,
                     );
                     profiler.stats.upload_calls += 1;
-                } else {
-                    profiler.stats.upload_calls += stage_expert(
-                        graph,
+                }
+            } else {
+                // A subsequent admission may evict the current RAM entry.
+                // Copy it immediately. Only immutable GGUF reads can wait.
+                misses.retain(|&(id, slot)| {
+                    if let Some(parts) = self.stream.access(id, decode, || experts.parts(id)) {
+                        profiler.stats.upload_calls +=
+                            stage_expert(graph, &mut next, &self.pool, slot, parts);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if misses.len() >= 4
+                    && let Some(belt) = graph.belt.as_mut()
+                {
+                    profiler.stats.upload_calls += super::staging::stage_wave(
+                        belt,
                         &mut next,
                         &self.pool,
-                        slot,
-                        self.stream.parts(&experts, id, decode),
+                        &mut misses,
+                        &experts,
                     );
+                } else {
+                    for (id, slot) in misses {
+                        profiler.stats.upload_calls +=
+                            stage_expert(graph, &mut next, &self.pool, slot, experts.parts(id));
+                    }
                 }
-                profiler.stats.uploaded_bytes += EXPERT_BYTES as u64;
-                staging += ms(upload);
-            })?;
+            }
+            let staging = ms(upload);
             if let Some(belt) = &mut graph.belt {
                 belt.finish();
             }
@@ -925,6 +1057,9 @@ impl Layer {
             if index + 1 < waves.len() {
                 let t = Instant::now();
                 graph.queue.submit([next.finish()]);
+                if let Some(belt) = &mut graph.belt {
+                    belt.recall();
+                }
                 profiler.stats.submit_ms += ms(t);
                 next = graph.encoder();
             }
@@ -989,10 +1124,7 @@ fn stage_expert(
             base,
             wgpu::BufferSize::new(EXPERT_BYTES as u64).unwrap(),
         );
-        for src in parts {
-            chunk.slice(dst..dst + src.len()).copy_from_slice(src);
-            dst += src.len();
-        }
+        super::staging::pack(chunk.slice(..), parts);
         1
     } else {
         // Reference transfer path used for paired measurements.
@@ -1045,7 +1177,7 @@ impl Head {
         let mut first = 0;
         let mut shards = Vec::new();
         for chunk in head.chunks(super::draft_vocab::SHARD * 2176) {
-            let matrix = graph.upload("output", chunk);
+            let matrix = graph.upload_q8("output", &[chunk]);
             let rows = chunk.len() / 2176;
             b.dispatch(
                 "project",
@@ -1181,6 +1313,76 @@ fn run(
     profiler.stats.recording_ms += ms(t);
 }
 #[test]
+#[ignore = "requires the Qwen4 GGUF and a Vulkan GPU with subgroup shuffles"]
+fn recurrent_projection_parity() -> Result<()> {
+    let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
+    if !graph.recurrent_projection() {
+        return Ok(());
+    }
+    let checkpoint = Checkpoint::open(std::path::Path::new(super::DEFAULT_DIR))?;
+    let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &checkpoint,
+        state: &graph.dummy,
+        prefix: "blk.0.".into(),
+        ops: vec![],
+    };
+    let fused = b.recurrent()?.unwrap();
+    // Compare the Q8 projection, coefficients and softplus, before convolution.
+    let separate = [b.ops[0].clone(), b.ops[1].clone(), b.ops[4].clone()];
+    const WIDTH: usize = 12288 + 64;
+    let mut seed = 21u32;
+    for t in 0..TARGET_ROWS {
+        let row = (0..2048)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 8388608. - 1.
+            })
+            .collect::<Vec<_>>();
+        graph.write(t * STRIDE + MIX as usize, &row);
+    }
+    for n in [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32]
+        .into_iter()
+        .filter(|&n| n <= TARGET_ROWS)
+    {
+        let mut trial = |ops: &[Dispatch]| -> Result<Vec<f32>> {
+            graph.write(BATCH_INFO, &[n as f32, 0.]);
+            for t in 0..TARGET_ROWS {
+                graph.write(t * STRIDE + QKV as usize, &vec![f32::NAN; WIDTH]);
+            }
+            let mut encoder = graph.encoder();
+            run(&mut encoder, ops, n, &mut profiler, Stage::Recurrent, true);
+            graph.read(
+                encoder,
+                QKV as usize,
+                STRIDE,
+                WIDTH,
+                TARGET_ROWS,
+                &mut profiler,
+            )
+        };
+        let expected = trial(&separate)?;
+        let actual = trial(std::slice::from_ref(&fused))?;
+        for (i, &v) in actual.iter().enumerate() {
+            if i < n * WIDTH {
+                assert!(v.is_finite());
+                assert_eq!(
+                    expected[i].to_bits(),
+                    v.to_bits(),
+                    "n={n}, row {}, col {}",
+                    i / WIDTH,
+                    i % WIDTH
+                );
+            } else {
+                assert!(v.is_nan());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the Qwen4 GGUF and a Vulkan GPU"]
 fn decode_fusion_parity() -> Result<()> {
     let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
@@ -1204,12 +1406,23 @@ fn decode_fusion_parity() -> Result<()> {
         };
         b.matrix(stage, kind, 8192, 260, NORM, LOW)?;
         b.op("compress", 4);
-        b.matrix("ffn_up_shexp", Q8, 2048, 512, MIX, SHARED_UP)?;
-        b.op("shared_act", 8);
-        b.op("combine_experts", 32);
-        b.op("inject", 128);
+        let up = if kind == Q8 {
+            "hc_attn_up"
+        } else {
+            "hc_ffn_up"
+        };
+        b.matrix(up, kind, 256, 8192, LOW, GATES)?;
+        b.op("mix_streams", 32);
+        b.shared_ffn()?;
         let fused = Dispatch::compact(&graph, &b.ops);
-        assert_eq!(fused.len(), 3);
+        assert_eq!(
+            fused.len(),
+            if crate::gpu::Gpu::open().subgroup_reductions() {
+                5
+            } else {
+                6
+            }
+        );
         for n in 1..=BATCH {
             let mut execute = |ops: &[Dispatch]| -> Result<Vec<f32>> {
                 graph.write(0, &input);
@@ -1225,7 +1438,9 @@ fn decode_fusion_parity() -> Result<()> {
                 // check that padding beyond the active window stays intact.
                 for (start, len) in [
                     (LOW as usize, 260),
+                    (MIX as usize, 2048),
                     (SHARED_MIX as usize, 512),
+                    (SHARED_OUT as usize, 2048),
                     (STREAM, 8192),
                 ] {
                     let base = t * STRIDE + start;
@@ -1343,5 +1558,117 @@ fn selection_handles_ties_and_invalid_rows() -> Result<()> {
     run(&mut encoder, &b.ops, 3, &mut profiler, Stage::Head, false);
     let ids = graph.read(encoder, RESULT, 1, 3, 1, &mut profiler)?;
     assert_eq!(ids, [8192., (VOCAB - 1) as f32, VOCAB as f32]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Qwen4 GGUF and Vulkan"]
+fn shared_gate_router_parity() -> Result<()> {
+    let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
+    let checkpoint = Checkpoint::open(std::path::Path::new(super::DEFAULT_DIR))?;
+    let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &checkpoint,
+        state: &graph.dummy,
+        prefix: "blk.0.".into(),
+        ops: vec![],
+    };
+    b.matrix("ffn_gate_inp", F32, 2048, EXPERTS, MIX, 0)?;
+    let gate = b.tensor("ffn_gate_inp_shexp.weight", &[2048], F32)?;
+    b.dispatch("project", 1, Some(&gate), [MIX, SHARED_SCALE, 2048, F32]);
+    let previous = std::mem::take(&mut b.ops);
+    b.router()?;
+    let compact = Dispatch::compact(&graph, &b.ops);
+    for row in 0..10 {
+        let data: Vec<_> = (0..2048)
+            .map(|j| ((row * 73 + j * 31) % 1151) as f32 / 573. - 1.)
+            .collect();
+        graph.write(row * STRIDE + MIX as usize, &data);
+    }
+    for n in [1, 2, 3, 4, 7, 8, 9] {
+        graph.write(BATCH_INFO, &[n as f32, 0.]);
+        let mut run = |ops: &[Dispatch]| -> Result<Vec<f32>> {
+            for row in 0..=n {
+                graph.write(row * STRIDE, &[f32::NAN; EXPERTS]);
+                graph.write(row * STRIDE + POSITION, &[(73 + row) as f32]);
+                graph.write(row * STRIDE + SHARED_SCALE as usize, &[f32::NAN]);
+            }
+            let mut enc = graph.encoder();
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                for op in ops {
+                    op.run(&mut pass, n, true);
+                }
+            }
+            let logits = graph.read(enc, 0, STRIDE, EXPERTS + 1, n + 1, &mut profiler)?;
+            let scales = graph.read(
+                graph.encoder(),
+                SHARED_SCALE as usize,
+                STRIDE,
+                1,
+                n + 1,
+                &mut profiler,
+            )?;
+            for (row, values) in logits.chunks_exact(EXPERTS + 1).enumerate() {
+                assert_eq!(values[EXPERTS], (73 + row) as f32);
+                assert!(values[..EXPERTS].iter().all(|v| v.is_finite() == (row < n)));
+                assert_eq!(scales[row].is_finite(), row < n);
+            }
+            let mut out = logits[..n * (EXPERTS + 1)].to_vec();
+            out.extend_from_slice(&scales[..n]);
+            Ok(out)
+        };
+        let expected = run(&previous)?;
+        assert_eq!(expected, run(&b.ops)?);
+        assert_eq!(expected, run(&compact)?);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Qwen4 GGUF and Vulkan"]
+fn stacked_qkv_parity() -> Result<()> {
+    let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
+    let checkpoint = Checkpoint::open(std::path::Path::new(super::DEFAULT_DIR))?;
+    let mut p = Profiler::new(&graph.device, &graph.queue, false);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &checkpoint,
+        state: &graph.dummy,
+        prefix: "blk.3.".into(),
+        ops: vec![],
+    };
+    let parts = [("attn_q", 8192), ("attn_k", 512), ("attn_v", 512)];
+    let mut offset = QKV;
+    for &(name, rows) in &parts {
+        b.matrix(name, Q8, 2048, rows, MIX, offset)?;
+        offset += rows as u32;
+    }
+    let previous = std::mem::take(&mut b.ops);
+    b.stacked_q8(QKV, &parts)?;
+    for row in 0..=BATCH {
+        let input: Vec<_> = (0..2048)
+            .map(|i| ((row * 79 + i * 11) % 773) as f32 / 400. - 1.)
+            .collect();
+        graph.write(row * STRIDE + MIX as usize, &input);
+    }
+    for n in 1..=BATCH + 1 {
+        graph.write(BATCH_INFO, &[n as f32, 0.]);
+        let mut execute = |ops: &[Dispatch]| -> Result<Vec<f32>> {
+            for row in 0..n {
+                graph.write(row * STRIDE + QKV as usize, &[f32::NAN; 9216]);
+            }
+            let mut enc = graph.encoder();
+            run(&mut enc, ops, n, &mut p, Stage::Attention, true);
+            graph.read(enc, QKV as usize, STRIDE, 9216, n, &mut p)
+        };
+        let before = execute(&previous)?;
+        let after = execute(&b.ops)?;
+        for (i, (a, b)) in before.iter().zip(after).enumerate() {
+            assert!(b.is_finite());
+            assert_eq!(a.to_bits(), b.to_bits(), "rows {n} index {i}");
+        }
+    }
     Ok(())
 }

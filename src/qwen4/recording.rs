@@ -43,6 +43,7 @@ impl Engine {
         let mut encoder = self.graph.encoder();
         let fused = {
             let mut pass = encoder.begin_compute_pass(&Default::default());
+            self.expand_prompt.run(&mut pass, n, false);
             self.layers
                 .iter()
                 .map(|l| l.record_direct(&self.graph, &mut pass, n))

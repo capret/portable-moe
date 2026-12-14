@@ -249,6 +249,11 @@ impl Gpu {
     pub fn matrix_prefill_supported(&self) -> bool {
         supports_matrix(&self.adapter)
     }
+    pub(crate) fn fixed_wave32(&self) -> bool {
+        let info = self.adapter.get_info();
+        info.subgroup_min_size == 32 && info.subgroup_max_size == 32
+    }
+
     pub fn subgroup_reductions(&self) -> bool {
         let info = self.adapter.get_info();
         self.raw_device

@@ -186,7 +186,7 @@ fn matched_prefill(trial: PrefillTrial) -> Result<()> {
                                     | PrefillTrial::Pipeline
                             ),
                     );
-                    layer.cache = cache::Cache::new(layer.pool.size() as usize / EXPERT_BYTES);
+                    layer.cache.invalidate();
                 }
                 engine.set_cache_policy(CachePolicy::Adaptive);
                 for warm in [false, true] {
@@ -689,7 +689,7 @@ fn compare_expert_matrices() -> Result<()> {
                     ExpertKernel::Standard
                 })?;
                 for l in &mut engine.layers {
-                    l.cache = cache::Cache::new(l.pool.size() as usize / EXPERT_BYTES);
+                    l.cache.invalidate();
                 }
                 engine.set_cache_policy(CachePolicy::Adaptive);
                 let r =
@@ -1012,7 +1012,7 @@ fn compare_hybrid() -> Result<()> {
             for draft in [DraftMode::Fixed(0), DraftMode::Auto] {
                 for layers in order {
                     for l in &mut engine.layers {
-                        l.cache = cache::Cache::new(l.pool.size() as usize / EXPERT_BYTES);
+                        l.cache.invalidate();
                     }
                     engine.set_cache_policy(CachePolicy::Adaptive);
                     engine.set_cpu_expert_layers(layers)?;
@@ -1096,7 +1096,7 @@ fn compare_layouts() -> Result<()> {
             for round in 0..=rounds {
                 for draft in modes {
                     for l in &mut engine.layers {
-                        l.cache = cache::Cache::new(l.pool.size() as usize / EXPERT_BYTES);
+                        l.cache.invalidate();
                     }
                     engine.set_cache_policy(CachePolicy::Adaptive);
                     let r = engine.generate(&[("user", &prompt)], limit, draft, |_, _| true)?;
@@ -1487,7 +1487,7 @@ fn compare_expert_lanes() -> Result<()> {
                 for lanes in order {
                     for layer in &mut engine.layers {
                         layer.expert_lanes(&engine.graph, lanes);
-                        layer.cache = cache::Cache::new(layer.pool.size() as usize / EXPERT_BYTES);
+                        layer.cache.invalidate();
                     }
                     engine.set_cache_policy(CachePolicy::Adaptive);
                     let r =
@@ -1768,7 +1768,9 @@ fn compare_short_windows() -> Result<()> {
                 engine.graph.disable_lookahead = !ahead;
                 engine.graph.inline_commit = inline && variant == "combined";
                 for l in &mut engine.layers {
-                    l.cache = cache::Cache::new(l.pool.size() as usize / EXPERT_BYTES);
+                    // Discard demand-filled slots only. Resident GPU kernels
+                    // still read the identity slots populated at model load.
+                    l.cache.invalidate();
                     l.select_window(&engine.graph, projection, delta);
                     l.select_decode_kernels(&engine.graph, rank, moves, greedy);
                 }
@@ -1850,14 +1852,19 @@ fn compare_short_windows() -> Result<()> {
                     0
                 };
                 ensure!(r.inline_commits as u64 == commits);
-                ensure!(
-                    r.fused_dispatches
-                        == if engine.graph.fuse_decode {
-                            batches * LAYERS as u64 * 4
-                        } else {
-                            0
-                        }
-                );
+                // The compact plan removes four dispatches per layer. With
+                // subgroup support both stream mixers save one more each and
+                // each recurrent layer folds two rate operations into QKV.
+                let projection_fusion =
+                    engine.graph.fuse_decode && engine.graph.recurrent_projection();
+                let saved_per_pass = if projection_fusion {
+                    6 * LAYERS + 2 * (LAYERS - LAYERS / 4)
+                } else if engine.graph.fuse_decode {
+                    4 * LAYERS
+                } else {
+                    0
+                };
+                ensure!(r.fused_dispatches == batches * saved_per_pass as u64);
                 if !engine.graph.group_decode || engine.profiler.has_gpu_timers() {
                     ensure!(r.saved_compute_passes == 0);
                 } else if engine.layers[..gpu_layers]
@@ -1881,6 +1888,7 @@ fn compare_short_windows() -> Result<()> {
                 let row = json!({"case":case,"draft":draft,"slots":slots,"round":round,"profile":profile,
                     "compare_experts":compare_experts,"fast_experts":fast_experts,
                     "schedule":schedule, "fused":engine.graph.fuse_decode, "grouped":engine.graph.group_decode,
+                    "projection_fusion":projection_fusion,
                     "recording":recording, "ahead":ahead, "wall_ms":wall_ms,
                     "compare_inline":inline, "inline":engine.graph.inline_commit,
                     "kernels":kernels, "rank":rank, "moves":moves, "greedy":greedy,
@@ -1959,7 +1967,7 @@ fn compare_dflash_pair(
                     if snapshots != engine.snapshots {
                         layer.swap_recovery();
                     }
-                    layer.cache = cache::Cache::new(layer.pool.size() as usize / EXPERT_BYTES);
+                    layer.cache.invalidate();
                 }
                 engine.snapshots = snapshots;
                 engine.set_cache_policy(CachePolicy::Adaptive);

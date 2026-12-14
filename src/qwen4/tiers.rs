@@ -1,6 +1,6 @@
 //! Bounded host storage. Whole immutable banks permit GPU-side routing.
 //! Layer-local RAM slots serve the remaining layers from the original GGUF.
-use super::{EXPERT_BYTES, EXPERTS, LAYERS, cache::GATE_BYTES, routing::Experts};
+use super::{EXPERT_BYTES, EXPERTS, LAYERS, cache::GATE_BYTES};
 
 pub(super) const BANK: u64 = (EXPERT_BYTES * EXPERTS) as u64;
 
@@ -48,6 +48,14 @@ struct Entry {
     bytes: Vec<u8>,
 }
 
+impl Entry {
+    fn parts(&self) -> [&[u8]; 3] {
+        let (gate, rest) = self.bytes.split_at(GATE_BYTES);
+        let (up, down) = rest.split_at(GATE_BYTES);
+        [gate, up, down]
+    }
+}
+
 impl StreamCache {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -64,23 +72,14 @@ impl StreamCache {
         (self.entries.len() * EXPERT_BYTES) as u64
     }
 
-    // Prompt scans may reuse existing entries but must not displace the
-    // decode working set. Never read the mapped weight bytes on a RAM hit.
-    pub fn parts<'a>(
-        &'a mut self,
-        experts: &Experts<'a>,
-        id: usize,
-        decode: bool,
-    ) -> [&'a [u8]; 3] {
-        self.access(id, decode, || experts.parts(id))
-    }
-
-    fn access<'a>(
-        &'a mut self,
+    /// Resolve hits and admissions in cache order. A miss that bypasses
+    /// the host tier returns None so its file read can join a parallel upload.
+    pub fn access<'a>(
+        &mut self,
         id: usize,
         decode: bool,
         source: impl FnOnce() -> [&'a [u8]; 3],
-    ) -> [&'a [u8]; 3] {
+    ) -> Option<[&[u8]; 3]> {
         // Count only demand that reached this tier during decode. Age
         // history so one old topic cannot monopolize the RAM cache.
         if decode && self.capacity > 0 {
@@ -97,14 +96,13 @@ impl StreamCache {
             i
         } else {
             self.reads += 1;
-            let parts = source();
             if !decode || self.capacity == 0 {
-                return parts;
+                return None;
             }
             let i = if self.entries.len() < self.capacity {
                 let mut bytes = Vec::new();
                 if bytes.try_reserve_exact(EXPERT_BYTES).is_err() {
-                    return parts;
+                    return None;
                 }
                 self.entries.push(Entry { id, used: 0, bytes });
                 self.entries.len() - 1
@@ -118,7 +116,7 @@ impl StreamCache {
                 // Keep the incumbent on ties. Replacing it would copy a
                 // whole expert into RAM for an unproven single-use miss.
                 if self.frequency[id] <= self.frequency[victim.id] {
-                    return parts;
+                    return None;
                 }
                 self.evictions += 1;
                 i
@@ -126,7 +124,7 @@ impl StreamCache {
             let entry = &mut self.entries[i];
             entry.id = id;
             entry.bytes.clear();
-            for part in parts {
+            for part in source() {
                 entry.bytes.extend_from_slice(part);
             }
             i
@@ -135,9 +133,7 @@ impl StreamCache {
         if decode {
             e.used = self.clock;
         }
-        let (gate, rest) = e.bytes.split_at(GATE_BYTES);
-        let (up, down) = rest.split_at(GATE_BYTES);
-        [gate, up, down]
+        Some(e.parts())
     }
 }
 
@@ -175,13 +171,13 @@ mod tests {
         let mut cache = StreamCache::new(2);
         cache.access(1, true, || [&a[..], &b[..], &c[..]]);
         cache.access(2, true, || [&a[..], &b[..], &c[..]]);
-        assert_eq!(cache.access(1, true, || panic!()), source());
-        cache.access(4, false, || [&a[..], &b[..], &c[..]]);
+        assert_eq!(cache.access(1, true, || panic!()), Some(source()));
+        assert!(cache.access(4, false, || panic!()).is_none());
+        assert_eq!(cache.evictions, 0);
+        assert!(cache.access(3, true, || panic!()).is_none());
         assert_eq!(cache.evictions, 0);
         cache.access(3, true, || [&a[..], &b[..], &c[..]]);
-        assert_eq!(cache.evictions, 0);
-        cache.access(3, true, || [&a[..], &b[..], &c[..]]);
-        assert_eq!(cache.access(1, false, || panic!()), source());
+        assert_eq!(cache.access(1, false, || panic!()), Some(source()));
         assert_eq!((cache.hits, cache.reads, cache.evictions), (2, 5, 1));
         assert_eq!(cache.bytes(), 2 * EXPERT_BYTES as u64);
         assert!(cache.entries.iter().all(|e| e.id != 2));

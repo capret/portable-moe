@@ -233,6 +233,13 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
         let value = page + (64 + row % 64) * (format.target_words(1) / 2);
         kv[key] = word(signal(row + 131));
         kv[value] = word(signal(row + 273));
+        if format == KvCache::F16 {
+            for i in 128..256 {
+                let pair = word(signal(row + i)) | (word(signal(row + i + 73)) << 16);
+                kv[key + i * 64] = pair;
+                kv[value + i] = pair.rotate_left(16);
+            }
+        }
         if matches!(format, KvCache::Int8 | KvCache::Int4) {
             let offset = 512 / format.values_per_word();
             let scale = if format == KvCache::Int4 {
@@ -242,6 +249,19 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
             };
             kv[key + offset * 64] = scale.to_bits();
             kv[value + offset] = scale.to_bits();
+            if format == KvCache::Int8 {
+                // Exercise every scale and packed lane in the second KV head.
+                for i in 64..128 {
+                    let bytes = (i as u32).wrapping_mul(0x85eb_ca6b) ^ row as u32;
+                    kv[key + i * 64] = bytes;
+                    kv[value + i] = bytes.rotate_left(8);
+                }
+                for i in 4..8 {
+                    let s = (scale * (i as f32 * 0.125)).to_bits();
+                    kv[key + (offset + i) * 64] = s;
+                    kv[value + offset + i] = s;
+                }
+            }
         }
     }
     let (local, overflow) = kv.split_at(plan.gpu_rows / 64 * page_words);
@@ -292,6 +312,7 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
         2053,
         4095,
         4096,
+        tokens - 2,
         tokens - 1,
         tokens,
         tokens,
@@ -312,6 +333,14 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
         graph.write(r * STRIDE + IQ, &q);
         graph.write(r * STRIDE + QKV, &[16.]);
         graph.write(r * STRIDE + QKV + 1, &[0.; 8191]);
+        if matches!(format, KvCache::F16 | KvCache::Int8) {
+            for head in 8..16 {
+                let values = (0..512)
+                    .map(|i| signal(i + head * 117 + r))
+                    .collect::<Vec<_>>();
+                graph.write(r * STRIDE + QKV + head * 512, &values);
+            }
+        }
         queries.push(q);
     }
     let mut encoder = graph.encoder();
@@ -338,6 +367,27 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
         }
     }
     let y = graph.read(encoder, 43008, STRIDE, 1, n, &mut profiler)?;
+    if matches!(format, KvCache::F16 | KvCache::Int8) {
+        let multi = graph.read(graph.encoder(), 43008, STRIDE, 4096, n, &mut profiler)?;
+        // Compare every channel, including partially visible final pools.
+        let mut ungrouped = b.ops[5..].to_vec();
+        for op in &mut ungrouped {
+            op.single_head();
+        }
+        let mut encoder = graph.encoder();
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for op in &ungrouped {
+                op.run(&mut pass, n, false);
+            }
+        }
+        let single = graph.read(encoder, 43008, STRIDE, 4096, n, &mut profiler)?;
+        assert!(multi[2048..].iter().any(|v| v.abs() > 1e-5));
+        for (i, (&a, &b)) in multi.iter().zip(&single).enumerate() {
+            // The softmax and dequantization may contract into a single FMA.
+            assert!((a - b).abs() < 1e-6, "channel {i} grouped {a} single {b}");
+        }
+    }
     for (r, count) in counts.into_iter().enumerate() {
         let mut groups: Vec<_> = (0..count / 4).collect();
         if groups.len() > 512 {
@@ -392,6 +442,52 @@ fn sparse_reference(format: KvCache, tokens: usize, host: bool) -> Result<()> {
             "count {count} {} expected {expected}",
             y[r]
         );
+    }
+    Ok(())
+}
+
+// The query path only needs one row of scratch. Exercise large absolute
+// positions without allocating a million-token KV cache.
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn target_rope_positions() -> Result<()> {
+    let graph = DeviceGraph::new(crate::gpu::Gpu::open());
+    let checkpoint = Checkpoint::default();
+    let scale = graph.upload("unit RoPE scale", bytemuck::cast_slice(&[1.0f32; 256]));
+    let state = storage(&graph.device, "unused", 4);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &checkpoint,
+        state: &state,
+        prefix: String::new(),
+        ops: vec![],
+    };
+    b.dispatch("rope", 1, Some(&scale), [QKV as u32, 0, 512, 0]);
+    let positions = [0, 31, 2047, 33_010, 102_383, 204_779, 1_000_000];
+    for (i, &pos) in positions.iter().enumerate() {
+        graph.write(i * STRIDE + POSITION, &[pos as f32]);
+        graph.write(i * STRIDE + QKV, &[1.; 256]);
+    }
+    let mut encoder = graph.encoder();
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        b.ops[0].run(&mut pass, positions.len(), false);
+    }
+    let mut p = Profiler::new(&graph.device, &graph.queue, false);
+    let data = graph.read(encoder, QKV, STRIDE, 64, positions.len(), &mut p)?;
+    let rms = (1.0f32 + 1e-6).sqrt();
+    for (row, pos) in data.chunks_exact(64).zip(positions) {
+        for j in 0..32 {
+            let theta = pos as f32 * (1e7_f64.powf(-(j as f64) / 32.) as f32);
+            let (sn, cs) = theta.sin_cos();
+            for (k, want) in [(j, (cs - sn) / rms), (j + 32, (cs + sn) / rms)] {
+                assert!(
+                    (row[k] - want).abs() < 3e-5,
+                    "position {pos} channel {k}: {} expected {want}",
+                    row[k]
+                );
+            }
+        }
     }
     Ok(())
 }

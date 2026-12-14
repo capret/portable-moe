@@ -8,6 +8,19 @@ from pathlib import Path
 from statistics import median
 
 
+def dispatch_savings(row, batches, fused):
+    # Older trial logs predate projection fusion even on subgroup-capable adapters.
+    projected = row.get("projection_fusion", False)
+    if "projection_fusion" in row and projected is not (fused and row["subgroups"]):
+        raise ValueError("projection fusion disagrees with the decode plan")
+    if not fused:
+        return 0
+    per_pass = 40 * 4
+    if projected:
+        per_pass += 40 * 2 + 30 * 2
+    return batches * per_pass
+
+
 def check_recording(row, counts, gpu, wall_min, key):
     r = row["report"]
     inline_trial = row.get("compare_inline", False)
@@ -172,7 +185,7 @@ def load_trials(path, cases, rounds, isolate, schedule=False, recording=False,
                 fused = blocks or kernels or recording or variant in ("combined", "fusion")
                 grouped = blocks or kernels or recording or variant in ("combined", "grouped")
                 saved = r["saved_compute_passes"]
-                expected_fusions = sum(counts) * 40 * 4 if fused else 0
+                expected_fusions = dispatch_savings(row, sum(counts), fused)
                 per_batch = max(0, 4 * layers - 1) + 40 - layers
                 max_saved = sum(counts) * per_batch if grouped and not gpu else 0
                 if (experts or not r["short_windows"] or not row["fast_experts"]

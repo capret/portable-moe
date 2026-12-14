@@ -5,7 +5,7 @@ fn draft_pair_full(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_ind
     let chat=id.x%2u;
     let col=id.x-chat;
     let src=(u32(x[BATCH+1u])+chat*8u)*STRIDE+MIX;
-    packed_pair_dots(col,lane,D_WIDTH,true,src);
+    packed_pair_dots(col,col+1u,lane,D_WIDTH,4u,true,src);
     if(lane==0u){
         let start=LOGITS+chat*D_REGION+op.y*HEAD_SHARD+col;
         for(var j=0u;j<7u;j++){

@@ -110,15 +110,31 @@ fn route_one(@builtin(local_invocation_index) lane:u32) {
 // the expert ID until plan_window replaces it with the assigned slot.
 @compute @workgroup_size(256)
 fn route_rows(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index) lane:u32) {
-    _ = rank_experts(id.y,lane);
+    rank_row(id.y,lane,0u);
+}
+
+// A fully resident pool permanently stores expert i in slot i. Emit the
+// final feedback directly, without a slot map or a window planning pass.
+@compute @workgroup_size(256)
+fn route_resident(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index) lane:u32,
+                  @builtin(num_workgroups) groups:vec3u) {
+    rank_row(id.y,lane,groups.y);
+}
+
+fn rank_row(row:u32,lane:u32,resident_rows:u32) {
+    _ = rank_experts(row,lane);
     if(lane!=0u){return;}
     let probability=route_weights();
     for(var k=0u;k<8u;k++){
-        let assignment=id.y*8u+k;
+        let assignment=row*8u+k;
         let job=JOBS+3u*assignment;
         x[job]=f32(assignment);
         x[job+1u]=f32(chosen[k]);
         x[job+2u]=probability[k];
+        if(resident_rows>0u){
+            let feedback=RESULT+(op.y-RESULT)*resident_rows+assignment;
+            x[feedback]=select(f32(chosen[k]*257u),-1.0,probability[k]<0.0);
+        }
     }
 }
 

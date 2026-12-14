@@ -32,7 +32,7 @@ fn qsa_store(@builtin(global_invocation_id) id:vec3u) {
 fn index_norm(v:vec2f, lane:u32, pos:u32)->vec2f {
     let inv=inverseSqrt(reduce(lane,dot(v,v))/128.0+1e-6);
     let w=v*vec2f(fp(lane),fp(lane+64u))*inv;
-    let angle=f32(pos)*pow(10000000.0,-f32(lane%32u)/32.0);
+    let angle=target_angle(pos,lane);
     sums[lane]=w.x;
     workgroupBarrier();
     let pair=sums[lane^32u];
@@ -91,6 +91,40 @@ fn qsa_score(@builtin(global_invocation_id) id:vec3u) {
     x[POOL_SCORES+id.y*POOL_STRIDE+id.x]=dot(max(dots,vec4f(0.0)),vec4f(1.0));
 }
 
+// Four consecutive rows of a single prompt share the pooled keys.
+// Only the single-sequence contiguous layout uses this entry point.
+fn query_heads(i:u32)->vec4f {
+    return vec4f(x[i],x[i+128u],x[i+256u],x[i+384u]);
+}
+@compute @workgroup_size(64)
+fn qsa_four(@builtin(global_invocation_id) id:vec3u) {
+    let token=id.y*(4u*STRIDE);
+    let key=pooled_offset(token,id.x);
+    var pools:vec4u;
+    for(var i=0u;i<4u;i++){
+        pools[i]=(u32(x[token+i*STRIDE+POSITION])+1u)/4u;
+    }
+    let last=max(max(pools.x,pools.y),max(pools.z,pools.w));
+    if(last<=KEEP || id.x>=last){return;}
+    var a=vec4f(0.);
+    var b=vec4f(0.);
+    var c=vec4f(0.);
+    var d=vec4f(0.);
+    for(var j=0u;j<128u;j++){
+        let q=token+op.x+j;
+        let k=bitcast<f32>(kv_load(key+j*KEY_STRIDE));
+        a+=k*query_heads(q);
+        b+=k*query_heads(q+STRIDE);
+        c+=k*query_heads(q+2u*STRIDE);
+        d+=k*query_heads(q+3u*STRIDE);
+    }
+    let dst=POOL_SCORES+id.y*(4u*POOL_STRIDE)+id.x;
+    if(id.x<pools.x && pools.x>KEEP){x[dst]=dot(max(a,vec4f(0.)),vec4f(1.));}
+    if(id.x<pools.y && pools.y>KEEP){x[dst+POOL_STRIDE]=dot(max(b,vec4f(0.)),vec4f(1.));}
+    if(id.x<pools.z && pools.z>KEEP){x[dst+2u*POOL_STRIDE]=dot(max(c,vec4f(0.)),vec4f(1.));}
+    if(id.x<pools.w && pools.w>KEEP){x[dst+3u*POOL_STRIDE]=dot(max(d,vec4f(0.)),vec4f(1.));}
+}
+
 // Positive IEEE-754 scores sort as unsigned integers. Four histogram
 // passes find the 512th score. A final stable compaction emits the selected
 // pool IDs in sequence order, keeping earlier pools first on equal scores.
@@ -98,6 +132,7 @@ var<workgroup> qsa_bins:array<atomic<u32>,256>;
 var<workgroup> qsa_prefix:u32;
 var<workgroup> qsa_needed:u32;
 var<workgroup> qsa_offsets:array<vec2u,256>;
+var<workgroup> qsa_chunks:array<vec2u,16>;
 const PER_LANE=(POOLS+255u)/256u;
 // Bound thread-local storage even when the model declares millions of rows.
 const LOCAL_KEYS=min(PER_LANE,32u);
@@ -130,15 +165,22 @@ fn qsa_select(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) l
             }
         }
         workgroupBarrier();
-        if(lane==0u){
-            for(var d=256u;d>0u;d--){
-                let freq=atomicLoad(&qsa_bins[d-1u]);
-                if(freq>=qsa_needed){
-                    qsa_prefix|=(d-1u)<<shift;
-                    break;
-                }
-                qsa_needed-=freq;
-            }
+        // Locate the cutoff in parallel. Exactly one bin contains the
+        // remaining rank. Keep the counts in u32 even on very long inputs.
+        let freq=atomicLoad(&qsa_bins[lane]);
+        let need=qsa_needed;
+        if(lane<16u){
+            var chunk=0u;
+            for(var j=0u;j<16u;j++){chunk+=atomicLoad(&qsa_bins[lane*16u+j]);}
+            qsa_chunks[lane].x=chunk;
+        }
+        workgroupBarrier();
+        var higher=0u;
+        for(var i=lane/16u+1u;i<16u;i++){higher+=qsa_chunks[i].x;}
+        for(var j=lane+1u;j<(lane/16u+1u)*16u;j++){higher+=atomicLoad(&qsa_bins[j]);}
+        if(higher<need && higher+freq>=need){
+            qsa_prefix|=lane<<shift;
+            qsa_needed=need-higher;
         }
         mask|=255u<<shift;
         workgroupBarrier();
@@ -152,16 +194,15 @@ fn qsa_select(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) l
     }
     qsa_offsets[lane]=counts;
     workgroupBarrier();
-    if(lane==0u){
+    if(lane<16u){
         var sum=vec2u(0u);
-        for(var i=0u;i<256u;i++){
-            let here=qsa_offsets[i];
-            qsa_offsets[i]=sum;
-            sum+=here;
-        }
+        for(var i=0u;i<16u;i++){sum+=qsa_offsets[lane*16u+i];}
+        qsa_chunks[lane]=sum;
     }
     workgroupBarrier();
-    let prior=qsa_offsets[lane];
+    var prior=vec2u(0u);
+    for(var i=0u;i<lane/16u;i++){prior+=qsa_chunks[i];}
+    for(var i=lane/16u*16u;i<lane;i++){prior+=qsa_offsets[i];}
     var ties=prior.y;
     var dst=token+SELECTED+prior.x+min(ties,qsa_needed);
     for(var j=0u;j<n;j++){

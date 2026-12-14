@@ -3,7 +3,7 @@
 use super::*;
 use crate::qwen4::{
     DEFAULT_DIR, PrefillKernel,
-    device::{BATCH, Builder, STRIDE},
+    device::{BATCH, Builder, DOWN_COLUMNS, GATE_COLUMNS, STRIDE},
     gguf::Checkpoint,
     profile::{Profiler, Stage},
     routing::Experts,
@@ -69,6 +69,7 @@ fn resident_ops(
     checkpoint: &Checkpoint,
     layer: usize,
     slots: usize,
+    prompt: bool,
 ) -> Result<Vec<Dispatch>> {
     let experts = Experts::load(checkpoint, layer)?;
     let mut bytes = vec![];
@@ -87,6 +88,15 @@ fn resident_ops(
     };
     builder.dispatch("expert_gate_up", 512, Some(&pool), [0; 4]);
     builder.dispatch("expert_down", WIDTH, Some(&pool), [0; 4]);
+    if prompt && graph.packed_experts() {
+        let header = (JOBS - 1) as u32;
+        for (name, width) in [
+            ("packed_gate_up", 512 / GATE_COLUMNS as usize),
+            ("packed_down", WIDTH / DOWN_COLUMNS as usize),
+        ] {
+            builder.dispatch(name, width, Some(&pool), [header, 0, 0, 0]);
+        }
+    }
     let mut seed = 91u32;
     for t in 0..BATCH {
         let row: Vec<_> = (0..WIDTH)
@@ -111,8 +121,8 @@ fn decode_expert_sparse_waves() -> Result<()> {
     let checkpoint = Checkpoint::open(Path::new(DEFAULT_DIR))?;
     let guard = vec![f32::NAN; TOP * (512 + WIDTH)];
     for layer in [0, 21, 39] {
-        let ops = resident_ops(&graph, &checkpoint, layer, TOP)?;
-        let fast = Dispatch::decode_experts(&graph, &ops).unwrap();
+        let ops = resident_ops(&graph, &checkpoint, layer, TOP, true)?;
+        let fast = Dispatch::decode_experts(&graph, &ops[..2]).unwrap();
         for n in 1..=BATCH {
             let jobs: Vec<_> = assignments(n, n).into_iter().rev().step_by(3).collect();
             graph.write(JOBS, bytemuck::cast_slice(&jobs));
@@ -133,8 +143,18 @@ fn decode_expert_sparse_waves() -> Result<()> {
                 graph.read(encoder, HIDDEN, STRIDE, guard.len(), BATCH, &mut timer)
             };
             let expected = run(&ops[0], &ops[1])?;
-            for down in [&fast[1], &ops[1]] {
-                let actual = run(&fast[0], down)?;
+            let mut variants = vec![(&fast[0], &fast[1]), (&fast[0], &ops[1])];
+            if graph.packed_experts() {
+                variants.push((&ops[2], &ops[3]));
+            }
+            for (gate, down) in variants {
+                if gate.name == "packed_gate_up" {
+                    // Indirect waves supply an offset in the header. Ensure the
+                    // optimized pair honors nonzero starts as well as sparse ranks.
+                    graph.write(JOBS - 1, &[2.]);
+                    graph.write(JOBS + 6, bytemuck::cast_slice(&jobs));
+                }
+                let actual = run(gate, down)?;
                 for (t, row) in actual.chunks_exact(guard.len()).enumerate() {
                     for (i, &v) in row.iter().enumerate() {
                         let rank = if i < TOP * 512 {
@@ -169,7 +189,7 @@ fn time_decode_experts() -> Result<()> {
     assert!(timer.has_gpu_timers());
     let matrices = Matrices::compile_shape(&graph, ROWS, 16, "LOGITS", Matrices::STEPS)?;
     let checkpoint = Checkpoint::open(Path::new(DEFAULT_DIR))?;
-    let ops = resident_ops(&graph, &checkpoint, 21, BATCH * TOP)?;
+    let ops = resident_ops(&graph, &checkpoint, 21, BATCH * TOP, false)?;
     let fast = Dispatch::decode_experts(&graph, &ops).unwrap();
     let mut file = std::env::var_os("MOE_DECODE_TILES_FILE")
         .map(|path| OpenOptions::new().create_new(true).write(true).open(path))
@@ -178,7 +198,8 @@ fn time_decode_experts() -> Result<()> {
         writeln!(f, "rows,reuse,round,kernel,gate_us,down_us,relative_l2")?;
     }
     eprintln!("adapter {}", gpu.name());
-    const REPS: usize = 4;
+    let previous = Dispatch::previous_experts(&graph, &ops);
+    const REPS: usize = 8;
     for (n, reuse) in [
         (1, 1),
         (2, 1),
@@ -199,6 +220,7 @@ fn time_decode_experts() -> Result<()> {
         let mut reference = None;
         let mut variants = [
             ("standard", ops.as_slice(), false, vec![], 0.),
+            ("previous", previous.as_slice(), false, vec![], 0.),
             ("decode", fast.as_slice(), false, vec![], 0.),
             ("matrix", ops.as_slice(), true, vec![], 0.),
         ];
@@ -253,6 +275,81 @@ fn time_decode_experts() -> Result<()> {
             times.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
             let (g, d) = times[times.len() / 2];
             eprintln!("{n}/{reuse} {name}: {g:.1} + {d:.1} = {:.1} us", g + d);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "alternating decode-only A/B with Qwen4, DFlash 2 and subgroup support"]
+fn paired_expert_decode() -> Result<()> {
+    use crate::qwen4::{
+        CacheLayout, CachePolicy, ContextSize, DraftVocab, Engine, KvCache, LoadOptions, SlotCount,
+        VerifyWindow, bench::decode_cases,
+    };
+    use std::env;
+    let mut engine = Engine::load_configured(
+        Path::new(DEFAULT_DIR),
+        LoadOptions {
+            context: ContextSize::Fixed(2048),
+            kv_cache: KvCache::F16,
+            slots: SlotCount::Fixed(
+                env::var("MOE_SLOTS")
+                    .unwrap_or_else(|_| "80".into())
+                    .parse()?,
+            ),
+            cache_layout: CacheLayout::Tiered,
+            expert_host_mib: Some(
+                env::var("MOE_HOST_MIB")
+                    .unwrap_or_else(|_| "4096".into())
+                    .parse()?,
+            ),
+            gpu_layers: 40,
+            short_windows: true,
+            prefill_kernel: PrefillKernel::Matrix,
+            expert_kernel: ExpertKernel::Matrix,
+            dflash: true,
+            ..Default::default()
+        },
+    )?
+    .engine;
+    assert!(engine.graph.packed_experts());
+    engine.set_cache_policy(CachePolicy::Adaptive);
+    engine.set_transfer_overlap(true)?;
+    engine.set_draft_vocab(DraftVocab::Reduced)?;
+    engine.set_verify_window(VerifyWindow::Adaptive)?;
+
+    // Keep prompt execution identical, invalidate only evictable expert slots,
+    // and switch the direct decode pipelines without changing the weight pool.
+    for (case, prompt, limit) in decode_cases().filter(|(c, _, _)| matches!(*c, "log" | "json")) {
+        let draft = if case == "json" { 7 } else { 0 };
+        let mut reference = None;
+        let mut order = [false, true];
+        for round in 0..=4 {
+            for packed in order {
+                for layer in &mut engine.layers {
+                    layer.cache.invalidate();
+                    layer.select_expert_decode(&engine.graph, packed);
+                }
+                let r = engine.generate(&[("user", &prompt)], limit, draft, |_, _| true)?;
+                assert!(r.cached == 0 && !r.cancelled && r.neural_draft == (draft > 0));
+                let expected = reference
+                    .get_or_insert_with(|| (r.tokens.clone(), r.eos, r.accepted, r.decode_misses));
+                assert_eq!(
+                    (&r.tokens, r.eos, r.accepted, r.decode_misses),
+                    (&expected.0, expected.1, expected.2, expected.3)
+                );
+                eprintln!(
+                    "case={case} round={round} packed={packed} tokens={} accepted={} misses={} decode_tps={:.2}",
+                    r.tokens.len(),
+                    r.accepted,
+                    r.decode_misses,
+                    r.decode_per_second
+                );
+            }
+            if round > 0 {
+                order.reverse();
+            }
         }
     }
     Ok(())

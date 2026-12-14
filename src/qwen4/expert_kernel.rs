@@ -173,6 +173,9 @@ impl Tiles {
 #[derive(Clone)]
 pub(super) struct Matrices {
     pub overlap: Option<ComputePipeline>,
+    // Host-planned waves retain scalar jobs for sparsely selected experts.
+    // Use the same packed projections as the GPU's indirect planner.
+    scalar: Option<[(ComputePipeline, u32); 2]>,
     pub single: [ComputePipeline; 2],
     pub paired: [ComputePipeline; 2],
 }
@@ -188,13 +191,18 @@ impl Matrices {
     const STEPS: usize = 256 / 16;
 
     pub fn compile(graph: &DeviceGraph) -> Result<Self> {
+        // Keep the same 16-wide FP32 accumulation order. Loading four
+        // fragments ahead limits register pressure on fixed-width wave32.
+        // Other subgroup configurations retain the full 256-value block.
+        let ahead = if graph.fixed_wave32 { 4 } else { Self::STEPS };
         // Keep the production schedule identical to the reference for
         // prompt replay. A mixed fill/gate dispatch has intermittently
         // changed routing on the same input across warm requests.
         Ok(Self {
             overlap: None,
-            single: Self::compile_shape(graph, ROWS, 16, "LOGITS", Self::STEPS)?,
-            paired: Self::compile_shape(graph, 2 * ROWS, 16, "LOGITS", Self::STEPS)?,
+            scalar: graph.packed_projections(),
+            single: Self::compile_shape(graph, ROWS, 16, "LOGITS", ahead)?,
+            paired: Self::compile_shape(graph, 2 * ROWS, 16, "LOGITS", ahead)?,
         })
     }
 
@@ -209,6 +217,7 @@ impl Matrices {
     pub fn direct(graph: &DeviceGraph) -> Result<Self> {
         Ok(Self {
             overlap: None,
+            scalar: None,
             single: Self::compile_shape(graph, ROWS, 16, "LOGITS", 0)?,
             paired: Self::compile_shape(graph, 2 * ROWS, 16, "LOGITS", 0)?,
         })
@@ -218,6 +227,7 @@ impl Matrices {
     pub fn legacy(&self, graph: &DeviceGraph) -> Result<Self> {
         Ok(Self {
             overlap: None,
+            scalar: None,
             single: Self::compile_shape(graph, ROWS, 64, "JOBS", 0)?,
             paired: self.paired.clone(),
         })
@@ -240,6 +250,10 @@ impl Matrices {
         )
         .replace("LOGIT_OFFSET", &graph.logits.to_string())
         .replace("TILE_BODY", &Self::tile_body(ahead))
+        // A fixed 32-lane subgroup needs just one pair of accumulators.
+        // Keep the variable-width condition directly dependent on the
+        // uniform load so the shader validator can prove uniformity.
+        .replace("SECOND_TILE", if graph.fixed_wave32 { "false" } else { "groups==LANES/64u" })
         .replace("MATRIX_ROWS", &rows.to_string())
         .replace("TILE_DEPTH", &depth.to_string())
         .replace("TILE_BASE", tile_base)
@@ -321,7 +335,12 @@ impl Matrices {
     pub fn run(&self, pass: &mut ComputePass<'_>, ops: &[Dispatch], tiles: &Tiles) {
         for (i, op) in ops.iter().enumerate() {
             if tiles.scalar != 0 {
-                op.run(pass, tiles.scalar, false);
+                if let Some(scalar) = &self.scalar {
+                    let (pipeline, columns) = &scalar[i];
+                    op.run_expert_groups(pass, pipeline, tiles.scalar, *columns);
+                } else {
+                    op.run(pass, tiles.scalar, false);
+                }
             }
             if tiles.pairs != 0 {
                 op.run_matrix(pass, &self.paired[i], tiles.pairs);
@@ -428,7 +447,8 @@ mod tests {
     #[test]
     #[ignore = "requires a compatible Vulkan adapter and Qwen4 GGUF"]
     fn matrix_expert_parity() -> Result<()> {
-        let graph = DeviceGraph::new(PrefillKernel::Matrix.gpu()?);
+        let graph = DeviceGraph::with_short_windows(PrefillKernel::Matrix.gpu()?, true);
+        eprintln!("fixed wave32 = {}", graph.fixed_wave32);
         let pipes = Matrices::compile(&graph)?;
         let direct = Matrices::direct(&graph)?;
         let legacy = pipes.legacy(&graph)?;

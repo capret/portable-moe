@@ -5,7 +5,15 @@ use super::*;
 pub(super) fn uses_pages(name: &str) -> bool {
     matches!(
         name,
-        "rope" | "attention_scores" | "attention_values" | "qsa_store" | "qsa_pool" | "qsa_score"
+        "rope"
+            | "attention_scores"
+            | "attention_scores_eight"
+            | "attention_values"
+            | "attention_values_eight"
+            | "qsa_store"
+            | "qsa_pool"
+            | "qsa_score"
+            | "qsa_four"
     )
 }
 

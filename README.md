@@ -1,34 +1,67 @@
 # portable-moe
 
-Run **Qwen4-35B-A3B Q2_K** locally in Rust on wgpu and Vulkan. The native engine loads GGUF weights, routes experts between host RAM and GPU memory, and serves concurrent chats through a local React console. A separate Burn and CubeCL example lets you test a single quantized expert without downloading the full model.
+**How far can wgpu go for local LLM inference?** portable-moe is a Rust inference engine for Qwen4-35B-A3B that explores this question on AMD and NVIDIA GPUs. It runs the full model on a single Vulkan device, reads quantized GGUF weights directly and includes a local chat and monitoring console.
 
-[Documentation](docs/README.md) · [Model setup](docs/guides/native.md) · [Console](docs/guides/console.md) · [Benchmarks](docs/benchmarks/README.md) · [Development](docs/guides/development.md)
+[Quick start](#quick-start) · [Console](docs/guides/console.md) · [GPU kernels](docs/guides/kernels.md) · [Benchmarks](docs/benchmarks/README.md) · [Documentation](docs/README.md)
 
-See the [RTX 5090 comparison with llama.cpp and Basalt](docs/benchmarks/rtx-5090.md) for first-request timings and long-context accuracy, or the [RX 9070 XT results](docs/benchmarks/radeon/amd-tiered.md) for expert caching under a tighter memory budget.
+## Why wgpu?
+
+A mixture-of-experts model makes a useful test of GPU portability. At each of Qwen4’s 40 layers, a token uses only eight of 256 routed experts. The hard part is getting the right weights to the GPU in time. On a 16 GB card, even the quantized checkpoint is larger than VRAM.
+
+Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL shaders](src/qwen4/kernels/) read packed weights, route tokens and compute attention. The same implementation runs on both tested GPU families without requiring CUDA or ROCm. It selects kernels using the adapter’s features, subgroup sizes and memory limits.
+
+[Burn and CubeCL](docs/guides/development.md#single-expert-burn-test) provide a smaller experiment you can run independently. Burn manages tensors and activations. A custom CubeCL kernel computes quantized projections. The full Qwen4 engine uses wgpu directly for control over buffer placement and dispatch order.
+
+## What works well
+
+- **Models larger than VRAM.** The [expert cache](docs/guides/caching.md) keeps frequently used weights on the GPU and fetches missing experts from RAM or mapped GGUF files. With enough VRAM, all 10,240 routed experts can stay on the device.
+- **Different workloads on one engine.** [Cooperative matrices](docs/guides/kernels.md#cooperative-matrices-for-routed-experts) process groups of prompt tokens together. During generation, [packed kernels](docs/guides/kernels.md#packed-expert-projections) reuse compressed weights. Optional [DFlash 2](docs/guides/native.md#optional-dflash-2-decoding) lets Qwen4 verify several proposed tokens at once.
+- **Visible performance costs.** The [React console](docs/guides/console.md) shows prompt and decode rates, expert routing, memory usage and the request queue. [Continuous batching](docs/guides/continuous.md) lets up to eight chats share the model and a paged KV cache.
+
+## How fast is it?
+
+| GPU and test | Greedy decode | DFlash 2 decode |
+| --- | ---: | ---: |
+| [RX 9070 XT · Windows](docs/benchmarks/rx-9070-xt.md) · warmed inventory lookup | 102.0 tokens/s | 131.6 tokens/s |
+| [RTX 5090 · Linux](docs/benchmarks/rtx-5090.md) · first chat request | 147.0 tokens/s | 146.7 tokens/s |
+| RTX 5090 · first JSON request | 148.1 tokens/s | 377.2 tokens/s |
+
+The rows show how much speculation depends on the text. The Radeon numbers are medians of five timed requests. The GeForce numbers measure a first request after loading. The [platform reports](docs/benchmarks/README.md) include prompt processing, time to answer and competing engines on each machine.
+
+## Where it falls short
+
+- **Performance varies by workload.** On the RTX 5090 chat request, greedy portable-moe reached 147.0 tokens/s, compared with 136.3 for llama.cpp Vulkan, 184.6 for llama.cpp CUDA and 390.7 for Basalt. On the 50K lookup, portable-moe took 10.89 seconds to produce the first token and Basalt took 2.34 seconds. Basalt uses a different model pack and drafter. [Comparison details](docs/benchmarks/rtx-5090.md)
+- **Memory placement matters.** Fetching experts from host memory can dominate generation. Larger contexts and more simultaneous chats also leave less VRAM for expert weights. [Sizing guide](docs/guides/serving.md)
+- **Portability has a tested boundary.** The backend uses native Vulkan on Windows and Linux. Browser WebGPU, Metal and DirectX are unverified. The fastest paths require optional driver features. [Check your adapter](docs/guides/kernels.md#verify-cooperative-matrix-support)
+- **Narrow model support.** The full engine targets the Qwen4-35B-A3B Q2_K checkpoint, one GPU and greedy text generation with thinking disabled. It does not support sampling, images, tool calls or multi-GPU inference. Long-context accuracy depends on the task and KV precision.
 
 ## Quick start
 
-Install stable Rust, a native linker and a Vulkan driver. Windows builds use the MSVC toolchain. Run the synthetic check first to verify the adapter and compare the GPU output with the CPU reference.
+Install stable Rust, a native linker and a Vulkan driver. On Windows use the Rust MSVC toolchain with the Visual Studio C++ build tools. Run these commands from the repository root.
+
+### Check the GPU without downloading a model
 
 ```sh
 cargo run --release --locked -- info
 cargo run --release --locked -- check
 ```
 
+`info` reports the selected adapter and its capabilities. `check` compares a synthetic quantized expert against a CPU reference. For a real Qwen4 expert, the [Burn example](docs/guides/development.md#single-expert-burn-test) needs about 6 MiB of weights.
+
 ### Native Qwen4 generation
 
-Install the Hugging Face CLI and download the three [pinned Q2_K shards](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11) into the project directory. Allow about 28 GB of disk space for the weights. Keep the files unchanged while the engine has them mapped.
+Install the Hugging Face CLI and allow about 28 GB for the [three pinned shards](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). Keep them unchanged while the engine has them mapped.
 
 ```sh
 hf download ggml-org/Qwen4-35B-A3B-GGUF --revision a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11 --include "Qwen4-35B-A3B-Q2_K-*.gguf" --local-dir artifacts/qwen4-q2k
 cargo run --release --locked -- native --prompt "What is 17 + 25? Answer with just the number." --tokens 8
 ```
 
-The native path supports greedy text generation with thinking disabled. It targets this specific checkpoint. Other GGUF architectures, multimodal input and tool calls are outside its current scope.
+The first run uses the default kernels. See [accelerated Vulkan inference](docs/guides/native.md#accelerated-vulkan-inference) for the optional matrix and subgroup paths.
 
 ### Local console
 
-Build the frontend with Node 24 and pnpm, then open [localhost:8744](http://127.0.0.1:8744). The console shows request timings, concurrent slots, expert selection and memory use.
+Install Node.js 24 and pnpm 12. After the server starts, open [localhost:8744](http://127.0.0.1:8744).
 
 ```sh
 pnpm --dir web install --frozen-lockfile
@@ -36,29 +69,10 @@ pnpm --dir web build
 cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto
 ```
 
-## Tuning
-
-| Goal | Starting point |
-| --- | --- |
-| Fit the model to the available GPU | [Adaptive VRAM budgeting and expert placement](docs/guides/caching.md) |
-| Share KV memory across chats | [Continuous batching, context and KV precision](docs/guides/serving.md) |
-| Try speculative decoding | [DFlash 2 setup and token verification](docs/guides/native.md#optional-dflash-2-decoding) |
-| Check which kernels the adapter supports | [GPU features and profiling](docs/guides/kernels.md) |
-| Compare engines and reproduce results | [Benchmark reports and trial data](docs/benchmarks/README.md) |
-
-GPU memory requirements vary with context size, cache layout and optional kernels. Start with the default kernels. Select matrix acceleration only on a compatible adapter.
-
 ## Development
 
-```sh
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-python -m unittest discover -s tools
-```
-
-The [developer guide](docs/guides/development.md) maps the source tree and lists explicit hardware tests. Local weights, build products and raw request logs belong under ignored directories.
+See the [source map and test commands](docs/guides/development.md), [kernel profiling guide](docs/guides/kernels.md#profiling) and [comparison with Basalt](docs/guides/basalt-comparison.md).
 
 ## License
 
-[MIT](LICENSE). The [Bundled Basalt vocabulary](data/basalt/README.md) retains its upstream attribution and license. Model weights are downloaded separately and remain subject to their respective licenses.
+[MIT](LICENSE). The [bundled Basalt vocabulary](data/basalt/README.md) retains its upstream attribution and license. Model weights are downloaded separately and remain subject to their respective licenses.

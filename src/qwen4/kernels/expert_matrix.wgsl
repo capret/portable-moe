@@ -73,7 +73,7 @@ fn expert_tile(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index)
     var b1=a0;
     let col=group%2u*16u;
     let first_row=group/2u*16u;
-    let second=groups==LANES/64u;
+    let second=SECOND_TILE;
     let extra_col=select(16u,0u,PAIRED);
     let extra_row=select(0u,16u,PAIRED);
     let width=select(512u,2048u,gate);

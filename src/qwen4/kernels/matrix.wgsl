@@ -33,9 +33,15 @@ fn project_matrix(@builtin(workgroup_id) id:vec3u,
     var c01=c00;
     var c10=c00;
     var c11=c00;
+    // Hyperconnection down projections have 256 compressed features
+    // followed by four injection gains. The last workgroup has a valid
+    // 16x16 multiply but only four columns to store. Every matrix binding
+    // covers exactly one weight tensor. Count its length in halfwords.
+    let halfwords=select(op.z,op.z/32u*17u,op.w==8u);
+    let columns=min(32u,arrayLength(&weights)*2u/halfwords-id.x*32u);
     let m=group*16u;
     for (var k=0u; k<op.z; k+=32u) {
-        stage(id,lane,k);
+        stage(id,lane,k,columns);
         workgroupBarrier();
         for (var s=0u; s<32u; s+=16u) {
             let a0=coopLoadT<MatrixA>(&left[m*32u+s],32u);
@@ -60,7 +66,7 @@ fn project_matrix(@builtin(workgroup_id) id:vec3u,
     workgroupBarrier();
     for (var i=lane; i<1024u; i+=64u) {
         let t=id.y*32u+i/32u;
-        if (t<u32(x[273u])) {
+        if (t<u32(x[273u]) && i%32u<columns) {
             x[t*STRIDE+op.y+id.x*32u+i%32u]=product[i];
         }
     }

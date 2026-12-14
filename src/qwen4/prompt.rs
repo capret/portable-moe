@@ -46,7 +46,13 @@ impl PrefillRouting {
         );
         Ok(())
     }
-    pub(super) fn eligible(self, rows: usize, capacity: usize, all_matrix_layers: bool) -> bool {
+    pub(super) fn eligible(
+        self,
+        rows: usize,
+        capacity: usize,
+        all_matrix_layers: bool,
+        resident: bool,
+    ) -> bool {
         rows > super::BATCH
             && capacity >= MIN_SLOTS
             && match self {
@@ -55,7 +61,10 @@ impl PrefillRouting {
                 // The extra planning work can outweigh the waits on medium
                 // warm batches. Long prompts require the corrected ranker
                 // and a packed bank on every layer to opt in automatically.
-                Self::Auto => rows < super::prefill::MIN_ROWS || (all_matrix_layers && rows >= 512),
+                Self::Auto => {
+                    rows < super::prefill::MIN_ROWS
+                        || (all_matrix_layers && (rows >= 512 || resident))
+                }
             }
     }
 }
@@ -68,18 +77,21 @@ fn prompt_routing_limits() {
     assert!(Gpu.validate(0, 64).is_err() && Gpu.validate(40, 63).is_err());
     assert!(Gpu.validate(1, 64).is_ok() && Auto.validate(0, 8).is_ok());
     for policy in [Auto, Cpu, Gpu] {
-        assert!(!policy.eligible(8, 256, true));
-        assert!(!policy.eligible(37, 63, false));
-        assert!(!policy.eligible(614, 63, true));
+        assert!(!policy.eligible(8, 256, true, false));
+        assert!(!policy.eligible(37, 63, false, false));
+        assert!(!policy.eligible(614, 63, true, false));
     }
-    assert!(!Cpu.eligible(37, 64, false));
-    assert!(!Cpu.eligible(614, 64, true));
-    assert!(Auto.eligible(9, 64, false) && Auto.eligible(63, 64, true));
-    assert!(!Auto.eligible(64, 64, true));
-    assert!(!Auto.eligible(511, 64, true));
-    assert!(Auto.eligible(512, 64, true));
-    assert!(!Auto.eligible(614, 64, false));
-    assert!(Gpu.eligible(MAX_PREFILL, 64, false));
+    assert!(!Cpu.eligible(37, 64, false, false));
+    assert!(!Cpu.eligible(614, 64, true, false));
+    assert!(Auto.eligible(9, 64, false, false) && Auto.eligible(63, 64, true, false));
+    assert!(!Auto.eligible(64, 64, true, false));
+    assert!(!Auto.eligible(511, 64, true, false));
+    assert!(Auto.eligible(512, 64, true, false));
+    assert!(Auto.eligible(64, 64, true, true));
+    assert!(!Cpu.eligible(64, 64, true, true));
+    assert!(!Auto.eligible(64, 64, false, true));
+    assert!(!Auto.eligible(614, 64, false, false));
+    assert!(Gpu.eligible(MAX_PREFILL, 64, false, false));
 }
 
 const fn max_waves(cap: usize, unique: usize) -> usize {
@@ -95,12 +107,15 @@ pub(super) const FEEDBACK: usize = 16384;
 const MAPS: usize = FEEDBACK + LAYERS * MAX_PREFILL * TOP;
 const _: () = assert!(MOVES + 2 * EXPERTS <= FEEDBACK);
 pub(super) const RANKS: usize = MAPS + LAYERS * PROMPT_MAP_LEN;
-const _: () = assert!(RANKS + MAX_PREFILL * EXPERTS <= (super::BATCH - 1) * VOCAB);
+pub(super) const RANK_WORDS: usize = MAX_PREFILL * EXPERTS;
+pub(super) const COUNT_WORDS: usize = MAX_PREFILL.div_ceil(32) * EXPERTS;
+const _: () = assert!(RANKS + RANK_WORDS + COUNT_WORDS + 3 * EXPERTS <= (super::BATCH - 1) * VOCAB);
 
 pub(super) struct Planner {
     pub plan: Vec<Dispatch>,
     verify: Vec<Dispatch>,
     waves: Vec<Dispatch>,
+    resident: bool,
     args: Buffer,
 }
 
@@ -192,27 +207,41 @@ impl Planner {
             .prompt_weights
             .get_or_init(|| softmax_table(graph, graph.expert_matrices.is_some()));
         b.dispatch("rank_prompt", 1, Some(weights), [0; 4]);
-        b.dispatch("plan_prompt", 1, None, params);
+        if bank == &graph.dummy {
+            b.dispatch("resident_count", 1, None, params);
+            b.dispatch("resident_plan", 1, None, params);
+            b.dispatch("resident_scatter", 1, None, params);
+        } else {
+            b.dispatch("plan_prompt", 1, None, params);
+        }
         let plan = std::mem::take(&mut b.ops);
         b.op("rank_grouped_window", 1);
-        b.ops.push(plan[1].clone());
+        b.dispatch("plan_prompt", 1, None, params);
         let verify = std::mem::take(&mut b.ops);
         let capacity = pool.size() as usize / (words * 4);
         assert!((super::layout::MIN_POOL..=EXPERTS).contains(&capacity));
         let count = max_waves(capacity, EXPERTS);
+        let resident = bank == &graph.dummy;
         for wave in 0..count {
             let mut p = params;
             p[0] = (base + HEADERS + wave * HEADER_WORDS) as u32;
             b.state = pool;
             b.dispatch("fill_prompt", 1, Some(bank), p);
             b.state = &graph.dummy;
-            b.dispatch("prompt_gate_up", 1, Some(pool), p);
-            b.dispatch("prompt_down", 1, Some(pool), p);
+            let projections = if graph.packed_experts() {
+                ["packed_gate_up", "packed_down"]
+            } else {
+                ["prompt_gate_up", "prompt_down"]
+            };
+            for kernel in projections {
+                b.dispatch(kernel, 1, Some(pool), p);
+            }
         }
         Self {
             plan,
             verify,
             waves: b.ops,
+            resident,
             args,
         }
     }
@@ -234,9 +263,12 @@ impl Planner {
         let count = max_waves(super::layout::MIN_POOL, (rows * TOP).min(EXPERTS));
         for (w, ops) in self.waves.chunks_exact(3).take(count).enumerate() {
             let offset = |i: usize| ((w * WORDS_PER_WAVE + i * 3) * 4) as u64;
-            ops[0].indirect(&mut pass, &self.args, offset(0));
+            if !self.resident {
+                ops[0].indirect(&mut pass, &self.args, offset(0));
+            }
             for (i, op) in ops[1..].iter().enumerate() {
-                if i == 0
+                if !self.resident
+                    && i == 0
                     && let Some(overlap) = matrices.and_then(|p| p.overlap.as_ref())
                 {
                     ops[0].indirect_with(&mut pass, overlap, &self.args, offset(1));
@@ -261,6 +293,11 @@ pub(super) fn map_offset(graph: &DeviceGraph, index: usize) -> usize {
 // Reuse the prompt map region during wide verification. Each layer reads
 // either a compact victim list or the full map for multiple upload waves.
 pub fn prepare(graph: &DeviceGraph, layers: &[Layer], rows: usize) {
+    // Both the resident prompt planner and the direct verification
+    // kernel use identity slots. Neither consults heat or eviction maps.
+    if layers.iter().all(|l| l.cache.permanent()) {
+        return;
+    }
     let mut maps = vec![0.; PROMPT_MAP_LEN * layers.len()];
     for (layer, map) in layers.iter().zip(maps.chunks_exact_mut(PROMPT_MAP_LEN)) {
         if graph.active_mask != 0 && layer.cache.fits_window(rows) {
@@ -477,7 +514,7 @@ fn interleaved_expert_parity() -> Result<()> {
     const CAP: usize = 44;
     const PARTS: usize = 64096;
     const MIX: usize = 25600;
-    let graph = DeviceGraph::new(PrefillKernel::Matrix.gpu()?);
+    let graph = DeviceGraph::with_short_windows(PrefillKernel::Matrix.gpu()?, true);
     let pipes = Matrices::compile(&graph)?.interleaved(&graph)?;
     graph
         .prompt_weights
@@ -585,12 +622,23 @@ fn interleaved_expert_parity() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan"]
 fn prompt_plan_matches_cpu() -> Result<()> {
+    check_prompt_plan(false)?;
+    check_prompt_plan(true)
+}
+
+#[cfg(test)]
+fn check_prompt_plan(short_windows: bool) -> Result<()> {
     use super::{
         CachePolicy,
         cache::route,
-        device::{BATCH_INFO, JOBS, STRIDE, storage},
+        device::{BATCH_INFO, DOWN_COLUMNS, GATE_COLUMNS, JOBS, STRIDE, storage},
     };
-    let graph = DeviceGraph::new(crate::gpu::Gpu::open());
+    let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), short_windows);
+    let (gate_groups, down_groups) = if graph.packed_experts() {
+        (512 / GATE_COLUMNS, 2048 / DOWN_COLUMNS)
+    } else {
+        (512, 2048)
+    };
     graph
         .prompt_weights
         .get_or_init(|| softmax_table(&graph, true));
@@ -602,11 +650,26 @@ fn prompt_plan_matches_cpu() -> Result<()> {
         .collect();
     let bank = graph.upload("prompt test bank", bytemuck::cast_slice(&weights));
     let base = graph.logits + VOCAB;
-    for cap in [44, 48, 52, 56, 64, 79, 128, 256] {
+    for (cap, permanent) in [44, 48, 52, 56, 64, 79, 128, 256]
+        .into_iter()
+        .map(|n| (n, false))
+        .chain([(EXPERTS, true)])
+    {
         let pool = storage(&graph.device, "prompt test pool", cap * WORDS * 4);
-        let planner = Planner::new(&graph, &Checkpoint::default(), &bank, &pool, INDEX, WORDS);
+        let backing = if permanent {
+            graph
+                .queue
+                .write_buffer(&pool, 0, bytemuck::cast_slice(&weights));
+            &graph.dummy
+        } else {
+            &bank
+        };
+        let planner = Planner::new(&graph, &Checkpoint::default(), backing, &pool, INDEX, WORDS);
         for policy in [CachePolicy::Lru, CachePolicy::Adaptive] {
             let mut cache = Cache::new(cap);
+            if permanent {
+                cache.mark_resident();
+            }
             cache.set_policy(policy);
             for (step, n) in [
                 9,
@@ -763,8 +826,8 @@ fn prompt_plan_matches_cpu() -> Result<()> {
                         (group.len(), 0, 0)
                     };
                     for (chunk, (width, size)) in counts[3..].chunks_exact(3).zip([
-                        (512, scalar),
-                        (2048, scalar),
+                        (gate_groups, scalar),
+                        (down_groups, scalar),
                         (16, pairs),
                         (64, pairs),
                         (16, singles),

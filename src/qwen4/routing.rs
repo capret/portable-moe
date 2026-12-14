@@ -6,6 +6,7 @@ use super::{
     device::{BATCH, Builder, DeviceGraph, Dispatch, JOBS, RESULT, STRIDE, TARGET_ROWS},
     gguf::{Checkpoint, Q2K, Q4K},
     profile::{Profiler, ms},
+    staging::{CHUNK, fill_bank},
 };
 use anyhow::{Result, ensure};
 use std::time::Instant;
@@ -53,8 +54,8 @@ impl Router {
         }
     }
 
-    /// Upload the exact GGUF byte representation once. Bound staging to
-    /// eight experts, even when consecutive layers are fully resident.
+    /// Pipeline two bounded upload chunks so CPU packing can overlap the
+    /// previous copy. Drain both before releasing any layer's file views.
     pub(super) fn load_resident(
         graph: &DeviceGraph,
         weights: &Checkpoint,
@@ -66,27 +67,31 @@ impl Router {
             "resident pool must fit all experts"
         );
         let experts = Experts::load(weights, index)?;
-        const CHUNK: usize = 8;
+        let mut previous = None;
+        let bytes = wgpu::BufferSize::new((CHUNK * EXPERT_BYTES) as u64).unwrap();
+        let mut belt = wgpu::util::StagingBelt::new(graph.device.clone(), bytes.get());
         for first in (0..EXPERTS).step_by(CHUNK) {
-            let mut dst = graph
-                .queue
-                .write_buffer_with(
-                    pool,
-                    (first * EXPERT_BYTES) as u64,
-                    wgpu::BufferSize::new((CHUNK * EXPERT_BYTES) as u64).unwrap(),
-                )
-                .ok_or_else(|| anyhow::anyhow!("staging resident experts for layer {index}"))?;
-            let mut offset = 0;
-            for id in first..first + CHUNK {
-                for part in experts.parts(id) {
-                    dst.slice(offset..offset + part.len()).copy_from_slice(part);
-                    offset += part.len();
-                }
+            let mut encoder = graph.encoder();
+            let dst = belt.allocate(bytes, wgpu::BufferSize::new(wgpu::MAP_ALIGNMENT).unwrap());
+            encoder.copy_buffer_to_buffer(
+                dst.buffer(),
+                dst.offset(),
+                pool,
+                (first * EXPERT_BYTES) as u64,
+                bytes.get(),
+            );
+            fill_bank(dst, &experts, first, CHUNK);
+            belt.finish();
+            let submitted = graph.queue.submit([encoder.finish()]);
+            belt.recall();
+            if let Some(index) = previous.replace(submitted) {
+                graph.device.poll(PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: None,
+                })?;
             }
-            drop(dst);
-            graph.queue.submit([]);
-            graph.device.poll(PollType::wait_indefinitely())?;
         }
+        graph.device.poll(PollType::wait_indefinitely())?;
         Ok(())
     }
 
@@ -106,37 +111,25 @@ impl Router {
                     .min(device.limits().max_buffer_size),
             "GPU routing requires a 312 MiB storage binding"
         );
-        let experts = Experts::load(checkpoint, index)?;
         // MAP_READ requests host-cached memory on wgpu's Vulkan backend.
-        // MAP_WRITE can prefer device-local BAR memory. Map at creation for
-        // initialization only, then keep the bank immutable and GPU accessible.
+        // Mapping at creation without MAP_WRITE would allocate and clear
+        // another full bank. Use the bounded pool upload pipeline instead.
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let backing = device.create_buffer(&BufferDescriptor {
             label: Some("Qwen4 host-visible expert bank"),
             size: BANK_BYTES as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
+            usage: BufferUsages::MAP_READ
+                | BufferUsages::STORAGE
+                | BufferUsages::COPY_SRC
+                | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         if let Some(err) = cubecl::future::block_on(allocation.pop()) {
             anyhow::bail!(
                 "allocating expert bank for layer {index} failed, reduce --gpu-route-layers ({err})"
             );
         }
-        {
-            let mut view = backing.slice(..).get_mapped_range_mut();
-            let mut offset = 0;
-            for id in 0..EXPERTS {
-                for part in experts.parts(id) {
-                    view.slice(offset..offset + part.len())
-                        .copy_from_slice(part);
-                    offset += part.len();
-                }
-            }
-        }
-        backing.unmap();
-        // Bound the amount of temporary initialization memory to one bank.
-        graph.queue.submit([]);
-        device.poll(PollType::wait_indefinitely())?;
+        Self::load_resident(graph, checkpoint, index, &backing)?;
         Ok(backing)
     }
 
@@ -160,29 +153,28 @@ impl Router {
             (EXPERT_BYTES / 4) as u32,
             GROUPS as u32,
         ];
-        b.dispatch("route_one", 1, None, params);
-        b.dispatch("fill_slots", GROUPS, Some(&backing), params);
-        let mut ops = std::mem::take(&mut b.ops);
-        b.dispatch("route_rows", 1, None, params);
-        b.dispatch("plan_window", 1, None, params);
-        b.ops.push(ops[1].clone());
+        let (mut ops, mut window, mut wide) = if backing == graph.dummy {
+            b.dispatch("route_resident", 1, None, params);
+            (b.ops.clone(), b.ops.clone(), b.ops)
+        } else {
+            b.dispatch("route_one", 1, None, params);
+            b.dispatch("fill_slots", GROUPS, Some(&backing), params);
+            let ops = std::mem::take(&mut b.ops);
+            b.dispatch("route_rows", 1, None, params);
+            b.dispatch("plan_window", 1, None, params);
+            b.ops.push(ops[1].clone());
+            let window = std::mem::take(&mut b.ops);
+            let mut wide = window.clone();
+            let mut wide_params = params;
+            wide_params[0] = super::prompt::map_offset(graph, index) as u32;
+            b.dispatch("plan_wide", 1, None, wide_params);
+            wide[1] = b.ops.pop().unwrap();
+            (ops, window, wide)
+        };
         if graph.short_windows() {
-            for op in ops.iter_mut().chain(&mut b.ops) {
+            for op in ops.iter_mut().chain(&mut window).chain(&mut wide) {
                 op.select_route(graph, true, false);
             }
-        }
-        let mut window = std::mem::take(&mut b.ops);
-        let mut wide = window.clone();
-        let mut wide_params = params;
-        wide_params[0] = super::prompt::map_offset(graph, index) as u32;
-        b.dispatch("plan_wide", 1, None, wide_params);
-        wide[1] = b.ops.pop().unwrap();
-        if backing == graph.dummy {
-            // Every expert is already in its identity slot. Omit fill
-            // dispatches completely, including packed verification windows.
-            ops.pop();
-            window.pop();
-            wide.pop();
         }
         Self {
             ops,
@@ -357,6 +349,51 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn resident_routes_match_cpu() -> Result<()> {
+        let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
+        let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
+        let pool = storage(&graph.device, "test slots", 16);
+        let index = LAYERS - 1;
+        let router = Router::bind(
+            &graph,
+            &Checkpoint::default(),
+            index,
+            &pool,
+            graph.dummy.clone(),
+        );
+        let mut cache = Cache::new(EXPERTS);
+        cache.mark_resident();
+        for n in [1, 2, 4, BATCH, TARGET_ROWS] {
+            let mut expected = vec![];
+            for row in 0..n {
+                let scores: Vec<_> = (0..EXPERTS)
+                    .map(|i| ((i * 13 + row * 17) % 49) as f32)
+                    .collect();
+                expected.extend(route(&scores)?);
+                graph.write(row * STRIDE, &scores);
+            }
+            let ops = router.decode(n);
+            assert_eq!(ops.len(), 1);
+            let mut encoder = graph.encoder();
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                ops[0].run(&mut pass, n * TOP, false);
+            }
+            let end = RESULT + n * (1 + LAYERS * TOP);
+            let data = graph.read(encoder, JOBS, 1, end - JOBS, 1, &mut profiler)?;
+            let ids = commit(&mut cache, &data[data.len() - n * TOP..], &mut profiler)?;
+            for (k, (id, probability)) in expected.into_iter().enumerate() {
+                assert_eq!(ids[k], id);
+                assert_eq!(&data[3 * k..3 * k + 2], &[k as f32, id as f32]);
+                assert!((data[3 * k + 2] - probability).abs() < 1e-6);
+            }
+        }
+        assert_eq!(cache.misses, 0);
         Ok(())
     }
 

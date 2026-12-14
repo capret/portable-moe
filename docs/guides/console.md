@@ -1,31 +1,51 @@
 # Local monitoring console
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Native model setup](native.md) · [Serving settings](serving.md)
 
-## Monitoring console
+The Rust server provides the local API and serves a React and TypeScript interface built with Vite, Tailwind and shadcn/ui. Native mode runs Qwen4 directly. Reference mode monitors a separate llama.cpp server.
 
-The console is a React and TypeScript app built with Vite, Tailwind and shadcn/ui. From the project root, build the single-file frontend once with Node 24 and pnpm 12. Rebuild after changing the UI. Rust serves the result on **http://127.0.0.1:8742**.
+## Start the native console
+
+Download the [Q2_K shards](native.md#native-qwen4-generation) first. From the project root, build the web app with Node.js 24 and pnpm 12. Repeat the build after changing the UI.
 
 ```powershell
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
+cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto
 ```
 
-For the Rust engine, start the console on a free local port. Use the model dropdown to release GPU memory or reload the model. The routing panel groups 32 experts per cell and eight cells per layer. Hover to inspect selection counts and residency. The Requests result view includes cache counts, draft acceptance, full and partial state commit counts and generated IDs. Chat settings control cache policy, draft length and profiling. The native HTTP service accepts console jobs at `POST /api/runs` and reports progress at `GET /api/state`. The OpenAI-compatible endpoint is available only with the separate reference server.
+Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads the engine. The example lets the engine [size the expert cache](caching.md#adaptive-vram-and-bounded-host-caching) and [choose concurrency](continuous.md#choosing-concurrency). Omit those two options for a fixed 64 slots per layer and one running request.
+
+## Inspect a request
+
+1. In **Chat**, send a message. Choose the cache policy, draft length and optional [stage profiling](kernels.md#profiling) in **Settings**.
+2. In **Console**, watch prompt processing and generation separately. Each cell of the native expert grid covers 32 experts. Hover over a cell to see selections and residency. Each layer has eight cells.
+3. In **Requests**, open the result to check input and output tokens, cache misses, accepted drafts, state commits and timings. The console retains 48 runs in memory. Clearing the list preserves server totals.
+
+**Console** shows live or per-request rates, the queue, slots, prompt cache, hardware, logs and the native expert test. Use keys 1–5 to switch panels or L for logs. Click the totals in the footer to estimate costs with local prices. The Windows sampler reads system counters and supported AMD ADL sensors. Missing measurements appear as a dash.
+
+**Chat** stores transcripts and unsent drafts in the current browser tab. Continuous mode lets you switch between up to eight conversations during generation. **New chat** clears the selected transcript and draft. Send a stable `session_id` with full message history to use [prefix caching](continuous.md#pool-and-scheduling-rules) from an API client.
+
+**Benchmark** runs conversational, structured, prose and long-prompt tests with prompt caching disabled. The local fixtures fit a 4,096-token context. Export the timings with **Save JSON**. **Share** produces a PNG of peak rates in the retained request history.
+
+## Local API
+
+The native service accepts jobs at `POST /api/runs` and reports progress at `GET /api/state`. Use `POST /api/model` to [configure a stopped engine](context.md#api-and-diagnostics). The OpenAI-compatible endpoint requires the separate reference server.
+
+When the model shows **Ready**, use a second terminal to check an arithmetic answer and an inventory lookup.
 
 ```powershell
-cargo run --release --locked -- console --native --port 8744
-# From a second terminal after the model shows Ready
 python tools/smoke_qwen.py --native --port 8744 --output artifacts/results/qwen4-native-smoke.json
 ```
 
-With the checkpoint and Windows Vulkan binaries in the default directories, run `cargo run --release --locked -- console --managed` to launch both processes. The model dropdown loads and unloads Qwen4 and copies the local API address. On Windows, closing the managed console also releases the model process. If you already started the server with `tools/start_qwen_server.ps1`, use `cargo run --release --locked -- console` to attach to it. The native expert tab works independently.
+## Monitor llama.cpp
 
-- **Console** shows live or per-request rates, the queue, slots, prompt cache, hardware, logs and the native expert test. Use keys 1–5 to switch panels or L for logs. Click the totals in the footer to estimate costs with local prices. The Windows sampler reads system counters and supported AMD ADL sensors. Missing measurements appear as a dash.
-- **Requests** keeps 48 console runs in memory and exposes their transcript, session ID, JSON input, output and timings. Use J and K to select a run, 1–3 to change the detail view, and C to copy. Clearing this history preserves server totals.
-- **Chat** stores transcripts and unsent drafts in the current browser tab. Continuous mode lets you switch between up to eight conversations during generation. **New chat** clears the selected transcript and draft. Send a stable `session_id` with full message history to use [prefix caching](../benchmarks/radeon/amd-sessions.md) from an API client.
-- **Benchmark** runs conversational, structured, prose and long-prompt tests with prompt caching disabled. The local fixtures fit the 4,096-token context. Export the timings with **Save JSON**. **Share** produces a PNG of peak rates in the retained request history.
+With the [Windows Vulkan binaries](measurements.md#llamacpp-vulkan) and checkpoint in their default directories, run `cargo run --release --locked -- console --managed`. The model menu controls the server and provides its local API address. Closing the managed console on Windows also releases the model process.
 
-Managed mode parses the last 100 completed tasks from llama.cpp timing logs, including direct API requests. The inspector can show message bodies only for console requests. The placement grid groups routed expert weights by transformer layer using startup device assignments and tensor buffer overrides. Each group represents one layer. The llama.cpp placement grid is static. The native routing panel uses live selection counts from Rust. [Basalt console source](https://github.com/jesdga95/basalt/tree/main/serve/web)
+To attach to a server started by [the standalone launcher](../../tools/start_qwen_server.ps1), run `cargo run --release --locked -- console`. Use `--llama-port` to override port 8743.
 
-Use `console --port 8742 --llama-port 8743 --expert PATH` to select another loopback port or expert file. The standalone launcher accepts `-Port`, `-ServerExe` and `-FirstShard`. For frontend development, keep the Rust console on its default port and run `pnpm --dir web dev`. Vite proxies local API requests to Rust. Run `pnpm --dir web check` for TypeScript diagnostics.
+Managed mode parses the last 100 completed tasks from the llama.cpp timing logs. Direct API requests appear in the timings. Message bodies are available only for requests made through the console. The placement grid shows one layer per group using startup device assignments and buffer overrides. Only native mode provides live expert selections.
+
+## Frontend development
+
+Start the Rust console on its default port, 8742, then run `pnpm --dir web dev`. Vite proxies local API requests to Rust. Run `pnpm --dir web check` for TypeScript diagnostics. The [Basalt web console](https://github.com/jesdga95/basalt/tree/main/serve/web) is a design reference.

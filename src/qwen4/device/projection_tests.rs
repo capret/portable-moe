@@ -100,7 +100,7 @@ fn compare_verification_matrices() -> Result<()> {
         let base = if head { graph.logits + 23 } else { 30000 };
         let stride = if head { VOCAB } else { STRIDE };
         let data = checkpoint.data(name, &[cols, if head { VOCAB } else { rows }], Q8)?;
-        let weight = graph.upload(name, &data[..rows * cols / 32 * 34]);
+        let weight = graph.upload_q8(name, &[&data[..rows * cols / 32 * 34]]);
         let mut builder = Builder {
             graph: &graph,
             checkpoint: &checkpoint,
@@ -185,6 +185,67 @@ fn compare_verification_matrices() -> Result<()> {
                     s[s.len() / 2]
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+// Select one input dimension at a time. The result is an independent
+// lookup into the original GGUF block, even when all GPU kernels use
+// the reordered representation. Include a split between stacked rows.
+#[test]
+#[ignore = "requires Vulkan"]
+fn aligned_q8_matches_gguf() -> Result<()> {
+    const WIDTH: usize = 2048;
+    const ROWS: usize = 8;
+    const OUT: usize = 6000;
+    let graph = DeviceGraph::with_short_windows(crate::gpu::Gpu::open(), true);
+    let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
+    let mut raw = Vec::new();
+    for i in 0..ROWS * WIDTH / 32 {
+        raw.extend(half::f16::from_f32((i + 1) as f32 / 256.).to_le_bytes());
+        raw.extend((0..32).map(|k| (73 * i + 251 * k) as u8));
+    }
+    let (first, second) = raw.split_at(3 * WIDTH / 32 * 34);
+    let weights = graph.upload_q8("Q8 test stripe", &[first, second]);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &Checkpoint::default(),
+        state: &graph.dummy,
+        prefix: String::new(),
+        ops: vec![],
+    };
+    b.dispatch(
+        "project",
+        ROWS,
+        Some(&weights),
+        [1024, OUT as u32, WIDTH as u32, Q8],
+    );
+    let op = b.ops.pop().unwrap();
+    // Walk all 256 positions in a stripe across different input blocks.
+    for (start, n) in [(0, 1), (63, 8), (0, 64), (64, 64), (128, 64), (192, 64)] {
+        let index = |i: usize| i + (i % 8) * 256;
+        graph.write(BATCH_INFO, &[n as f32, 0.]);
+        for t in 0..n {
+            let mut one = [0.; WIDTH];
+            one[index(start + t)] = 1.;
+            graph.write(STRIDE * t + 1024, &one);
+        }
+        let mut enc = graph.encoder();
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            op.run(&mut pass, n, true);
+        }
+        let actual = graph.read(enc, OUT, STRIDE, ROWS, n, &mut profiler)?;
+        for (i, value) in actual.into_iter().enumerate() {
+            let pos = (i % ROWS) * WIDTH + index(start + i / ROWS);
+            let block = &raw[pos / 32 * 34..];
+            let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            assert_eq!(
+                value,
+                scale * block[2 + pos % 32] as i8 as f32,
+                "position {pos}"
+            );
         }
     }
     Ok(())

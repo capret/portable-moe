@@ -4,7 +4,7 @@
 
 ## Native Qwen4 generation
 
-This engine targets the three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). It uses greedy target decoding with reasoning off. The native console can [batch up to eight requests continuously](continuous.md) with `--max-running auto`. The context defaults to **8,192 tokens** including its template, history and requested answer. Use [automatic or fixed context sizing](context.md) to change that budget. The native GPU implementation uses [Qwen4 sparse attention](../benchmarks/radeon/amd-qsa.md) for long inputs. Video, images, tool use and sampling are outside this prototype.
+This engine targets the three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). It uses greedy target decoding with reasoning off. The native console can [batch up to eight requests continuously](continuous.md) with `--max-running auto`. The context defaults to **8,192 tokens** including its template, history and requested answer. Use [automatic or fixed context sizing](context.md) to change that budget. The native GPU implementation uses [Qwen4 sparse attention](../../src/qwen4/kernels/qsa.wgsl) for long inputs. Video, images, tool use and sampling are outside this prototype.
 
 From the project root, use the existing files under `artifacts/qwen4-q2k/` or download them once. Keep the shards immutable while the engine has them mapped. Unload other full models before running the CLI or GPU tests.
 
@@ -18,9 +18,33 @@ The CLI prints a summary. `--output` saves the prompt, generated text, token IDs
 
 For long prompts and multi-turn input, use `--messages-file messages.json` in place of `--prompt`. Supply a JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay. The timestamps `first_token_ms` and `last_token_ms` measure the first and last visible generation callbacks after load. A speculative block can deliver several tokens at once. [First-request benchmark](../benchmarks/cold.md)
 
+## Accelerated Vulkan inference
+
+After [checking matrix support and numerical parity](kernels.md#verify-cooperative-matrix-support), try the configuration below. It enables matrix kernels for prompt projections and routed experts, specialized decode kernels and adaptive placement. The engine uses one Vulkan adapter and reads the original GGUF files.
+
+```sh
+cargo run --release --locked -- native --slots adaptive --cache-layout tiered --cache-policy adaptive --gpu-route-layers 40 --expert-host-mib 4096 --short-windows --kv-cache f16 --prefill-kernel matrix --expert-kernel matrix --overlap-transfers --prompt "What is 17 + 25? Answer with just the number." --tokens 8
+```
+
+For prompt chunks of 64 or more tokens, these settings enable [tiled convolution](kernels.md#attention-and-recurrent-kernels). With FP16 KV and fixed 32-lane subgroups supporting shuffle operations, they also enable parallel DeltaNet reductions. The changed FP32 summation order can affect generated tokens. Use the [lookup checks](../benchmarks/cold.md#long-document-spot-checks) when comparing configurations.
+
+The example limits host memory for expert weights to 4 GiB. A higher cap can let more layers use GPU routing, at the cost of additional memory and setup time. Check the [cache plan](caching.md#adaptive-vram-and-bounded-host-caching) to see how many layers fit. Leave the model loaded when testing repeated requests.
+
+If the adapter lacks compatible matrices, omit `--overlap-transfers` and use `--expert-kernel standard`. Choose `--prefill-kernel f16` when shader FP16 is available, or `standard` otherwise.
+
 ## Optional DFlash 2 decoding
 
-The native engine can use a separate [RadixArk DFlash 2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) in `artifacts/qwen4-dflash2/`. See [download and validation](../benchmarks/radeon/amd-dflash.md) before enabling it. The Q2_K target checks every proposed token. [Auto mode](../benchmarks/radeon/amd-auto-draft.md) measures how long each committed token takes and switches between neural drafting and ordinary greedy decoding within a request.
+Download the optional [RadixArk DFlash 2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) once. Keep it under `artifacts/qwen4-dflash2/` even if the target uses a custom `--dir`. The weights occupy about 790 MB.
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --include "config.json" "model.safetensors" "LICENSE" "README.md" --local-dir artifacts/qwen4-dflash2
+```
+
+Check `model.safetensors` with `sha256sum` on Linux or `Get-FileHash` in PowerShell. The expected SHA-256 is `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`.
+
+The loader maps the draft checkpoint read-only and copies its tensors into engine storage. Keep the file unchanged until loading finishes. The mapping is then released. Keep the Qwen4 GGUF shards unchanged throughout inference.
+
+Qwen4 checks every proposal. [Auto mode](../../src/qwen4/speculation.rs) measures time per committed token and switches between drafting and ordinary greedy decoding within a request. Start with Auto when the predictability of your text varies.
 
 ```powershell
 cargo run --release --locked -- native --draft auto --prompt "List the first eight prime numbers in ascending order, separated by commas." --tokens 40
@@ -39,11 +63,11 @@ In the native console, use **Chat → Settings → DFlash 2** to choose **Off ·
 | Reduced | Basalt's 24,000-token list plus unique tokens from the conversation |
 | Guarded | Full on the first call and when at least 4 of the last 32 tokens fall outside the base list. Reduced otherwise. |
 
-Qwen4 always verifies against all tokens. On the RX 9070 XT, Reduced cut average drafting time per call by 36% in Auto, yet lowered pooled decode speed by 3.3% across seven prompts. A separate nine-prompt experiment found a 1.1% gain with Guarded in Auto. Both comparisons used a paired Full control. **Requests** shows vocabulary size, call counts and time per call. See [Radeon measurements and reproduction](../benchmarks/radeon/amd-draft-vocab.md) for the trade-offs.
+Qwen4 always verifies against the full vocabulary. A smaller shortlist reduces scoring work but can also reduce acceptance. Check vocabulary size, call counts, time per call and overall decode speed in **Requests**. The [bundled vocabulary](../../data/basalt/README.md) includes its source and license.
 
 ## Adaptive verification
 
-**Recommended for this Radeon with DFlash 2.** Use `--verify-window adaptive` to shorten uncertain proposal blocks before running Qwen4. The target still determines every output token. In a nine-prompt comparison with full draft vocabulary, adaptive verification raised pooled decode throughput from 80.17 to 101.56 tokens/s with a seven-token limit and from 91.03 to 99.92 with Auto. [Per-prompt results, GPU measurements and reproduction](../benchmarks/radeon/amd-verify-window.md)
+Use `--verify-window adaptive` to shorten uncertain proposal blocks before running Qwen4. The target still determines every output token. The [platform results](../benchmarks/README.md) use this option for native DFlash runs.
 
 ```powershell
 cargo run --release --locked -- native --draft 7 --verify-window adaptive --prompt "Explain why sunsets look orange." --tokens 96
@@ -52,21 +76,15 @@ cargo run --release --locked -- console --native --verify-window adaptive --gpu-
 
 In **Chat → Settings**, select DFlash 2 **Auto** or a limit of at least three, then toggle **Adaptive verification**. The console starts with drafting off. When starting without the flag, the default verification window is `full`. A native DFlash 2 request can override it with `"verify_window": "adaptive"` or `"full"` beside `"draft": "auto"` or a positive limit. The vocabulary and verification controls are independent. **Requests** shows target decode rows, blocks shortened and proposals skipped.
 
-Both DFlash 2 and prompt lookup now commit only the verified prefix of each block. This works automatically with either verification window. With adaptive verification on the RX 9070 XT, replacing full recurrent checkpoints raised pooled throughput from **101.60 to 106.64 tokens/s** at a seven-token limit and **99.29 to 102.20** with Auto. DFlash recovery buffers use **65.625 MiB less**. [Per-prompt measurements and state parity checks](../benchmarks/radeon/amd-recovery.md)
+Both DFlash 2 and prompt lookup commit the accepted prefix from a journal of recurrent state updates. Rejected guesses leave the target state at the last accepted token.
 
 ## Experimental short-window decode
 
-`--short-windows` enables specialized projections for one to eight rows, a column-wise DeltaNet verifier and faster routed expert kernels during decode. The default stays off. The down projection uses subgroup shuffles where the adapter supports 32- or 64-lane subgroups. The gate/up improvement also works with the standard down projection.
+`--short-windows` enables [fused projections and stream mixing](kernels.md#short-window-decode), a column-wise DeltaNet verifier and [specialized expert kernels](kernels.md#packed-expert-projections). It is off by default. The engine selects the gate and down projections independently based on subgroup support.
 
-On the RX 9070 XT, reading Q8_0 weights in pairs of quantization blocks raised pooled DFlash 2 decode **2.01%**, from 189.98 to 193.81 tokens/s. These WGSL kernels keep FP32 arithmetic. The experimental FP16 cooperative matrix kernels took longer at verification widths and remain in the GPU tests. [Matrix comparison, production results and reproduction](../benchmarks/radeon/amd-packed-verification.md)
+The scheduler groups consecutive GPU-routed layers until a readback or multi-wave operation requires a boundary. When all 40 layers qualify, the engine can also [record the next command buffer](../../src/qwen4/recording.rs) during GPU execution. Inspect **Requests → Command recording** for the number of steps prepared ahead of time.
 
-The [previous projection benchmarks](../benchmarks/radeon/amd-block-projections.md) measured the introduction of weight sharing across eight tokens and activation reuse across adjacent channels. Those changes increased pooled DFlash 2 decode **5.22%** from 180.62 to 190.05 tokens/s. Both optimizations keep the existing single-token kernels.
-
-The same flag enables a one-token DeltaNet kernel and vectorized expert ranking for direct GPU routing. With the previous scheduling optimizations already enabled, these raised pooled greedy decode **5.82%** and DFlash 2 decode **1.31%** on the RX 9070 XT. The release keeps the existing cache copy grid. [Kernel measurements and reproduction](../benchmarks/radeon/amd-direct-decode.md)
-
-The engine also prepares shorter dispatch lists when it loads the weights. During decode, it records consecutive GPU-routed layers in a single compute pass until it needs a host readback or a multi-wave planner. Detailed GPU timestamps require separate passes and turn off grouping. With all 40 GPU routing layers and 143 expert slots per layer on average, median DFlash 2 decode increased **5.16% to 7.00%** across three prompts on the RX 9070 XT. [Scheduling results and settings](../benchmarks/radeon/amd-decode-schedule.md) · [Expert decode measurements](../benchmarks/radeon/amd-expert-decode.md) · [Earlier projection and DeltaNet trials](../benchmarks/radeon/amd-short-windows.md)
-
-When all 40 layers use direct GPU routing, `--short-windows` also records the next command buffer while the GPU runs. Each decode width gets one pending buffer for the duration of the request. **Requests → Command recording** shows how many target steps were ready in advance. This raised pooled greedy throughput from **85.51 to 91.65 tokens/s** and DFlash 2 from **172.45 to 178.05 tokens/s** over the grouped schedule on the RX 9070 XT. [Command recording trials and full GPU launch settings](../benchmarks/radeon/amd-recording.md)
+Use `native --profile-host` for counters and host timings with grouping and recording ahead still enabled. Use `native --profile` for per-stage GPU timestamps where available. Timestamp collection changes the dispatch schedule. Choose one mode and disable profiling for final timings.
 
 ```powershell
 cargo run --release --locked -- console --native --start-unloaded --short-windows --verify-window adaptive --port 8763

@@ -29,18 +29,59 @@ fn segment_len()->u32 {
     return u32(x[285u+op.w*2u]);
 }
 
+// Snapshot the three inputs immediately preceding each tile before any
+// convolution writes back to QKV. HIDDEN and PARTS are otherwise unused
+// until this layer reaches its routed experts.
+const CONV_TILE=16u;
+@compute @workgroup_size(64)
+fn conv_seeds(@builtin(global_invocation_id) id:vec3u) {
+    let i=id.x;
+    let t=id.y*CONV_TILE;
+    let first=segment_first()+t;
+    let seed=first*STRIDE+HIDDEN+i;
+    for(var j=0u;j<3u;j++){
+        if(t==0u){
+            x[seed+j*8192u]=state[CONV+3u*i+j];
+        }else{
+            x[seed+j*8192u]=x[(first+j-3u)*STRIDE+QKV+i];
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn conv_tile(@builtin(global_invocation_id) id:vec3u) {
+    let t=id.y*CONV_TILE;
+    let n=segment_len();
+    let first=segment_first()+t;
+    let seed=first*STRIDE+HIDDEN+id.x;
+    let prev=vec3f(x[seed],x[seed+8192u],x[seed+16384u]);
+    convolve(id.x,first,min(n-t,CONV_TILE),prev,t+CONV_TILE>=n);
+}
+
 @compute @workgroup_size(64)
 fn conv(@builtin(global_invocation_id) id:vec3u) {
     let i=id.x;
-    let history=CONV+3u*i;
-    for(var t=0u;t<segment_len();t++){
-        let j=(segment_first()+t)*STRIDE+QKV+i;
-        var sum=x[j]*fp(i*4u+3u);
-        for(var k=0u;k<3u;k++){sum+=state[history+k]*fp(i*4u+k);}
-        state[history]=state[history+1u];
-        state[history+1u]=state[history+2u];
-        state[history+2u]=x[j];
+    let start=CONV+3u*i;
+    let prev=vec3f(state[start],state[start+1u],state[start+2u]);
+    convolve(i,segment_first(),segment_len(),prev,true);
+}
+
+fn convolve(i:u32,offset:u32,n:u32,prev:vec3f,save:bool) {
+    var history=prev;
+    let first=offset*STRIDE+QKV+i;
+    for(var t=0u;t<n;t++){
+        let j=first+t*STRIDE;
+        let raw=x[j];
+        var sum=raw*fp(i*4u+3u);
+        for(var k=0u;k<3u;k++){sum+=history[k]*fp(i*4u+k);}
+        history=vec3f(history.yz,raw);
         x[j]=silu(sum);
+    }
+    if(save){
+        let start=CONV+3u*i;
+        state[start]=history.x;
+        state[start+1u]=history.y;
+        state[start+2u]=history.z;
     }
 }
 
@@ -104,16 +145,17 @@ fn run_delta(id:vec3u,lane:u32,journal:bool) {
         let beta=1.0/denominator;
         var prediction=0.0;
         for(var j=0u;j<128u;j+=8u){
-            prediction+=local_state[(j+0u)*32u+lane]*x[k+(j+0u)];
-            prediction+=local_state[(j+1u)*32u+lane]*x[k+(j+1u)];
-            prediction+=local_state[(j+2u)*32u+lane]*x[k+(j+2u)];
-            prediction+=local_state[(j+3u)*32u+lane]*x[k+(j+3u)];
-            prediction+=local_state[(j+4u)*32u+lane]*x[k+(j+4u)];
-            prediction+=local_state[(j+5u)*32u+lane]*x[k+(j+5u)];
-            prediction+=local_state[(j+6u)*32u+lane]*x[k+(j+6u)];
-            prediction+=local_state[(j+7u)*32u+lane]*x[k+(j+7u)];
+            prediction=fma(local_state[(j+0u)*32u+lane],x[k+(j+0u)],prediction);
+            prediction=fma(local_state[(j+1u)*32u+lane],x[k+(j+1u)],prediction);
+            prediction=fma(local_state[(j+2u)*32u+lane],x[k+(j+2u)],prediction);
+            prediction=fma(local_state[(j+3u)*32u+lane],x[k+(j+3u)],prediction);
+            prediction=fma(local_state[(j+4u)*32u+lane],x[k+(j+4u)],prediction);
+            prediction=fma(local_state[(j+5u)*32u+lane],x[k+(j+5u)],prediction);
+            prediction=fma(local_state[(j+6u)*32u+lane],x[k+(j+6u)],prediction);
+            prediction=fma(local_state[(j+7u)*32u+lane],x[k+(j+7u)],prediction);
         }
-        let residual=x[token+QKV+4096u+id.x]-decay*prediction;
+        // Keep the same rounding boundary as the register-based path.
+        let residual=x[token+QKV+4096u+id.x]-clamp(decay*prediction,-3.402823466e38,3.402823466e38);
         // The update is sensitive to floating-point contraction. Keep its
         // original scalar order even when loading predictions eight at a time.
         var result=0.0;
@@ -121,7 +163,7 @@ fn run_delta(id:vec3u,lane:u32,journal:bool) {
             let i=j*32u+lane;
             let updated=delta_update(local_state[i],decay,beta,residual,x[k+j]);
             local_state[i]=updated;
-            result+=updated*x[q+j];
+            result=fma(updated,x[q+j],result);
         }
         x[token+ATTN+id.x]=result*inverseSqrt(128.0);
         if(journal){
@@ -276,6 +318,27 @@ fn store_quantized(token:u32,pos:u32,head:u32,lane:u32,start:u32){
         kv_store(v+channel/4u,kv_pack_int8(value,scale.y));
     }
 }
+
+// A few ulps of error in a run-time pow() can move a distant pool
+// across the top-512 cutoff. Round the fixed inverse frequencies once.
+const ROPE_FREQ = array<f32,32>(
+    1.0000000000, 0.60429639024, 0.36517412725, 0.22067340691,
+    0.13335214322, 0.080584218776, 0.048696752517, 0.029427271762,
+    0.017782794100, 0.010746078283, 0.0064938163158, 0.0039241897585,
+    0.0023713737057, 0.0014330125702, 0.00086596432336, 0.00052329911468,
+    0.00031622776602, 0.00019109529750, 0.00011547819847, 0.000069783058486,
+    0.000042169650343, 0.000025482967480, 0.000015399265261, 0.0000093057204093,
+    0.0000056234132519, 0.0000033982083289, 0.0000020535250265, 0.0000012409377608,
+    7.4989420933e-7, 4.5315836376e-7, 2.7384196343e-7, 1.6548170999e-7);
+
+fn target_angle(pos:u32,lane:u32)->f32 {
+    // Keep the trig input small even on drivers that approximate sin/cos
+    // for large arguments. The high part of 2*pi is exact in FP32.
+    let theta=clamp(f32(pos)*ROPE_FREQ[lane%32u],0.,3.402823466e38);
+    let turns=round(theta*0.15915494309189535);
+    return fma(-turns,0.001935307179586477,theta-turns*6.28125);
+}
+
 @compute @workgroup_size(64)
 fn rope(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
     let token=id.y*STRIDE;
@@ -284,7 +347,7 @@ fn rope(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u3
     var sum=0.0;
     for(var j=lane;j<256u;j+=64u){sum+=x[start+j]*x[start+j];}
     let inv=inverseSqrt(reduce(lane,sum)/256.0+1e-6);
-    let angle=f32(pos)*pow(10000000.0,-f32(lane%32u)/32.0);
+    let angle=target_angle(pos,lane);
     let other=lane^32u;
     let pair=x[start+other]*fp(other)*inv;
     let first=x[start+lane]*fp(lane)*inv;
@@ -394,6 +457,59 @@ fn attention_scores(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_in
     x[token+SCORES_BASE+head*SCORE_STRIDE+row]=sum/16.0;
 }
 
+fn query_columns(i:u32)->vec4f {
+    return vec4f(x[i],x[i+512u],x[i+1024u],x[i+1536u]);
+}
+
+// Eight adjacent heads share one FP16 or INT8 key. Preserve the scalar
+// FP16 accumulation order and the four-wide INT8 dots within each block.
+@compute @workgroup_size(64)
+fn attention_scores_eight(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+    let token=id.y*STRIDE;
+    let head=id.x/33u*8u;
+    let row=id.x%33u*64u+lane;
+    let count=u32(x[token+POSITION])+1u;
+    if(row>=visible_count(count)){return;}
+    let t=visible_row(token,count,row);
+    let q=token+QKV+head*512u;
+    let kv=(head/8u)*256u;
+    let base=key_offset(token,t,kv);
+    var sum=vec4f(0.);
+    var extra=vec4f(0.);
+    if(KV_HALF){
+        for(var j=0u;j<128u;j++){
+            let key=kv_read(base+j*64u);
+            let src=q+j*2u;
+            sum+=key.x*query_columns(src);
+            sum+=key.y*query_columns(src+1u);
+            extra+=key.x*query_columns(src+2048u);
+            extra+=key.y*query_columns(src+2049u);
+        }
+    }else{
+        let scales=key_offset(token,t,0u)+(KV_DATA+kv/64u)*64u;
+        for(var block=0u;block<4u;block++){
+            var partial=vec4f(0.);
+            var second=vec4f(0.);
+            for(var j=0u;j<16u;j++){
+                let col=block*16u+j;
+                let k=vec4f(unpack4xI8(kv_load(base+col*64u)));
+                let src=q+col*4u;
+                partial+=vec4f(dot(k,activations(src)),dot(k,activations(src+512u)),
+                               dot(k,activations(src+1024u)),dot(k,activations(src+1536u)));
+                second+=vec4f(dot(k,activations(src+2048u)),dot(k,activations(src+2560u)),
+                              dot(k,activations(src+3072u)),dot(k,activations(src+3584u)));
+            }
+            let scale=bitcast<f32>(kv_load(scales+block*64u));
+            sum+=partial*scale;
+            extra+=second*scale;
+        }
+    }
+    for(var i=0u;i<4u;i++){
+        x[token+SCORES_BASE+(head+i)*SCORE_STRIDE+row]=sum[i]/16.;
+        x[token+SCORES_BASE+(head+i+4u)*SCORE_STRIDE+row]=extra[i]/16.;
+    }
+}
+
 // Each lane accumulates one packed word in FP32.
 @compute @workgroup_size(64)
 fn attention_values(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
@@ -482,4 +598,104 @@ fn attention_values(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_in
     let out=token+ATTN+head*256u+channel;
     x[out]=val.x*inv*sigmoid(x[q+256u+channel]);
     if(KV_HALF){x[out+1u]=val.y*inv*sigmoid(x[q+257u+channel]);}
+}
+
+// Eight FP16 query heads share one value stream. Accumulate softmax in
+// the same lane order as attention_values. Partition the visible rows
+// into groups of 256 to bound shared storage independently of context.
+var<workgroup> weights_four:array<vec4f,512>;
+var<workgroup> values_end:u32;
+// The two four-head reductions reuse the same 64-lane tile. Every
+// invocation must read its result before the next reduction writes.
+fn softmax_reduce(lane:u32,value:vec4f,peak:bool)->vec4f{
+    tiles[lane]=value;
+    workgroupBarrier();
+    for(var n=32u;n>0u;n>>=1u){
+        if(lane<n){
+            let a=tiles[lane];
+            let b=tiles[lane+n];
+            if(peak){tiles[lane]=max(a,b);}else{tiles[lane]=a+b;}
+        }
+        workgroupBarrier();
+    }
+    let result=tiles[0];
+    workgroupBarrier();
+    return result;
+}
+
+fn four_scores(base:u32)->vec4f{
+    return vec4f(x[base],x[base+SCORE_STRIDE],x[base+SCORE_STRIDE*2u],x[base+SCORE_STRIDE*3u]);
+}
+
+@compute @workgroup_size(64)
+fn attention_values_eight(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+    let token=id.y*STRIDE;
+    if(lane==0u){values_end=u32(x[token+POSITION])+1u;}
+    let end=workgroupUniformLoad(&values_end);
+    let count=visible_count(end);
+    let head=id.x/2u*8u;
+    let kv=(head/8u)*256u;
+    let j=id.x%2u*64u+lane;
+    let base=token+SCORES_BASE+head*SCORE_STRIDE;
+    for(var i=lane;i*4u<count;i+=64u){
+        value_rows[i]=value_offset(token,visible_row(token,end,i*4u),kv);
+    }
+    var peak_b=vec4f(-3.4e38);
+    var peak=vec4f(-3.4e38);
+    let base_b=base+SCORE_STRIDE*4u;
+    for(var t=lane;t<count;t+=64u){
+        peak=max(peak,four_scores(base+t));
+        peak_b=max(peak_b,four_scores(base_b+t));
+    }
+    peak=softmax_reduce(lane,peak,true);
+    peak_b=softmax_reduce(lane,peak_b,true);
+    var total_b=vec4f(0.);
+    var lo_b=vec4f(0.);
+    var hi_b=vec4f(0.);
+    var total=vec4f(0.);
+    var lo=vec4f(0.);
+    var hi=vec4f(0.);
+    for(var first=0u;first<count;first+=256u){
+        let rows=min(256u,count-first);
+        workgroupBarrier();
+        for(var r=lane;r<rows;r+=64u){
+            let weight=exp(four_scores(base+first+r)-peak);
+            weights_four[r]=weight;
+            total+=weight;
+            let weight_b=exp(four_scores(base_b+first+r)-peak_b);
+            weights_four[r+256u]=weight_b;
+            total_b+=weight_b;
+        }
+        workgroupBarrier();
+        var p=0u;
+        for(;p+3u<rows;p+=4u){
+            let at=value_rows[(first+p)/4u]+j;
+            for(var i=0u;i<4u;i++){
+                let v=kv_read(at+i*KV_ROW);
+                let w=weights_four[p+i];
+                lo+=w*v.x;
+                hi+=w*v.y;
+                let wb=weights_four[256u+p+i];
+                lo_b+=wb*v.x;
+                hi_b+=wb*v.y;
+            }
+        }
+        for(;p<rows;p++){
+            let v=kv_read(value_rows[(first+p)/4u]+j+(p%4u)*KV_ROW);
+            lo+=weights_four[p]*v.x;
+            hi+=weights_four[p]*v.y;
+            lo_b+=weights_four[256u+p]*v.x;
+            hi_b+=weights_four[256u+p]*v.y;
+        }
+    }
+    let inv=vec4f(1.)/softmax_reduce(lane,total,false);
+    let inv_b=vec4f(1.)/softmax_reduce(lane,total_b,false);
+    for(var h=0u;h<4u;h++){
+        let q=token+QKV+(head+h)*512u+256u+2u*j;
+        let dst=token+ATTN+(head+h)*256u+2u*j;
+        x[dst]=lo[h]*inv[h]*sigmoid(x[q]);
+        x[dst+1u]=hi[h]*inv[h]*sigmoid(x[q+1u]);
+        x[dst+1024u]=lo_b[h]*inv_b[h]*sigmoid(x[q+2048u]);
+        x[dst+1025u]=hi_b[h]*inv_b[h]*sigmoid(x[q+2049u]);
+    }
 }

@@ -1,6 +1,6 @@
 # Native Qwen4 context sizing
 
-Context is the total number of tokens available to one conversation. It includes the template, system messages, chat history, new prompt and reserved answer. The default stays at 8,192 tokens to preserve existing launches. There is no 32K preset or GPU-name check in the planner.
+Context is the total number of tokens available to one conversation. It includes the template, system messages, chat history, new prompt and reserved answer. The default is 8,192 tokens. The planner uses the model and device limits.
 
 ## Choose a size
 
@@ -14,7 +14,7 @@ cargo run --release --locked -- native --context 16384 --kv-cache f16 --tokens 3
 ```
 
 - **Fixed** accepts an integer token count of at least 64. For example, 33,011 tokens require 33,024 rows of storage. The extra rows are padding. A request for 33,012 tokens still fails. Use this mode when comparing different machines on the same workload.
-- **Automatic** picks a context when loading the model. The result may vary with GPU use. The CLI has one resident conversation and the console has two. Automatic sizing can choose different limits for those processes on the same adapter.
+- **Automatic** picks a context when loading the model. The result may vary with GPU use. The CLI has one resident conversation. The sequential console has two, and continuous mode shares a pool. Automatic sizing can choose different limits for those processes on the same adapter.
 - The console still caps a single reply at 4,096 tokens. The tokenizer accepts at most eight UTF-8 bytes per configured token for each message. The native HTTP request limit for a loaded engine is the larger of 128 KiB and 16 bytes per configured token. The actual admission decision uses the tokenized prompt and requested answer.
 
 ## Memory and device limits
@@ -28,7 +28,7 @@ The [planner](../../src/qwen4/context.rs) reads `qwen4exp.context_length` from t
 | Additional target and indexer state per 1,024 tokens | 46.25 MiB | 26.25 MiB | 16.875 MiB |
 | Optional DFlash rings per chat, fixed size | 20.08 MiB | 10.04 MiB | 10.04 MiB |
 
-Choose **KV cache precision** when loading the native engine or set `--kv-cache f32`, `f16` or `int8`. [INT8 storage](../benchmarks/radeon/amd-int8-kv.md) gives about 1.56 times as many pages as FP16 for the same target and index budget. The actual context can grow less if the binding size, scratch, model ceiling or available memory limits it.
+Choose **KV cache precision** when loading the native engine or set `--kv-cache f32`, `f16`, `int8` or experimental `int4`. [INT8 storage](elastic-serving.md#kv-storage) gives about 1.56 times as many pages as FP16 for the same target and index budget. The actual context can grow less if the binding size, scratch, model ceiling or available memory limits it.
 
 The recurrent and rollback buffers have a fixed cost. Model weights, temporary workspace and expert pools are shared between chats. Sequential mode reserves whole buffers at load time. Continuous mode allocates attention pages as the shared pool grows, retains private recurrent state per slot and can evict idle prefixes. Its planner includes an extra attention layer during a resize.
 
@@ -41,7 +41,7 @@ The recurrent and rollback buffers have a fixed cost. Model weights, temporary w
 
 The [sparse selector](../../src/qwen4/kernels/qsa.wgsl) moves large pool lists to shared scratch beyond the logits when they would overlap expert jobs. It uses 32-bit counts for ties and bounds per-thread temporary storage. The [DFlash shortlist](../../src/qwen4/draft_vocab.rs) grows up to the vocabulary size, while its sliding attention window stays fixed.
 
-For [wide verification](continuous.md#wider-verification) the planner accounts for up to 16 rows of target logits in shared scratch. The binding must also hold the matching activation rows, page tables and any extended sparse attention scores. On a smaller binding the planner reduces the prefill ceiling or keeps the eight-row verification limit. This is independent of the logical context limit and the number of draft guesses per chat.
+For [wide verification](continuous.md#wider-verification) the planner accounts for up to 32 rows of target logits in shared scratch. The binding must also hold the matching activation rows, page tables and any extended sparse attention scores. On a smaller binding the planner can reduce the prefill ceiling or cap the shared window at 24, 16 or eight rows. This is independent of the logical context limit and the number of draft guesses per chat.
 
 ## API and diagnostics
 
@@ -52,17 +52,9 @@ For [wide verification](continuous.md#wider-verification) the planner accounts f
 
 ## Verification
 
-These Windows trials used Qwen4-35B-A3B Q2_K on the RX 9070 XT, two FP16 KV chats, DFlash, profiled expert slots, adaptive eviction, 40 routing banks, short windows, FP16 projection prefill, matrix experts and adaptive verification. Each row is one full-budget retrieval trial with no prefix reuse. Eight output tokens were reserved. All three retrieved `583`. The fixed trial rejected a request for nine output tokens on the same prompt.
+A context that fits in memory can still produce incorrect answers. Both native modes passed the [100K and 200K middle-row lookups](../benchmarks/rtx-5090.md#accuracy-and-performance) with FP16 KV on the RTX 5090. These checks cover one key per table. Test [different key positions](../benchmarks/cold.md#long-document-spot-checks) and your own documents with the intended KV format.
 
-| Mode | Average expert slots per layer | DFlash vocabulary | Tokens per chat | Prompt tokens | Prefill time |
-| --- | ---: | --- | ---: | ---: | ---: |
-| Fixed | 96 | Full | 33,011 | 33,003 | 25.70 s |
-| Automatic | 110 | Reduced | 43,008 | 43,000 | 33.93 s |
-| Automatic | 143 | Full | 27,328 | 27,320 | 21.05 s |
-
-The automatic trials had about 14.5 GiB available before load. Both used the same sizing rule. More expert slots leave less space for context. The draft vocabulary affects generation and does not enter the sizing formula. Timings here describe different prompt lengths and are unsuitable for judging which cache configuration is faster. These single-code retrieval prompts provide limited evidence about long-document quality.
-
-To repeat the prompt on an idle, loaded native console, replace the URL with your port. The 45-token overhead is specific to this checkpoint and chat template. Look up the returned request ID under **Requests** and check the processed token count and answer.
+To check whether a large prompt fits on an idle, loaded native console, replace the URL with your port. The 45-token overhead is specific to this checkpoint and chat template. Look up the returned request ID under **Requests** and check the processed token count and answer.
 
 ```powershell
 $base = "http://127.0.0.1:8763/api"
@@ -72,7 +64,7 @@ $job = @{ mode = "model"; prompt = $prompt; max_tokens = 8; draft = 7; cache_pro
 Invoke-RestMethod "$base/runs" -Method Post -ContentType "application/json" -Body ($job | ConvertTo-Json -Compress)
 ```
 
-The GPU reference compares attention and pool selection at 33,011 tokens with a CPU calculation. A separate synthetic selector test uses 270,336 positions and over 65,535 tied pools. The latter uses only scratch space. Simulated adapter limits cover the no-telemetry fallback, low memory, varying binding sizes, multiple sessions and a large device reaching the model limit. Only the RX 9070 XT has been hardware-tested in these runs.
+The GPU reference compares attention and pool selection at 33,011 tokens with a CPU calculation. A separate synthetic selector test uses 270,336 positions and over 65,535 tied pools. The latter uses only scratch space. Simulated adapter limits cover the no-telemetry fallback, low memory, varying binding sizes, multiple sessions and a large device reaching the model limit. The synthetic limits test the allocator independently of long-document quality.
 
 ```powershell
 cargo test --offline --locked --lib qwen4::context

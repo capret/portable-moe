@@ -39,6 +39,75 @@ fn compare(a: &[f32], b: &[f32]) -> usize {
 }
 
 #[test]
+#[ignore = "requires Vulkan"]
+fn tiled_conv_matches_serial() -> Result<()> {
+    let graph = DeviceGraph::new(crate::gpu::Gpu::open());
+    let checkpoint = Checkpoint::default();
+    let state = storage(&graph.device, "tile histories", 98304 * 4);
+    let initial = values(98304);
+    let weights = graph.upload("test conv", bytemuck::cast_slice(&values(8192 * 4)));
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &checkpoint,
+        state: &state,
+        prefix: String::new(),
+        ops: vec![],
+    };
+    b.dispatch("conv", 128, Some(&weights), [0; 4]);
+    let mut timer = Profiler::new(&graph.device, &graph.queue, true);
+    let inputs = values(graph.prefill_limit * 8192);
+    for n in [64, 65, 79, 128, 614, 768]
+        .into_iter()
+        .filter(|&n| n <= graph.prefill_limit)
+    {
+        let mut trial = |tiled| -> Result<Vec<f32>> {
+            graph.write(BATCH_INFO, &[n as f32, 0.]);
+            graph
+                .queue
+                .write_buffer(&state, 0, bytemuck::cast_slice(&initial));
+            for (t, row) in inputs.chunks_exact(8192).take(n).enumerate() {
+                graph.write(t * STRIDE + QKV, row);
+            }
+            timer.begin();
+            let mut enc = graph.encoder();
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    timestamp_writes: timer.timestamps(Stage::Recurrent),
+                    ..Default::default()
+                });
+                b.ops[0].run(&mut pass, n, tiled);
+            }
+            let mut output = vec![];
+            for row in (0..n).step_by(128) {
+                output.extend(graph.read(
+                    enc,
+                    row * STRIDE + QKV,
+                    STRIDE,
+                    8192,
+                    (n - row).min(128),
+                    &mut timer,
+                )?);
+                enc = graph.encoder();
+            }
+            enc.copy_buffer_to_buffer(
+                &state,
+                0,
+                &graph.scratch,
+                (graph.logits * 4) as u64,
+                state.size(),
+            );
+            output.extend(graph.read(enc, graph.logits, 1, initial.len(), 1, &mut timer)?);
+            if let Some(g) = timer.stats.gpu.as_ref() {
+                eprintln!("conv n={n} tiled={tiled} {:.1} us", g.recurrent_ms * 1000.);
+            }
+            Ok(output)
+        };
+        assert_eq!(compare(&trial(false)?, &trial(true)?), 0, "conv n={n}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "isolated convolution and L2 benchmark, requires Vulkan timestamps"]
 fn compare_conv_l2() -> Result<()> {
     let gpu = crate::gpu::Gpu::open();
@@ -170,16 +239,34 @@ fn window_projection_parity() -> Result<()> {
         (4096, 2048, Q8, false),
         (8192, 260, Q8, false),
         (8192, 260, BF16, false),
+        (2048, 64, BF16, false),
+        (2048, 6144, BF16, false),
+        (6144, 2048, BF16, false),
         (2048, 32768, Q8, true),
     ] {
         let base = if head { graph.logits + 23 } else { QKV };
         let stride = if head { VOCAB } else { STRIDE };
         if kind == BF16 && cols == 256 {
             b.matrix("hc_ffn_up", kind, cols, rows, 1024, base as u32)?;
+        } else if kind == BF16 && matches!(cols, 2048 | 6144) {
+            let block = values(65536)
+                .into_iter()
+                .map(|x| half::bf16::from_f32(x).to_bits())
+                .collect::<Vec<_>>();
+            let weights = graph.upload(
+                "BF16 projection",
+                bytemuck::cast_slice(&block.repeat(rows * cols / block.len())),
+            );
+            b.dispatch(
+                "project",
+                rows,
+                Some(&weights),
+                [1024, base as u32, cols as u32, kind],
+            );
         } else if kind == BF16 {
             b.matrix("hc_ffn_down_inject", kind, cols, rows, 1024, base as u32)?;
         } else {
-            let w = graph.upload("window Q8", &weights[..cols * rows / 32 * 34]);
+            let w = graph.upload_q8("window Q8", &[&weights[..cols * rows / 32 * 34]]);
             b.dispatch(
                 "project",
                 rows,
@@ -547,6 +634,46 @@ fn execute(
     Ok((result, elapsed[1]))
 }
 
+// Check representative live columns against an independent FP64
+// recurrence. The serial variants also agree bit-for-bit, including the
+// updated state. The parallel reduction uses an independent error bound.
+fn check_cpu_delta(input: &[f32], initial: &[f32], output: &[f32], n: usize) {
+    for (head, col) in [(0, 0), (7, 39), (16, 91), (31, 127)] {
+        let base = 98_304 + head * 16384 + col;
+        let mut state: [f64; 128] = std::array::from_fn(|j| f64::from(initial[base + j * 128]));
+        for (t, row) in input.chunks_exact(8256).take(n).enumerate() {
+            let q = head % 16 * 128;
+            let k = q + 2048;
+            let decay = (f64::from(row[8192 + 32 + head] + 0.5) * f64::from(-0.1f32)).exp();
+            let beta = 1. / (1. + (-f64::from(row[8192 + head])).exp());
+            let channel = head * 128 + col;
+            let prediction: f64 = state
+                .iter()
+                .zip(&row[k..])
+                .map(|(s, &v)| s * f64::from(v))
+                .sum();
+            let delta = beta * (f64::from(row[4096 + channel]) - decay * prediction);
+            let mut sum = 0.;
+            for (j, value) in state.iter_mut().enumerate() {
+                *value = decay * *value + delta * f64::from(row[k + j]);
+                sum += *value * f64::from(row[q + j]);
+            }
+            let error = f64::from(output[t * 4096 + channel]) - sum / 128f64.sqrt();
+            assert!(
+                error.abs() < 1e-6,
+                "row {t} channel {channel}, error {error}"
+            );
+        }
+        for (j, value) in state.iter().enumerate() {
+            let error = f64::from(output[n * 4096 + base + j * 128]) - value;
+            assert!(
+                error.abs() < 1e-6,
+                "head {head} column {col} element {j}, error {error}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan"]
 fn prompt_delta_parity() -> Result<()> {
@@ -562,8 +689,11 @@ fn prompt_delta_parity() -> Result<()> {
         prefix: String::new(),
         ops: vec![],
     };
-    for name in ["delta_net", "prompt_delta", "greedy_delta"] {
+    for name in ["delta_net", "prompt_delta", "greedy_delta", "overlap_delta"] {
         b.dispatch(name, 128, Some(&decay), [0; 4]);
+    }
+    if crate::gpu::Gpu::open().subgroup_reductions() {
+        b.dispatch("stripe_delta", 4096 / 8, Some(&decay), [0; 4]);
     }
     let mut errors = 0;
     let input = values(graph.prefill_limit * 8256);
@@ -581,6 +711,7 @@ fn prompt_delta_parity() -> Result<()> {
             graph.write(t * STRIDE + BA, &ba);
         }
         let (base, old) = execute(&graph, &b.ops[..1], n, &initial, &state, true)?;
+        check_cpu_delta(&input, &initial, &base, n);
         for op in &b.ops[1..] {
             if n != 1 && op.name == "greedy_delta" {
                 continue;
@@ -589,6 +720,21 @@ fn prompt_delta_parity() -> Result<()> {
                 execute(&graph, std::slice::from_ref(op), n, &initial, &state, true)?;
             let split = n * 4096;
             eprintln!("{} n={n} {old:.2} -> {new:.2} us", op.name);
+            if op.name == "stripe_delta" {
+                check_cpu_delta(&input, &initial, &result, n);
+                let max = result
+                    .iter()
+                    .zip(&base)
+                    .map(|(a, b)| {
+                        let d = (a - b).abs();
+                        assert!(d.is_finite());
+                        d
+                    })
+                    .fold(0f32, f32::max);
+                eprintln!("max error {max}");
+                assert!(max < 1e-6, "parallel delta error {max} at {n} rows");
+                continue;
+            }
             errors += compare(&base[..split], &result[..split]);
             errors += compare(&base[split..], &result[split..]);
         }

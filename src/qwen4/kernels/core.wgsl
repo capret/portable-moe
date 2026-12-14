@@ -1,15 +1,17 @@
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 @group(0) @binding(2) var<storage, read_write> state: array<f32>;
 
+// One aligned word of signed codes per lane and four words of
+// packed scales at the end of every 256-value projection stripe.
+fn stripe_q8(word:u32,lane:u32)->vec4f {
+    let scale=unpack2x16float(weights[word+64u+lane/16u])[lane/8u%2u];
+    return vec4f(unpack4xI8(weights[word+lane]))*scale;
+}
+
 fn load_weights(i:u32)->vec4f{
     var a:vec4f;
     if(op.w==8u){
-        let start=i/32u*34u;
-        let scale=unpack2x16float(weights[start/4u])[start%4u/2u];
-        let j=start+2u+i%32u;
-        var packed=weights[j/4u];
-        if(j%4u==2u){packed=(packed>>16u)|(weights[j/4u+1u]<<16u);}
-        a=vec4f(unpack4xI8(packed))*scale;
+        a=stripe_q8(i/256u*68u,i%256u/4u);
     } else if(op.w==30u){
         a=vec4f(bf(i),bf(i+1u),bf(i+2u),bf(i+3u));
     }else{
@@ -46,12 +48,21 @@ fn project(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index) lan
 
 @compute @workgroup_size(64)
 fn norm(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32) {
-    let start=id.y*STRIDE+op.x+id.x*op.z;
+    // Both Qwen4 and its DFlash drafter normalize 2048 channels. Hold the
+    // 32 samples per lane across the reduction, including in-place norms.
+    let head=id.x*2048u+lane;
+    let start=id.y*STRIDE+op.x+head;
     var sum=0.0;
-    for(var i=lane;i<op.z;i+=64u){sum+=x[start+i]*x[start+i];}
-    let inv=inverseSqrt(reduce(lane,sum)/f32(op.z)+1e-6);
-    for(var i=lane;i<op.z;i+=64u){
-        x[id.y*STRIDE+op.y+id.x*op.z+i]=x[start+i]*inv*fp(id.x*op.z+i);
+    var input:array<f32,32>;
+    for(var i=0u;i<32u;i++){
+        let v=x[start+i*64u];
+        input[i]=v;
+        sum+=v*v;
+    }
+    let inv=inverseSqrt(reduce(lane,sum)/2048.0+1e-6);
+    let dst=id.y*STRIDE+op.y+head;
+    for(var i=0u;i<32u;i++){
+        x[dst+i*64u]=input[i]*inv*fp(head+i*64u);
     }
 }
 
@@ -59,9 +70,7 @@ fn norm(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u3
 // activation. The final four hyperconnection outputs are raw injection gains.
 override finish_activation:bool = false;
 fn write_projection(base:u32, col:u32, value:f32) {
-    if (finish_activation && op.y==SHARED_UP) {
-        x[base+SHARED_MIX+col]=silu(x[base+SHARED_GATE+col])*value;
-    } else if (finish_activation && op.y==LOW && col<256u) {
+    if (finish_activation && op.y==LOW && col<256u) {
         x[base+LOW+col]=silu(value*0.25);
     } else {
         x[base+op.y+col]=value;
@@ -135,6 +144,28 @@ fn project_four(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index)
     if(lane==0u){
         for(var j=0u;j<4u && first+j<count;j++){
             write_projection((first+j)*select(STRIDE,248320u,head),id.x,values[j]);
+        }
+    }
+}
+
+// The extra row belongs to the shared expert. Offset 256 contains
+// position metadata, so the gate must use its own destination.
+@compute @workgroup_size(64)
+fn project_router(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+    let v=reduce(lane,project_partial(id,lane));
+    if(lane==0u){
+        x[id.y*STRIDE+select(id.x,SHARED_SCALE,id.x==256u)]=v;
+    }
+}
+
+@compute @workgroup_size(64)
+fn project_router_four(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+    let first=id.y*4u;
+    let v=project_four_sum(id.x*op.z,first,lane);
+    if(lane==0u){
+        let dst=select(id.x,SHARED_SCALE,id.x==256u);
+        for(var j=0u;j<4u && first+j<u32(x[273u]);j++){
+            x[(first+j)*STRIDE+dst]=v[j];
         }
     }
 }

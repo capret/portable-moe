@@ -252,27 +252,50 @@ impl Checkpoint {
         Ok(&self.maps[t.file][t.offset..t.offset + t.bytes])
     }
 
-    pub fn embedding(&self, token: usize) -> Result<Vec<f32>> {
+    pub(super) fn token_block(&self, token: usize) -> Result<&[u8]> {
         ensure!(token < 248320, "invalid token id");
         let table = self.data("token_embd.weight", &[2048, 248320], Q8)?;
+        Ok(&table[token * 2176..][..2176])
+    }
+
+    pub fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let mut input = Vec::with_capacity(2048);
-        for block in table[token * 2176..][..2176].chunks_exact(34) {
+        for block in self.token_block(token)?.chunks_exact(34) {
             let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
             input.extend(block[2..].iter().map(|&b| b as i8 as f32 * scale));
         }
         Ok(input)
     }
 
+    #[cfg(test)]
     pub fn embeddings(&self, tokens: &[u32], pos: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let token = tokens[pos] as usize;
         let input = self.embedding(token)?;
-        const EOS: u32 = 248044;
         const LEVELS: [f32; 16] = [
             -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89.,
             113.,
         ];
-        let ple = self.data("per_layer_token_embd.weight", &[128, 160003584], IQ4NL)?;
         let mut extra = Vec::with_capacity(2048);
+        for row in self.ple_blocks(tokens, pos)? {
+            for block in row.chunks_exact(18) {
+                let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+                for shift in [0, 4] {
+                    extra.extend(
+                        block[2..]
+                            .iter()
+                            .map(|&b| LEVELS[((b >> shift) & 15) as usize] * scale),
+                    );
+                }
+            }
+        }
+        Ok((input, extra))
+    }
+
+    pub(super) fn ple_blocks(&self, tokens: &[u32], pos: usize) -> Result<[&[u8]; 16]> {
+        const EOS: u32 = 248044;
+        let token = tokens[pos];
+        let ple = self.data("per_layer_token_embd.weight", &[128, 160003584], IQ4NL)?;
+        let mut blocks = [&[][..]; 16];
         let mut hash = (token as u64).wrapping_mul(self.multipliers[0]);
         let mut cut = false;
         for distance in 1..=2 {
@@ -283,20 +306,48 @@ impl Checkpoint {
             };
             cut = prev == EOS;
             hash ^= (prev as u64).wrapping_mul(self.multipliers[distance]);
-            for head in (distance - 1) * 8..distance * 8 {
+            let start = (distance - 1) * 8;
+            for (i, block) in blocks[start..start + 8].iter_mut().enumerate() {
+                let head = start + i;
                 let row = (hash % self.sizes[head] + self.offsets[head]) as usize;
-                for block in ple[row * 72..][..72].chunks_exact(18) {
-                    let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
-                    for shift in [0, 4] {
-                        extra.extend(
-                            block[2..]
-                                .iter()
-                                .map(|&b| LEVELS[((b >> shift) & 15) as usize] * scale),
-                        );
-                    }
-                }
+                *block = &ple[row * 72..][..72];
             }
         }
-        Ok((input, extra))
+        Ok(blocks)
+    }
+}
+
+// Dense Q8_0 only. A 256-weight stripe contains eight 34-byte blocks.
+// Keep the original byte count and move the eight FP16 scales together
+// after the codes so each lane reads a naturally aligned word. Token
+// embeddings and streamed Q2_K/Q4_K experts keep their file layouts.
+pub(super) fn pack_dense_q8(source: &[u8], destination: &mut [u8]) {
+    const BYTES: usize = 8 * 34;
+    assert_eq!(source.len(), destination.len());
+    assert!(source.len().is_multiple_of(BYTES));
+    for (src, dst) in source
+        .as_chunks::<BYTES>()
+        .0
+        .iter()
+        .zip(destination.as_chunks_mut::<BYTES>().0)
+    {
+        for i in 0..8 {
+            dst[i * 32..(i + 1) * 32].copy_from_slice(&src[i * 34 + 2..(i + 1) * 34]);
+            dst[256 + i * 2..258 + i * 2].copy_from_slice(&src[i * 34..i * 34 + 2]);
+        }
+    }
+}
+
+#[test]
+fn dense_q8_preserves_codes_and_scales() {
+    let bytes: Vec<u8> = (0..3 * 8 * 34).map(|i| (i * 127 + i / 64) as u8).collect();
+    let mut out = vec![0; bytes.len()];
+    pack_dense_q8(&bytes, &mut out);
+    for (i, block) in bytes.chunks_exact(34).enumerate() {
+        let stripe = &out[i / 8 * 272..];
+        let code = (i % 8) * 32;
+        let scale = 256 + (i % 8) * 2;
+        assert_eq!(&stripe[code..code + 32], &block[2..]);
+        assert_eq!(&stripe[scale..scale + 2], &block[..2]);
     }
 }

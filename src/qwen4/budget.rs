@@ -119,6 +119,24 @@ fn choose(available: u64, reserve: u64, limit: usize, placement: Placement) -> R
     )
 }
 
+/// An optimistic hint only. The normal allocation probe still touches all
+/// pools and rechecks headroom. If it backs off, the loader builds any
+/// missing banks from the actual capacities after that probe.
+pub(super) fn defer_banks(
+    request: SlotCount,
+    discrete: bool,
+    budget: Option<MemoryBudget>,
+    reserve_mib: Option<u32>,
+    future: u64,
+) -> bool {
+    discrete
+        && request.automatic()
+        && budget.is_some_and(|sample| {
+            let reserve = u64::from(request.reserve(reserve_mib, budget)) * MIB;
+            sample.available().saturating_sub(future) >= reserve + PAD + STEP * EXPERTS as u64
+        })
+}
+
 fn smaller(current: usize, deficit: u64) -> Result<usize> {
     ensure!(
         current > DEFAULT_SLOTS,
@@ -326,6 +344,30 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn bank_deferral_requires_room_for_the_entire_model() {
+        let future = 500 * MIB;
+        let budget = Some(MemoryBudget {
+            heap_bytes: 32 * 1024 * MIB,
+            usage_bytes: 0,
+            dedicated_used_bytes: None,
+            budget_bytes: STEP * EXPERTS as u64 + 4096 * MIB + PAD + future,
+        });
+        let adaptive = SlotCount::Adaptive;
+        assert!(defer_banks(adaptive, true, budget, None, future));
+        assert!(!defer_banks(adaptive, true, budget, None, future + 1));
+        assert!(!defer_banks(adaptive, false, budget, None, 0));
+        assert!(!defer_banks(adaptive, true, None, None, 0));
+        assert!(!defer_banks(SlotCount::Fixed(64), true, budget, None, 0));
+        assert!(!defer_banks(
+            SlotCount::Auto,
+            true,
+            budget,
+            Some(4800),
+            future
+        ));
+    }
+
     #[test]
     fn respects_global_usage_and_process_budget() {
         let mut sample = MemoryBudget {

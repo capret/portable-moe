@@ -36,13 +36,9 @@ The console overview shows GPU and host token capacity. **Slots** shows separate
 | `pool.gpu_backed_bytes` and `pool.host_backed_bytes` | Current allocations, including reusable pages |
 | `pool.host_mapped_pages` | Host pages currently assigned to chats |
 
-## Radeon checks
+## Verification
 
-On the RX 9070 XT, the [portable test](../../src/qwen4/generate/continuous/gpu_tests.rs) compared isolated GPU-only Qwen4-35B-A3B Q2_K generation to two continuously batched INT8 chats. The 3,073-token shared context rounded up to 49 pages. A 32 MiB host budget left 19 GPU pages (1,216 positions). The 2,108-token prompt exceeded that threshold. With a second 35-token prompt the test used 16 host pages, with 21,012,480 bytes on the GPU side and 17,694,720 host-visible bytes. Both 16-token outputs matched the isolated references exactly over 14 shared steps. Both allocations returned to zero after completion.
-
-The [sparse reference test](../../src/qwen4/qsa_tests.rs) checked FP32, FP16 and INT8 with a split at 2,048 positions in a 4,163-position fixture. A separate GPU-only regression covered 33,011 positions. The forced split tests verify addressing and reuse on this adapter. They do not measure the largest feasible context or establish a throughput gain.
-
-A separate release console test used an 8,192-token INT8 pool, 129 MiB host allowance and DFlash 2. That deliberately left only six GPU pages (384 positions). Eight active requests and two queued requests exercised draft batching, cancellation and slot reuse. Ten host pages were in use at the sampled step. The replacement returned `42` while seven peers continued. All backing was released after the queue drained. A subsequent 2,267-token prompt retrieved `583`. Its follow-up reused 2,270 tokens, processed 21 new tokens and returned `583` again.
+Compare [host-backed continuous generation](../../src/qwen4/generate/continuous/gpu_tests.rs) with GPU-only output and check [sparse attention](../../src/qwen4/qsa_tests.rs) across the tier boundary.
 
 ```powershell
 cargo test --offline --locked --lib

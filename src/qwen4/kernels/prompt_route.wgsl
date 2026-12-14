@@ -223,8 +223,10 @@ fn plan_prompt(@builtin(local_invocation_index) e:u32) {
             x[header+4u]=f32(copies);
             let args=wave*21u;
             dimensions(args,op.w,hi-missing);
-            dimensions(args+3u,512u+extra,jobs.x);
-            dimensions(args+6u,2048u,jobs.x);
+            // The mixed fill kernel retains one workgroup per column.
+            let gates=select(512u/GATE_COLUMNSu,512u,mixed);
+            dimensions(args+3u,gates+extra,jobs.x);
+            dimensions(args+6u,2048u/DOWN_COLUMNSu,jobs.x);
             dimensions(args+9u,16u,jobs.y);
             dimensions(args+12u,64u,jobs.y);
             dimensions(args+15u,16u,jobs.z);

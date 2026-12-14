@@ -7,4 +7,4 @@
 | `qwen4-mtp.txt` | `5a389610fe2f1efa9e85a9cad37bed865fef72be` |
 | `LICENSE` | `2edc883b8c1ff7a2538a04678b91ec078e33365d` |
 
-The Rust build embeds the 24,000 token IDs. The native DFlash 2 drafter can add conversation tokens at runtime. See [implementation and measurements](../../docs/benchmarks/radeon/amd-draft-vocab.md).
+The Rust build embeds the 24,000 token IDs. The native DFlash 2 drafter can add conversation tokens at runtime. See [draft vocabulary options](../../docs/guides/native.md#optional-dflash-2-decoding) and the [shortlist implementation](../../src/qwen4/draft_vocab.rs).

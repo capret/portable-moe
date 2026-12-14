@@ -67,6 +67,16 @@ fn hyper_project(col:u32,lane:u32,rows:u32,first:u32) {
     if(lane==0u){store_window(col,WindowDots(lo,hi),rows>4u,first);}
 }
 @compute @workgroup_size(64)
+fn hyper_one(@builtin(workgroup_id) id:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32) {
+    let col=id.x*4u+sg*2u+local/16u;
+    let lane=local%16u;
+    let a=hyper_pair(col,lane,1u,0u);
+    let b=hyper_pair(col,lane+16u,1u,0u);
+    let value=hyper_fold(a.low,b.low);
+    if(lane==0u){write_projection(0u,col,value.x);}
+}
+@compute @workgroup_size(64)
 fn hyper_four(@builtin(workgroup_id) id:vec3u,
     @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32) {
     hyper_project(id.x*4u+sg*2u+local/16u,local%16u,4u,0u);
@@ -156,4 +166,136 @@ fn wave16_down(@builtin(workgroup_id) group:vec3u,
     let id=vec3u(group.x*4u+sg*2u+local/16u,group.y,0u);
     let result=fold16(vec2f(down_pair(id,lane)+down_pair(id,lane+16u),0.0));
     if(lane==0u){store_down(id,result.x);}
+}
+
+// Direct dispatches bind zero. Indirect prompt and verification waves
+// pass the job-list offset through their header, including partial waves.
+fn expert_job(y:u32)->u32 {
+    if(op.x!=0u){return y+u32(x[op.x]);}
+    return y;
+}
+
+// Four logical lanes per invocation. c and c+64 share the same packed
+// word and FP16 factors. Keep both halves of each FP32 tree independent.
+fn q2_planes(block:u32,c:u32)->mat2x4f {
+    let factors=weights[block+20u];
+    let scale=get_byte(block*4u+c/16u);
+    let next=get_byte(block*4u+c/16u+4u);
+    let qs=weights[block+4u+c/128u*8u+c%32u/4u];
+    return mat2x4f(q2_components(factors,scale,qs,c),
+                   q2_components(factors,next,qs,c+64u));
+}
+fn plane_dots(block:u32,c:u32,src:u32)->vec4f {
+    let a=activations(src);
+    let b=activations(src+64u);
+    let g=q2_planes(block,c);
+    let u=q2_planes(block+GATE_WORDS,c);
+    return vec4f(dot(g[0],a),dot(u[0],a),dot(g[1],b),dot(u[1],b));
+}
+fn packed_gate(id:vec3u,lane:u32)->vec2f {
+    let job=JOBS+3u*id.y;
+    let row=u32(x[job+1u])*SLOT_WORDS+id.x*168u;
+    let c=lane*4u;
+    let src=u32(x[job])/8u*STRIDE+MIX+c;
+    var lo=vec4f(0.);
+    var hi=vec4f(0.);
+    for(var k=0u;k<8u;k++) {
+        let i=src+k*256u;
+        let block=row+k*21u;
+        lo+=plane_dots(block,c,i);
+        hi+=plane_dots(block,c+128u,i+128u);
+    }
+    let limit=vec4f(3.402823466e38);
+    let pair=clamp(clamp(lo,-limit,limit)+clamp(hi,-limit,limit),-limit,limit);
+    return pair.xy+pair.zw;
+}
+@compute @workgroup_size(64)
+fn packed_gate_up(@builtin(workgroup_id) group:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32) {
+    let lane=local%16u;
+    let id=vec3u(group.x*4u+sg*2u+local/16u,expert_job(group.y),0u);
+    let result=fold16(packed_gate(id,lane));
+    if(lane==0u){store_gate_up(id,result);}
+}
+
+// Each lane consumes both nibbles of four packed Q4_K words per
+// block. Accumulate the two blocks before reducing the original
+// 64 logical lanes in strides 32, 16, 8, 4, 2, 1. The clamps preserve
+// the FP32 rounding boundaries between levels of the reduction.
+fn q4_partials(row:u32,src:u32,lane:u32)->vec4f {
+    let limit=vec4f(3.402823466e38);
+    var accum=vec4f(0.);
+    for(var k=0u;k<2u;k++){
+        let r=row+k*36u;
+        let i=src+k*256u;
+        let c=lane*4u;
+        accum.x+=dot_q4(r,c,activations(i));
+        accum.y+=dot_q4(r,c+64u,activations(i+64u));
+        accum.z+=dot_q4(r,c+128u,activations(i+128u));
+        accum.w+=dot_q4(r,c+192u,activations(i+192u));
+    }
+    return clamp(accum,-limit,limit);
+}
+@compute @workgroup_size(64)
+fn packed_down(@builtin(workgroup_id) group:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32) {
+    let lane=local%8u;
+    let id=vec3u(group.x*8u+sg*4u+local/8u,expert_job(group.y),0u);
+    let job=JOBS+id.y*3u;
+    let assignment=u32(x[job]);
+    let src=assignment/8u*STRIDE+HIDDEN+assignment%8u*512u+lane*4u;
+    let row=u32(x[job+1u])*SLOT_WORDS+GATE_WORDS*2u+id.x*72u;
+    let lo=q4_partials(row,src,lane);
+    let hi=q4_partials(row,src+32u,lane+8u);
+    let lim=vec2f(3.402823466e38);
+    let a=clamp(lo.xy+lo.zw,-lim,lim);
+    let b=clamp(hi.xy+hi.zw,-lim,lim);
+    var v=clamp(a.x+a.y,-lim.x,lim.x)+clamp(b.x+b.y,-lim.x,lim.x);
+    v+=subgroupShuffleXor(v,4u);
+    v+=subgroupShuffleXor(v,2u);
+    v+=subgroupShuffleXor(v,1u);
+    if(lane==0u){write_down(id.x,job,v);}
+}
+
+// Fuse the up projection with stream mixing. The four sets of 16 lanes
+// handle the four gates for one channel, consuming each input in the
+// original stream order. Keep the gates local to the workgroup.
+var<workgroup> stream_gates:array<WindowDots,4>;
+fn projected_mix(id:vec3u,sg:u32,local:u32,rows:u32) {
+    let stream=sg*2u+local/16u;
+    let lane=local%16u;
+    let first=id.y*rows;
+    let col=stream*2048u+id.x;
+    let a=hyper_pair(col,lane,rows,first);
+    let b=hyper_pair(col,lane+16u,rows,first);
+    let lo=hyper_fold(a.low,b.low);
+    var hi=vec4f(0.);
+    if(rows>4u){hi=hyper_fold(a.high,b.high);}
+    if(lane==0u){stream_gates[stream]=WindowDots(lo,hi);}
+    workgroupBarrier();
+    if(stream==0u && lane<rows && first+lane<u32(x[273u])){
+        let idx=(first+lane)*STRIDE+id.x;
+        var value=0.;
+        for(var k=0u;k<4u;k++){
+            let g=stream_gates[k];
+            let gate=select(g.low[lane%4u],g.high[lane%4u],lane>=4u);
+            value+=x[idx+NORM+k*2048u]*sigmoid(gate);
+        }
+        x[idx+MIX]=value*0.25;
+    }
+}
+@compute @workgroup_size(64)
+fn hyper_mix_1(@builtin(workgroup_id) id:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32){
+    projected_mix(id,sg,local,1u);
+}
+@compute @workgroup_size(64)
+fn hyper_mix_4(@builtin(workgroup_id) id:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32){
+    projected_mix(id,sg,local,4u);
+}
+@compute @workgroup_size(64)
+fn hyper_mix_8(@builtin(workgroup_id) id:vec3u,
+    @builtin(subgroup_id) sg:u32, @builtin(subgroup_invocation_id) local:u32){
+    projected_mix(id,sg,local,8u);
 }

@@ -89,6 +89,13 @@ pub(super) fn ms(t: Instant) -> f64 {
 }
 
 impl Profiler {
+    pub fn host() -> Self {
+        Self {
+            enabled: true,
+            queries: None,
+            stats: Timings::default(),
+        }
+    }
     pub fn new(device: &Device, queue: &Queue, enabled: bool) -> Self {
         let queries =
             (enabled && device.features().contains(Features::TIMESTAMP_QUERY)).then(|| {

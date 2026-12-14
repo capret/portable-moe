@@ -20,7 +20,7 @@ fn project_tiled(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index
     var acc2=vec4f(0.0);
     var acc3=vec4f(0.0);
     for (var k=0u; k<op.z; k+=32u) {
-        stage(id,lane,k);
+        stage(id,lane,k,32u);
         workgroupBarrier();
         for (var c=0u; c<8u; c++) {
             let ai=m*8u+m/4u+c;

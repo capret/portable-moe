@@ -1,11 +1,22 @@
 """Offline checks for Qwen4 command recording trial counters."""
 import unittest
 
-from summarize_windows import check_blocks, check_kernels, check_recording, load_trials
+from summarize_windows import check_blocks, check_kernels, check_recording, dispatch_savings, load_trials
 
 
 class RecordingTrials(unittest.TestCase):
     counts = (7, 0, 0, 38, 0, 0, 0, 4)
+
+    def test_dispatch_savings(self):
+        self.assertEqual(dispatch_savings({"subgroups": True}, 2, True), 320)
+        for subgroups in (True, False):
+            for fused in (True, False):
+                enabled = fused and subgroups
+                row = dict(subgroups=subgroups, projection_fusion=enabled)
+                expected = (600 if enabled else 320) if fused else 0
+                self.assertEqual(dispatch_savings(row, 2, fused), expected)
+                with self.assertRaisesRegex(ValueError, "projection fusion"):
+                    dispatch_savings(dict(row, projection_fusion=not enabled), 2, fused)
 
     def test_packed_precision_path(self):
         fixed = dict(ahead=True, rank=True, moves=False, greedy=True,

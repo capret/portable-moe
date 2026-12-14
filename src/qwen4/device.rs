@@ -23,6 +23,7 @@ pub(super) const VOCAB: usize = 248320;
 pub(super) const JOBS: usize = 88000;
 pub(super) const STREAM: usize = 512;
 pub(super) const PLE: usize = 49152;
+#[cfg(test)]
 pub(super) const POSITION: usize = 256;
 /// Batch length, first output row and routing mode (-1 wide decode, 0 scalar, 1 matrix, 2 interleaved).
 pub(super) const BATCH_INFO: usize = 273;
@@ -65,6 +66,8 @@ pub(super) struct DeviceGraph {
     #[cfg(test)]
     pub overlap_decode: bool,
     pub verifying: bool,
+    pub panel: Option<super::prefill::Panel>,
+    pub fixed_wave32: bool,
     pub expert_matrices: Option<super::expert_kernel::Matrices>,
     pub expert_kernel: super::ExpertKernel,
     #[cfg(test)]
@@ -81,8 +84,12 @@ pub(super) struct DeviceGraph {
 
 #[derive(Clone)]
 enum BatchKernel {
+    GroupedAttention(ComputePipeline, u32),
+    QueryFour(ComputePipeline),
+    ConvTiles([ComputePipeline; 2]),
+    ShortProjection([ComputePipeline; 3]),
     Projection(ComputePipeline),
-    PromptDelta(ComputePipeline),
+    PromptDelta(ComputePipeline, Option<ComputePipeline>),
     GreedyDelta(ComputePipeline),
 }
 
@@ -90,6 +97,7 @@ enum BatchKernel {
 /// prompt tiles keep their existing kernels.
 #[derive(Clone)]
 enum BlockProjection {
+    Draft(ComputePipeline),
     Hyper(std::sync::Arc<[ComputePipeline; 2]>),
     Packed {
         four: Option<ComputePipeline>,
@@ -107,14 +115,33 @@ impl BlockProjection {
         if !graph.short_windows() {
             return None;
         }
+        let q8 = |regular: &str, stripe: &str| {
+            graph
+                .pipelines
+                .get(stripe)
+                .unwrap_or_else(|| &graph.pipelines[regular])
+                .clone()
+        };
         match (args[2], rows, args[3]) {
+            (width @ (2048 | 6144), 2048 | 6144, BF16) => {
+                let name = if width == 2048 {
+                    "bf16_2048_8"
+                } else {
+                    "bf16_6144_8"
+                };
+                Some(Self::Draft(graph.pipelines[name].clone()))
+            }
             (256, 8192, Q8 | BF16) if graph.pipelines.contains_key("hyper_four") => {
                 Some(Self::Hyper(std::sync::Arc::new(
                     ["hyper_four", "hyper_eight"].map(|name| graph.pipelines[name].clone()),
                 )))
             }
             (4096, 2048, Q8) => Some(Self::Packed {
-                four: Some(graph.pipelines["q8_4096_4"].clone()),
+                four: Some(if graph.fixed_wave32 {
+                    q8("q8_4096_4", "stripe_4096_4")
+                } else {
+                    graph.pipelines["q8_4096_4"].clone()
+                }),
                 eight: graph.pipelines["q8_4096_8"].clone(),
                 #[cfg(test)]
                 previous: (graph.pipelines["project_eight"].clone(), 1),
@@ -125,8 +152,12 @@ impl BlockProjection {
                 Some(Self::Packed {
                     // At width four, the existing vocabulary head is faster.
                     four: ((args[1] as usize) < graph.logits)
-                        .then(|| graph.pipelines["q8_2048_4"].clone()),
-                    eight: graph.pipelines["q8_2048_8"].clone(),
+                        .then(|| q8("q8_2048_4", "stripe_2048_4")),
+                    eight: if graph.fixed_wave32 {
+                        graph.pipelines["q8_2048_8"].clone()
+                    } else {
+                        q8("q8_2048_8", "stripe_2048_8")
+                    },
                     #[cfg(test)]
                     previous: (graph.pipelines["pair_eight"].clone(), 2),
                     #[cfg(test)]
@@ -139,6 +170,7 @@ impl BlockProjection {
 
     fn launch(&self, n: usize, groups: u32) -> Option<(&ComputePipeline, u32)> {
         match self {
+            Self::Draft(p) if n > 4 => Some((p, groups)),
             Self::Hyper(p) => Some((&p[usize::from(n > 4)], groups / 4)),
             #[cfg(test)]
             Self::Packed {
@@ -173,10 +205,13 @@ pub(super) struct Dispatch {
     original: bool,
     #[cfg(test)]
     skip_block: bool,
+    single: Option<(ComputePipeline, u32)>,
     block: Option<BlockProjection>,
     batch: Option<BatchKernel>,
     wide: Option<ComputePipeline>,
     eligible: bool,
+    panel: Option<super::prefill::Projection>,
+    use_panel: bool,
     bindings: BindGroup,
     slot_bindings: Option<std::sync::Arc<[BindGroup]>>,
     // Only the six ops that actually address the paged arena need a new
@@ -186,7 +221,30 @@ pub(super) struct Dispatch {
     sequential: bool,
 }
 
+impl BatchKernel {
+    fn attention(graph: &DeviceGraph, op: &str) -> Option<Self> {
+        use super::KvCache::{F16, Int8};
+        let (name, heads) = match (op, graph.kv_cache) {
+            ("attention_scores", Int8 | F16) => ("attention_scores_eight", 8),
+            ("attention_values", F16) => ("attention_values_eight", 8),
+            _ => return None,
+        };
+        Some(Self::GroupedAttention(graph.pipelines[name].clone(), heads))
+    }
+}
+
+// A 64-thread workgroup partitions the original reduction into
+// 16-lane Q2_K or 8-lane Q4_K groups in subgroup.wgsl.
+pub(super) const GATE_COLUMNS: u32 = 4;
+pub(super) const DOWN_COLUMNS: u32 = 8;
+
 impl Dispatch {
+    #[cfg(test)]
+    pub fn single_head(&mut self) {
+        assert!(matches!(self.name, "attention_scores" | "attention_values"));
+        self.batch = None;
+    }
+
     /// Use the existing expert fill bindings. Only the two dispatch sizes
     /// change, with no temporary copy list or CPU synchronization.
     #[cfg(test)]
@@ -242,8 +300,52 @@ impl Dispatch {
         while let Some(op) = iter.next() {
             let mut entry = op.clone();
             match (op.name, iter.peek().map(|next| next.name)) {
-                ("project", Some("compress" | "shared_act")) if op.window.is_some() => {
+                ("project", Some("mix_streams"))
+                    if matches!(op.block, Some(BlockProjection::Hyper(_))) =>
+                {
+                    entry.name = "hyper_mix";
+                    entry.batch = Some(BatchKernel::ShortProjection(
+                        ["hyper_mix_1", "hyper_mix_4", "hyper_mix_8"]
+                            .map(|name| graph.pipelines[name].clone()),
+                    ));
+                    entry.groups /= 4;
+                    entry.block = None;
+                    entry.single = None;
+                    iter.next();
+                }
+                ("project_router", _) => {
+                    // Subgroup exchange helps short rows. Full prompts retain
+                    // the regular four-row reduction for higher occupancy.
+                    if let Some(p) = graph.pipelines.get("stripe_router_four") {
+                        entry.single = Some((graph.pipelines["stripe_router_one"].clone(), 1));
+                        entry.batch = Some(BatchKernel::Projection(p.clone()));
+                    }
+                }
+                ("project", Some("shared_act")) if op.groups == 1024 => {
+                    entry.name = "shared_pair_four";
+                    entry.pipeline = graph
+                        .pipelines
+                        .get("stripe_shared_four")
+                        .unwrap_or_else(|| &graph.pipelines[entry.name])
+                        .clone();
+                    entry.groups = 512;
+                    entry.batch = None;
+                    entry.window = None;
+                    entry.block = None;
+                    entry.wide = None;
+                    entry.single = Some((
+                        graph
+                            .pipelines
+                            .get("stripe_shared_one")
+                            .unwrap_or_else(|| &graph.pipelines["shared_pair_one"])
+                            .clone(),
+                        1,
+                    ));
+                    iter.next();
+                }
+                ("project", Some("compress")) if op.window.is_some() => {
                     entry.window = graph.activated.clone();
+                    entry.single = None;
                     entry.batch = Some(BatchKernel::Projection(
                         graph.pipelines["activated_four"].clone(),
                     ));
@@ -261,8 +363,8 @@ impl Dispatch {
         result
     }
 
-    /// Share the normal bindings. Each subgroup-based down workgroup writes
-    /// four output columns, so only its X dimension changes.
+    /// Reuse the regular bindings. A packed workgroup handles four gate/up
+    /// columns or eight down columns, also used by the indirect planner.
     pub fn decode_experts(graph: &DeviceGraph, ops: &[Self]) -> Option<[Self; 2]> {
         let gate = graph.pipelines.get("decode_gate_up")?;
         debug_assert_eq!(
@@ -270,10 +372,17 @@ impl Dispatch {
             ("expert_gate_up", "expert_down")
         );
         let mut pair = [ops[0].clone(), ops[1].clone()];
-        pair[0].pipeline = gate.clone();
-        if let Some(down) = graph.pipelines.get("wave16_down") {
-            pair[1].pipeline = down.clone();
-            pair[1].groups /= 4;
+        // With variable subgroup sizes the unrolled 64-lane gate is
+        // faster on short windows. Keep the packed down projection.
+        if graph.packed_experts() && graph.fixed_wave32 {
+            pair[0].pipeline = graph.pipelines["packed_gate_up"].clone();
+            pair[0].groups /= GATE_COLUMNS;
+        } else {
+            pair[0].pipeline = gate.clone();
+        }
+        if graph.packed_experts() {
+            pair[1].pipeline = graph.pipelines["packed_down"].clone();
+            pair[1].groups /= DOWN_COLUMNS;
         }
         Some(pair)
     }
@@ -296,6 +405,7 @@ impl Dispatch {
     pub fn select_block(&mut self, (hyper, dense, packed): (bool, bool, bool)) {
         self.skip_block = match &mut self.block {
             Some(BlockProjection::Hyper(_)) => !hyper,
+            Some(BlockProjection::Draft(_)) => !dense,
             Some(BlockProjection::Packed { legacy, .. }) => {
                 *legacy = !packed;
                 !dense
@@ -335,6 +445,20 @@ impl Dispatch {
         }
     }
     #[cfg(test)]
+    pub fn previous_experts(graph: &DeviceGraph, ops: &[Self]) -> [Self; 2] {
+        let mut pair = [ops[0].clone(), ops[1].clone()];
+        if graph.fixed_wave32 && graph.packed_experts() {
+            pair[0].expert_lanes(graph, 32);
+        } else {
+            pair[0].pipeline = graph.pipelines["decode_gate_up"].clone();
+        }
+        if graph.packed_experts() {
+            pair[1].expert_lanes(graph, 16);
+        }
+        pair
+    }
+
+    #[cfg(test)]
     pub fn expert_lanes(&mut self, graph: &DeviceGraph, lanes: u32) {
         let (rows, name) = match self.name {
             "expert_gate_up" => (
@@ -358,11 +482,21 @@ impl Dispatch {
         self.groups = rows / (64 / lanes);
         self.pipeline = graph.pipelines[name].clone();
     }
-    pub fn run_matrix(&self, pass: &mut ComputePass<'_>, pipeline: &ComputePipeline, tiles: usize) {
+    pub fn run_expert_groups(
+        &self,
+        pass: &mut ComputePass<'_>,
+        pipeline: &ComputePipeline,
+        jobs: usize,
+        columns: u32,
+    ) {
         debug_assert!(matches!(self.name, "expert_gate_up" | "expert_down"));
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
-        pass.dispatch_workgroups(self.groups / 32, tiles as u32, 1);
+        debug_assert!(self.groups.is_multiple_of(columns));
+        pass.dispatch_workgroups(self.groups / columns, jobs as u32, 1);
+    }
+    pub fn run_matrix(&self, pass: &mut ComputePass<'_>, pipeline: &ComputePipeline, tiles: usize) {
+        self.run_expert_groups(pass, pipeline, tiles, 32);
     }
     pub fn indirect(&self, pass: &mut ComputePass<'_>, buffer: &Buffer, offset: u64) {
         self.indirect_with(pass, &self.pipeline, buffer, offset);
@@ -389,10 +523,13 @@ impl Dispatch {
         };
         self.pipeline = graph.pipelines[active].clone();
     }
-    pub fn select_prefill(&mut self, pipeline: Option<&ComputePipeline>) {
-        if self.eligible {
-            self.wide = pipeline.cloned();
-        }
+    pub fn select_prefill(&mut self, pipeline: Option<&ComputePipeline>, matrix: bool) {
+        // Only the cooperative kernel masks an incomplete output tile.
+        let aligned = self.groups.is_multiple_of(super::prefill::TILE as u32);
+        self.use_panel = matrix;
+        self.wide = pipeline
+            .filter(|_| self.eligible && (aligned || matrix))
+            .cloned();
     }
     /// Swap only the mixer pipelines in test builds. Weight bindings, GPU
     /// routing, projection tiling and cache placement remain identical.
@@ -411,13 +548,19 @@ impl Dispatch {
         };
         self.pipeline = graph.pipelines[name].clone();
         self.groups = groups;
+        if matches!(self.name, "attention_scores" | "attention_values") {
+            self.batch = if attention {
+                BatchKernel::attention(graph, self.name)
+            } else {
+                None
+            };
+        }
         self.select_prompt_delta(graph, recurrent);
     }
     #[cfg(test)]
     pub fn select_prompt_delta(&mut self, graph: &DeviceGraph, enabled: bool) {
         if self.name == "delta_net" {
-            self.batch =
-                enabled.then(|| BatchKernel::PromptDelta(graph.pipelines["prompt_delta"].clone()));
+            self.batch = enabled.then(|| graph.prompt_recurrent());
         }
     }
     pub fn select_route(&mut self, graph: &DeviceGraph, rank: bool, moves: bool) {
@@ -428,6 +571,7 @@ impl Dispatch {
             #[cfg(test)]
             ("route_one", false, true) => "pack_one",
             ("route_rows", true, _) => "direct_rows",
+            ("route_resident", true, _) => "resident_rows",
             #[cfg(test)]
             ("plan_window", _, true) => "direct_plan",
             #[cfg(test)]
@@ -442,13 +586,19 @@ impl Dispatch {
     }
     pub fn select_greedy(&mut self, graph: &DeviceGraph, enabled: bool) {
         if self.name == "delta_net" {
-            self.batch =
-                enabled.then(|| BatchKernel::GreedyDelta(graph.pipelines["greedy_delta"].clone()));
+            // The looped kernel also won the one-row timing on the tested
+            // fixed-width 32-lane adapter. Both use the same FP32 update.
+            let kernel = if graph.fixed_wave32 {
+                "prompt_delta"
+            } else {
+                "greedy_delta"
+            };
+            self.batch = enabled.then(|| BatchKernel::GreedyDelta(graph.pipelines[kernel].clone()));
         }
     }
     pub fn prompt_delta(&self, tokens: usize, tiled: bool) -> Option<&ComputePipeline> {
         match &self.batch {
-            Some(BatchKernel::PromptDelta(p)) if tiled && tokens > BATCH => Some(p),
+            Some(BatchKernel::PromptDelta(p, _)) if tiled && tokens > BATCH => Some(p),
             _ => None,
         }
     }
@@ -460,6 +610,17 @@ impl Dispatch {
         if self.groups == 0 {
             return;
         }
+        if let Some(BatchKernel::ShortProjection(kernels)) = &self.batch {
+            let (index, rows) = match tokens {
+                1 => (0, 1),
+                2..=4 => (1, 4),
+                _ => (2, 8),
+            };
+            pass.set_pipeline(&kernels[index]);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(self.groups, tokens.div_ceil(rows) as u32, 1);
+            return;
+        }
         #[cfg(test)]
         let use_window = !self.original;
         #[cfg(not(test))]
@@ -468,6 +629,16 @@ impl Dispatch {
         let use_block = use_window && !self.skip_block;
         #[cfg(not(test))]
         let use_block = true;
+        if tiled
+            && use_block
+            && tokens == 1
+            && let Some((pipeline, divisor)) = &self.single
+        {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(self.groups / divisor, 1, 1);
+            return;
+        }
         if tiled
             && use_block
             && (2..=TARGET_ROWS).contains(&tokens)
@@ -495,24 +666,70 @@ impl Dispatch {
             && tokens >= super::prefill::MIN_ROWS
             && let Some(wide) = &self.wide
         {
+            if self.use_panel
+                && let Some(panel) = &self.panel
+            {
+                panel.run(pass, &self.bindings, self.groups, tokens as u32);
+                return;
+            }
             pass.set_pipeline(wide);
             pass.set_bind_group(0, &self.bindings, &[]);
             pass.dispatch_workgroups(
-                self.groups / super::prefill::TILE as u32,
+                self.groups.div_ceil(super::prefill::TILE as u32),
                 tokens.div_ceil(super::prefill::TILE) as u32,
                 1,
             );
             return;
         }
+        if tokens > BATCH
+            && let Some(BatchKernel::GroupedAttention(p, heads)) = &self.batch
+        {
+            pass.set_pipeline(p);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(self.groups / heads, tokens as u32, 1);
+            return;
+        }
+        // Matrix prompts can use a parallel FP32 reduction. Other modes
+        // retain the original dot product order. One group owns 8 columns.
+        if tiled
+            && self.use_panel
+            && tokens >= super::prefill::MIN_ROWS
+            && let Some(BatchKernel::PromptDelta(_, Some(team))) = &self.batch
+        {
+            pass.set_pipeline(team);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(4096 / 8, 1, 1);
+            return;
+        }
+        // The first dispatch captures all cross-tile history before the
+        // second one updates QKV in place. Verification uses verify_conv.
+        if tiled
+            && tokens >= super::prefill::MIN_ROWS
+            && let Some(BatchKernel::ConvTiles(pipelines)) = &self.batch
+        {
+            pass.set_bind_group(0, &self.bindings, &[]);
+            for kernel in pipelines {
+                pass.set_pipeline(kernel);
+                pass.dispatch_workgroups(self.groups, tokens.div_ceil(16) as u32, 1);
+            }
+            return;
+        }
         let (pipeline, rows) = match &self.batch {
+            Some(BatchKernel::QueryFour(p)) if tokens.is_multiple_of(4) => (p, tokens / 4),
             Some(BatchKernel::Projection(p)) if tiled && tokens >= 4 => (p, tokens.div_ceil(4)),
             Some(BatchKernel::GreedyDelta(p)) if tiled && tokens == 1 => (p, 1),
+            _ if self.name == "shared_pair_four" => (&self.pipeline, tokens.div_ceil(4)),
+            _ if matches!(self.name, "resident_count" | "resident_scatter") => {
+                (&self.pipeline, tokens.div_ceil(32))
+            }
             _ if self.sequential => (
                 self.prompt_delta(tokens, tiled).unwrap_or(&self.pipeline),
                 1,
             ),
             // The router receives the assignment count for the fill shader.
-            _ if self.name == "route_rows" => (&self.pipeline, tokens / super::TOP),
+            _ if matches!(self.name, "route_rows" | "route_resident") => {
+                (&self.pipeline, tokens / super::TOP)
+            }
             _ => (&self.pipeline, tokens),
         };
         pass.set_pipeline(pipeline);
@@ -567,8 +784,39 @@ impl DeviceGraph {
         Ok(live)
     }
 
+    pub(super) fn recurrent_projection(&self) -> bool {
+        self.short_windows() && self.pipelines.contains_key("stripe_recurrent_1")
+    }
+
+    pub(super) fn packed_experts(&self) -> bool {
+        self.pipelines.contains_key("packed_gate_up")
+    }
+
+    pub(super) fn packed_projections(&self) -> Option<[(ComputePipeline, u32); 2]> {
+        self.packed_experts().then(|| {
+            [
+                (self.pipelines["packed_gate_up"].clone(), GATE_COLUMNS),
+                (self.pipelines["packed_down"].clone(), DOWN_COLUMNS),
+            ]
+        })
+    }
+
     pub(super) fn fill_and_gate(&self) -> ComputePipeline {
         self.pipelines["prompt_fill_and_gate"].clone()
+    }
+
+    fn prompt_recurrent(&self) -> BatchKernel {
+        let name = if self.fixed_wave32 {
+            "prompt_delta"
+        } else {
+            "overlap_delta"
+        };
+        let parallel = if super::delta::parallel_prompt(self.fixed_wave32, self.kv_cache) {
+            self.pipelines.get("stripe_delta").cloned()
+        } else {
+            None
+        };
+        BatchKernel::PromptDelta(self.pipelines[name].clone(), parallel)
     }
 
     pub fn prompt_matrices(&self, rows: usize) -> Option<&super::expert_kernel::Matrices> {
@@ -585,7 +833,10 @@ impl DeviceGraph {
     }
 
     pub fn new_belt(device: &Device) -> wgpu::util::StagingBelt {
-        wgpu::util::StagingBelt::new(device.clone(), (super::EXPERT_BYTES * 8) as u64)
+        wgpu::util::StagingBelt::new(
+            device.clone(),
+            (super::EXPERT_BYTES * super::staging::CHUNK) as u64,
+        )
     }
     #[cfg(test)]
     pub fn new(gpu: &Gpu) -> Self {
@@ -648,6 +899,8 @@ impl DeviceGraph {
             "\n",
             include_str!("kernels/core.wgsl"),
             "\n",
+            include_str!("kernels/embedding.wgsl"),
+            "\n",
             include_str!("kernels/window.wgsl"),
             "\n",
             include_str!("kernels/attention.wgsl"),
@@ -671,7 +924,15 @@ impl DeviceGraph {
         #[cfg(test)]
         let source = format!("{source}\n{}", include_str!("kernels/reference.wgsl"));
         let subgroup = if (enabled || cfg!(test)) && gpu.subgroup_reductions() {
-            include_str!("kernels/subgroup.wgsl")
+            concat!(
+                include_str!("kernels/subgroup.wgsl"),
+                "\n",
+                include_str!("kernels/stripe.wgsl"),
+                "\n",
+                include_str!("kernels/recurrent_projection.wgsl"),
+                "\n",
+                include_str!("kernels/team_delta.wgsl")
+            )
         } else {
             ""
         };
@@ -720,13 +981,24 @@ impl DeviceGraph {
             label: Some("Qwen4"),
             source: ShaderSource::Wgsl(source.into()),
         });
+        let packed_experts = enabled && !subgroup.is_empty();
         let routing = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Qwen4 GPU routing"),
             source: ShaderSource::Wgsl(
                 concat!(
                     include_str!("kernels/route.wgsl"),
                     "\n",
-                    include_str!("kernels/prompt_route.wgsl")
+                    include_str!("kernels/prompt_route.wgsl"),
+                    "\n",
+                    include_str!("kernels/resident_prompt.wgsl")
+                )
+                .replace(
+                    "GATE_COLUMNS",
+                    &if packed_experts { GATE_COLUMNS } else { 1 }.to_string(),
+                )
+                .replace(
+                    "DOWN_COLUMNS",
+                    &if packed_experts { DOWN_COLUMNS } else { 1 }.to_string(),
                 )
                 .replace("PROMPT_BASE", &(logits + VOCAB).to_string())
                 .replace("LOGIT_OFFSET", &logits.to_string())
@@ -735,6 +1007,11 @@ impl DeviceGraph {
                 .replace("WAVE_WORDS", &super::prompt::HEADER_WORDS.to_string())
                 // The gate and up tensors use the same number of bytes.
                 .replace("GATE_END", &(2 * super::cache::GATE_BYTES / 4).to_string())
+                .replace("PROMPT_RANK_WORDS", &super::prompt::RANK_WORDS.to_string())
+                .replace(
+                    "PROMPT_COUNT_WORDS",
+                    &super::prompt::COUNT_WORDS.to_string(),
+                )
                 .replace("PROMPT_RANKS", &super::prompt::RANKS.to_string())
                 .replace("MAX_WAVES", &super::prompt::WAVES.to_string())
                 .replace("JOB_OFFSET", &JOBS.to_string())
@@ -746,6 +1023,8 @@ impl DeviceGraph {
         });
         let mut pipelines = HashMap::new();
         for name in [
+            "expand_prompt",
+            "expand_draft",
             "capture_target",
             #[cfg(test)]
             "save_input",
@@ -763,10 +1042,14 @@ impl DeviceGraph {
             "draft_candidates",
             "route_one",
             "route_rows",
+            "route_resident",
             "plan_window",
             "plan_wide",
             "fill_slots",
             "rank_prompt",
+            "resident_count",
+            "resident_plan",
+            "resident_scatter",
             "rank_grouped_window",
             "plan_prompt",
             "fill_prompt",
@@ -774,6 +1057,8 @@ impl DeviceGraph {
             "prompt_fill_and_gate",
             "prompt_down",
             "project_four",
+            "project_router",
+            "project_router_four",
             "argmax",
             "project",
             "norm",
@@ -783,6 +1068,8 @@ impl DeviceGraph {
             "ple_gate",
             "ple_conv",
             "conv",
+            "conv_seeds",
+            "conv_tile",
             "l2_norm",
             "softplus",
             #[cfg(test)]
@@ -799,6 +1086,7 @@ impl DeviceGraph {
             "reference_attention",
             "delta_net",
             "prompt_delta",
+            "overlap_delta",
             "verify_delta",
             "verify_conv",
             "verify_ple",
@@ -808,9 +1096,12 @@ impl DeviceGraph {
             "qsa_pool",
             "qsa_query",
             "qsa_score",
+            "qsa_four",
             "qsa_select",
             "rope",
             "attention_scores",
+            "attention_scores_eight",
+            "attention_values_eight",
             "attention_values",
             "expert_gate_up",
             "expert_down",
@@ -825,6 +1116,10 @@ impl DeviceGraph {
                 "window_two",
                 "window_three",
                 "window_four",
+                "shared_pair_one",
+                "shared_pair_four",
+                "bf16_2048_8",
+                "bf16_6144_8",
                 "q8_2048_4",
                 "q8_2048_8",
                 "q8_4096_4",
@@ -849,6 +1144,24 @@ impl DeviceGraph {
         )
         .chain(
             [
+                "hyper_one",
+                "stripe_shared_one",
+                "stripe_shared_four",
+                "stripe_router_one",
+                "stripe_router_four",
+                "stripe_beta_one",
+                "stripe_delta",
+                "stripe_2048_1",
+                "stripe_4096_1",
+                "stripe_recurrent_1",
+                "stripe_recurrent_4",
+                "stripe_recurrent_8",
+                "stripe_2048_4",
+                "stripe_2048_8",
+                "stripe_4096_4",
+                "hyper_mix_1",
+                "hyper_mix_4",
+                "hyper_mix_8",
                 "subgroup_gate_up",
                 "subgroup_down",
                 "subgroup_project",
@@ -858,13 +1171,17 @@ impl DeviceGraph {
                 "wave16_down",
                 "wave32_gate_up",
                 "wave32_down",
+                "packed_gate_up",
+                "packed_down",
             ]
             .into_iter()
             .filter(|&name| {
+                if matches!(name, "packed_gate_up" | "packed_down") {
+                    return packed_experts;
+                }
                 !subgroup.is_empty()
                     && (cfg!(test)
-                        || name == "wave16_down"
-                        || enabled && name.starts_with("hyper_"))
+                        || enabled && (name.starts_with("hyper_") || name.starts_with("stripe_")))
             }),
         ) {
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
@@ -878,10 +1195,14 @@ impl DeviceGraph {
                     name,
                     "route_one"
                         | "route_rows"
+                        | "route_resident"
                         | "plan_window"
                         | "plan_wide"
                         | "fill_slots"
                         | "rank_prompt"
+                        | "resident_count"
+                        | "resident_plan"
+                        | "resident_scatter"
                         | "rank_grouped_window"
                         | "plan_prompt"
                         | "fill_prompt"
@@ -900,6 +1221,7 @@ impl DeviceGraph {
             for (label, entry, rank, moves) in [
                 ("rank_one", "route_one", 1., 0.),
                 ("direct_rows", "route_rows", 1., 0.),
+                ("resident_rows", "route_resident", 1., 0.),
                 #[cfg(test)]
                 ("direct_one", "route_one", 1., 1.),
                 #[cfg(test)]
@@ -982,6 +1304,8 @@ impl DeviceGraph {
             #[cfg(test)]
             overlap_decode: false,
             verifying: false,
+            panel: None,
+            fixed_wave32: gpu.fixed_wave32(),
             expert_matrices: None,
             expert_kernel: super::ExpertKernel::Standard,
             #[cfg(test)]
@@ -1146,6 +1470,30 @@ impl DeviceGraph {
         profiler.stats.wait_and_map_ms += ms(t);
         Ok(values)
     }
+    /// Reorder in bounded chunks. Stacked projections
+    /// share one destination without concatenating another host tensor.
+    pub fn upload_q8(&self, name: &str, parts: &[&[u8]]) -> Buffer {
+        let buffer = self.device.create_buffer(&BufferDescriptor {
+            label: Some(name),
+            size: parts.iter().map(|x| x.len() as u64).sum(),
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        {
+            let mut dst = buffer.slice(..).get_mapped_range_mut();
+            let mut offset = 0;
+            const CHUNK: usize = 256 * 272;
+            let mut chunk = vec![0; CHUNK];
+            for data in parts.iter().flat_map(|v| v.chunks(CHUNK)) {
+                let out = &mut chunk[..data.len()];
+                super::gguf::pack_dense_q8(data, out);
+                dst.slice(offset..offset + data.len()).copy_from_slice(out);
+                offset += data.len();
+            }
+        }
+        buffer.unmap();
+        buffer
+    }
     pub fn upload(&self, name: &str, data: &[u8]) -> Buffer {
         self.device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some(name),
@@ -1213,6 +1561,10 @@ impl Builder<'_> {
         weight: Option<&Buffer>,
         config: [u32; 4],
     ) {
+        assert!(
+            name != "norm" || config[2] == 2048,
+            "RMSNorm requires width 2048"
+        );
         let params = self
             .graph
             .device
@@ -1262,8 +1614,16 @@ impl Builder<'_> {
                 .map(|states| states.iter().enumerate().map(bind).collect()),
             _ => None,
         };
+        let eligible =
+            name == "project" && super::prefill::eligible(groups, config, self.graph.logits);
+        let panel = self
+            .graph
+            .panel
+            .as_ref()
+            .filter(|p| eligible && p.fits(self.graph, config[2] as usize, groups));
+        let state = panel.map_or(self.state, |p| &p.storage);
         let bindings = slot_bindings.as_ref().map_or_else(
-            || bind_op(self.graph, name, weight, self.state, &params),
+            || bind_op(self.graph, name, weight, state, &params),
             |g| g[self.graph.slot].clone(),
         );
         let page_args = (self.graph.pages.is_some() && kv::uses_pages(name))
@@ -1288,21 +1648,71 @@ impl Builder<'_> {
             original: false,
             #[cfg(test)]
             skip_block: false,
+            single: if name == "project" && self.graph.short_windows() && groups.is_multiple_of(2) {
+                use super::gguf::{BF16, Q8};
+                match (config[2], config[3], groups) {
+                    (2048, BF16, 64 | 128 | 512) => self
+                        .graph
+                        .pipelines
+                        .get("stripe_beta_one")
+                        .map(|p| (p.clone(), 2)),
+                    (2048, Q8, _) => self
+                        .graph
+                        .pipelines
+                        .get("stripe_2048_1")
+                        .map(|p| (p.clone(), 2)),
+                    (4096, Q8, _) => self
+                        .graph
+                        .pipelines
+                        .get("stripe_4096_1")
+                        .map(|p| (p.clone(), 2)),
+                    (256, Q8 | BF16, 8192) => self
+                        .graph
+                        .pipelines
+                        .get("hyper_one")
+                        .map(|p| (p.clone(), 4)),
+                    _ => None,
+                }
+            } else {
+                None
+            },
             block: if name == "project" {
                 BlockProjection::select(self.graph, groups, config)
             } else {
                 None
             },
             wide: None,
-            eligible: name == "project"
-                && super::prefill::eligible(groups, config, self.graph.logits),
+            eligible,
+            use_panel: false,
+            panel: panel.map(|p| p.projection(config[2], groups)),
             batch: match name {
+                "stripe_recurrent_1" => Some(BatchKernel::ShortProjection(
+                    [
+                        "stripe_recurrent_1",
+                        "stripe_recurrent_4",
+                        "stripe_recurrent_8",
+                    ]
+                    .map(|name| self.graph.pipelines[name].clone()),
+                )),
+                "attention_scores" | "attention_values" => BatchKernel::attention(self.graph, name),
+                "qsa_score"
+                    if self.graph.pages.is_none()
+                        && self.graph.context.host_attention_bytes == 0 =>
+                {
+                    Some(BatchKernel::QueryFour(
+                        self.graph.pipelines["qsa_four"].clone(),
+                    ))
+                }
+                "project_router" => Some(BatchKernel::Projection(
+                    self.graph.pipelines["project_router_four"].clone(),
+                )),
                 "project" => Some(BatchKernel::Projection(
                     self.graph.pipelines["project_four"].clone(),
                 )),
-                "delta_net" => Some(BatchKernel::PromptDelta(
-                    self.graph.pipelines["prompt_delta"].clone(),
+                "conv" => Some(BatchKernel::ConvTiles(
+                    ["conv_seeds", "conv_tile"].map(|key| self.graph.pipelines[key].clone()),
                 )),
+                "delta_net" => Some(self.graph.prompt_recurrent()),
                 _ => None,
             },
             bindings,
@@ -1314,9 +1724,12 @@ impl Builder<'_> {
                     | "plan_window"
                     | "plan_wide"
                     | "plan_prompt"
+                    | "resident_plan"
                     | "conv"
                     | "ple_conv"
                     | "delta_net"
+                    | "stripe_delta"
+                    | "overlap_delta"
                     | "prompt_delta"
                     | "verify_delta"
                     | "window_delta"
@@ -1341,7 +1754,11 @@ impl Builder<'_> {
             data.len() <= self.graph.device.limits().max_storage_buffer_binding_size as usize,
             "{name} too large"
         );
-        Ok(self.graph.upload(&name, data))
+        Ok(if kind == super::gguf::Q8 {
+            self.graph.upload_q8(&name, &[data])
+        } else {
+            self.graph.upload(&name, data)
+        })
     }
     pub fn matrix(
         &mut self,

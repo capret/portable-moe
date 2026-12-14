@@ -4,9 +4,7 @@
 use super::device::storage;
 use super::{
     BATCH, Engine,
-    device::{
-        BATCH_INFO, Builder, DeviceGraph, Dispatch, POSITION, SEGMENTS, STREAM, STRIDE, VOCAB,
-    },
+    device::{BATCH_INFO, Builder, DeviceGraph, Dispatch, SEGMENTS, STREAM, VOCAB},
     draft_vocab::{DraftVocab, ReducedHead, Shortlist},
     gguf::{BF16, Checkpoint},
     layer::Head,
@@ -20,6 +18,8 @@ use wgpu::{Buffer, CommandEncoder};
 pub const DRAFT_DIR: &str = "artifacts/qwen4-dflash2";
 pub(super) const TAPS: [usize; 5] = [19, 23, 27, 31, 35];
 const MASK: usize = 248077;
+const ANCHOR_BYTES: usize = 16 + 64 * 34;
+const _: () = assert!(BATCH * ANCHOR_BYTES <= VOCAB * 4);
 pub(super) const WIDTH: usize = 2048;
 // A rejected block may write seven positions ahead of the committed prefix.
 // Keep that margin outside the drafter's sliding window.
@@ -80,7 +80,6 @@ pub(super) struct DFlash {
     pack: Vec<Dispatch>,
     candidates: Vec<Dispatch>,
     reduced: ReducedHead,
-    mask: Vec<f32>,
     selector: Selector,
     scoring: DraftHead,
     gpu_walk: Option<Dispatch>,
@@ -280,8 +279,11 @@ impl Engine {
         let config = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
         validate_config(&config)?;
         let file =
-            fs::read(dir.join("model.safetensors")).context("reading DFlash 2 checkpoint")?;
-        let model = SafeTensors::deserialize(&file)?;
+            fs::File::open(dir.join("model.safetensors")).context("opening DFlash 2 checkpoint")?;
+        // SAFETY: like the GGUF shards, the draft checkpoint must stay
+        // immutable while loading. All tensors are copied before this returns.
+        let map = unsafe { memmap2::Mmap::map(&file) }.context("mapping DFlash 2 checkpoint")?;
+        let model = SafeTensors::deserialize(&map)?;
         ensure!(model.len() == 81, "unexpected Qwen4 DFlash 2 tensor count");
         let selector = Selector {
             previous: half_words(read(
@@ -337,7 +339,17 @@ impl Engine {
         let pack = std::mem::take(&mut p.b.ops);
         let candidates = candidate_plan(&mut p.b, false)?;
         let reduced = ReducedHead::new(graph, &self.weights, &self.head)?;
-        let mask = self.weights.embedding(MASK)?;
+        let mask = graph.upload(
+            "DFlash mask",
+            bytemuck::cast_slice(&self.weights.embedding(MASK)?),
+        );
+        p.b.dispatch(
+            "expand_draft",
+            8,
+            Some(&mask),
+            [(ANCHOR_BYTES / 4) as u32, 0, 0, 0],
+        );
+        block.insert(0, p.b.ops.pop().unwrap());
         for (i, &layer) in TAPS.iter().enumerate() {
             self.layers[layer + 1].capture(graph, &self.weights, CAPTURE + (i * WIDTH) as u32);
         }
@@ -348,13 +360,25 @@ impl Engine {
             pack,
             candidates,
             reduced,
-            mask,
             selector,
             scoring: DraftHead::Separate,
             gpu_walk: None,
         });
         Ok(())
     }
+}
+
+fn append_anchor(
+    data: &mut Vec<u8>,
+    weights: &Checkpoint,
+    anchor: u32,
+    pos: usize,
+    slot: usize,
+) -> Result<()> {
+    let header = [pos as f32, slot as f32, anchor as f32, 0.];
+    data.extend_from_slice(bytemuck::bytes_of(&header));
+    data.extend_from_slice(weights.token_block(anchor as usize)?);
+    Ok(())
 }
 
 impl DFlash {
@@ -420,6 +444,7 @@ impl DFlash {
         ensure!(count == 1 || graph.pages.is_some());
         let mut mask = 0u8;
         let n = count * BATCH;
+        let mut anchors = Vec::with_capacity(count * ANCHOR_BYTES);
         graph.write(BATCH_INFO, &[n as f32, 1.0]);
         for (i, input) in inputs.iter().enumerate() {
             let anchor = *input.committed.last().context("missing DFlash anchor")?;
@@ -431,19 +456,14 @@ impl DFlash {
                 ensure!(slot == graph.slot);
             }
             mask |= 1 << slot;
-            let first = weights.embedding(anchor as usize)?;
+            append_anchor(&mut anchors, weights, anchor, pos, slot)?;
             if graph.pages.is_some() {
                 graph.write(SEGMENTS + 2 * slot, &[(i * BATCH) as f32, BATCH as f32]);
             }
-            for t in 0..BATCH {
-                let row = (i * BATCH + t) * STRIDE;
-                graph.write(
-                    row + POSITION,
-                    &[(pos + t) as f32, slot as f32, anchor as f32],
-                );
-                graph.write(row + STREAM, if t == 0 { &first } else { &self.mask });
-            }
         }
+        graph
+            .queue
+            .write_buffer(&graph.scratch, (graph.logits * 4) as u64, &anchors);
         let mut encoder = graph.encoder();
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -582,7 +602,7 @@ fn reduced_draft_head_matches_full_projection() -> Result<()> {
                 }
             })
             .collect::<Vec<_>>();
-        graph.write(row * STRIDE + MIX as usize, &input);
+        graph.write(row * super::device::STRIDE + MIX as usize, &input);
     }
     let mut encoder = graph.encoder();
     head.score_draft(&mut encoder.begin_compute_pass(&Default::default()));
@@ -703,5 +723,60 @@ fn gpu_draft_candidates() -> Result<()> {
     scores[VOCAB] = f32::NEG_INFINITY;
     let invalid = select(&scores)?;
     assert!(!invalid[0].is_finite() && !invalid[2 * CANDIDATES].is_finite());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Qwen4 GGUF and Vulkan"]
+fn packed_draft_matches_cpu() -> Result<()> {
+    use super::device::{POSITION, STRIDE, storage};
+    let graph = DeviceGraph::new(crate::gpu::Gpu::open());
+    let weights = Checkpoint::open(Path::new(super::DEFAULT_DIR))?;
+    let state = storage(&graph.device, "unused", 16);
+    let mut b = Builder {
+        graph: &graph,
+        checkpoint: &weights,
+        state: &state,
+        prefix: String::new(),
+        ops: vec![],
+    };
+    let mask = weights.embedding(MASK)?;
+    let buffer = graph.upload("mask", bytemuck::cast_slice(&mask));
+    b.dispatch(
+        "expand_draft",
+        8,
+        Some(&buffer),
+        [(ANCHOR_BYTES / 4) as u32, 0, 0, 0],
+    );
+    let cases = [(248044, 131075, 4), (53, 19, 1)];
+    let mut packed = Vec::new();
+    for (id, pos, slot) in cases {
+        append_anchor(&mut packed, &weights, id, pos, slot)?;
+    }
+    assert_eq!(packed.len(), ANCHOR_BYTES * cases.len());
+    graph
+        .queue
+        .write_buffer(&graph.scratch, (graph.logits * 4) as u64, &packed);
+    let n = cases.len() * BATCH;
+    let mut encoder = graph.encoder();
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        b.ops[0].run(&mut pass, n, false);
+    }
+    let mut profiler = Profiler::new(&graph.device, &graph.queue, false);
+    let input = graph.read(encoder, STREAM, STRIDE, WIDTH, n, &mut profiler)?;
+    let header = graph.read(graph.encoder(), POSITION, STRIDE, 3, n, &mut profiler)?;
+    for (i, (id, pos, slot)) in cases.into_iter().enumerate() {
+        let token = weights.embedding(id as usize)?;
+        for t in 0..BATCH {
+            let row = i * BATCH + t;
+            assert_eq!(
+                &header[3 * row..][..3],
+                &[(pos + t) as f32, slot as f32, id as f32]
+            );
+            let expected = if t == 0 { &token } else { &mask };
+            assert_eq!(&input[row * WIDTH..][..WIDTH], expected);
+        }
+    }
     Ok(())
 }

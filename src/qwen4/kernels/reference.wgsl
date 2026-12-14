@@ -190,15 +190,17 @@ fn reference_delta(@builtin(global_invocation_id) id:vec3u) {
         let beta=sigmoid(x[token+BA+head]);
         var prediction=0.0;
         for(var j=0u;j<128u;j++){
-            prediction+=state[row+j*128u]*x[k+j];
+            prediction=fma(state[row+j*128u],x[k+j],prediction);
         }
-        let delta=beta*(x[token+QKV+4096u+id.x]-decay*prediction);
+        // Explicit rounding order avoids driver-dependent contraction. This
+        // scalar path reads live state directly and has no journal or tiling.
+        let residual=x[token+QKV+4096u+id.x]-clamp(decay*prediction,-3.402823466e38,3.402823466e38);
         var result=0.0;
         for(var j=0u;j<128u;j++){
             let i=row+j*128u;
-            let updated=state[i]*decay+delta*x[k+j];
+            let updated=fma(beta,residual*x[k+j],state[i]*decay);
             state[i]=updated;
-            result+=updated*x[q+j];
+            result=fma(updated,x[q+j],result);
         }
         x[token+ATTN+id.x]=result*inverseSqrt(128.0);
     }
@@ -214,7 +216,7 @@ fn reference_rope(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_inde
     var sum=0.0;
     for(var j=lane;j<256u;j+=64u){sum+=x[start+j]*x[start+j];}
     let inv=inverseSqrt(reduce(lane,sum)/256.0+1e-6);
-    let angle=f32(pos)*pow(10000000.0,-f32(lane%32u)/32.0);
+    let angle=target_angle(pos,lane);
     let other=lane^32u;
     let pair=x[start+other]*fp(other)*inv;
     let first=x[start+lane]*fp(lane)*inv;
