@@ -2,12 +2,13 @@
 
 [Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Benchmarks](benchmarks/README.md)
 
-The native engine runs [Qwen4](guides/native.md#native-qwen4-generation) and [Qwen3.5 or Qwen3.6](guides/native.md#qwen35-and-qwen36) 35B-A3B text models on one Vulkan device. Start with the [default kernels](guides/native.md#native-qwen4-generation), then enable optional paths one at a time. All commands assume the project root as the working directory.
+The native engine runs [Qwen4](guides/native.md#native-qwen4-generation) and [Qwen3.5 or Qwen3.6](guides/native.md#qwen35-and-qwen36) 35B-A3B text models and [dense Qwen3.8-27B](guides/native.md#qwen38-27b) on one Vulkan device. Start with the [default kernels](guides/native.md#native-qwen4-generation), then enable optional paths one at a time. All commands assume the project root as the working directory.
 
 ## Run the model
 
 | Goal | Guide |
 | --- | --- |
+| Check available models and planned architectures | [Native model coverage](guides/models.md) |
 | Check the GPU with no model download | [Synthetic expert and Burn reference](guides/development.md#run) |
 | Generate text, load a conversation or enable DFlash 2 | [Native inference](guides/native.md) |
 | Chat locally and inspect requests | [Web console](guides/console.md) |

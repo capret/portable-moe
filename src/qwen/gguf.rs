@@ -13,6 +13,8 @@ use std::{
 };
 
 pub(super) const F32: u32 = 0;
+pub(super) const Q4_0: u32 = 2;
+pub(super) const Q5K: u32 = 13;
 pub(super) const Q8: u32 = 8;
 pub(super) const Q2K: u32 = 10;
 pub(super) const Q3K: u32 = 11;
@@ -75,8 +77,10 @@ impl<'a> Header<'a> {
         }
         ensure!(len <= 1_000_000, "unexpected array in {name}");
         match ty {
-            4 if matches!(name, "qwen4exp.context_length" | "qwen35moe.context_length")
-                && len == 1 =>
+            4 if matches!(
+                name,
+                "qwen4exp.context_length" | "qwen35moe.context_length" | "qwen35.context_length"
+            ) && len == 1 =>
             {
                 let n = self.u32()? as usize;
                 ensure!(
@@ -94,9 +98,11 @@ impl<'a> Header<'a> {
                     _ => {}
                 }
             }
-            4 | 6 if name.starts_with("qwen35moe.") && len == 1 => {
+            4 | 6
+                if (name.starts_with("qwen35moe.") || name.starts_with("qwen35.")) && len == 1 =>
+            {
                 meta.fields
-                    .insert(name["qwen35moe.".len()..].to_owned(), self.u32()?);
+                    .insert(name.split_once('.').unwrap().1.to_owned(), self.u32()?);
             }
             4 if name == "general.alignment" && len == 1 => {
                 ensure!(self.u32()? == 32, "expected 32-byte alignment")
@@ -272,6 +278,8 @@ impl Checkpoint {
                     F32 => (1, 4),
                     BF16 => (1, 2),
                     Q8 => (32, 34),
+                    Q4_0 => (32, 18), // Optional Qwen3.8 MTP block.
+                    Q5K => (256, 176),
                     Q2K => (256, 84),
                     Q3K => (256, 110),
                     Q4K => (256, 144),
@@ -308,6 +316,11 @@ impl Checkpoint {
         }
         model.model = meta.resolve()?;
         ensure!(model.context_length > 0, "missing model context length");
+        if !model.model.is_moe() {
+            ensure!(model.maps.len() == 1, "expected a single dense GGUF");
+            super::dense::validate(&model)?;
+            return Ok(model);
+        }
         // A profile must fit the entire routed layout even when the host
         // cache is disabled and expert rows will be read only on demand.
         for layer in 0..super::LAYERS {

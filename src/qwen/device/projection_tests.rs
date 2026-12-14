@@ -6,7 +6,11 @@ use std::path::Path;
 fn compile(graph: &DeviceGraph, name: &str, body: &str) -> Result<ComputePipeline> {
     let source = format!(
         "enable f16;\nenable wgpu_cooperative_matrix;\n{}\n{}\n{}",
-        include_str!("../kernels/common.wgsl"),
+        concat!(
+            include_str!("../kernels/moe_layout.wgsl"),
+            "\n",
+            include_str!("../kernels/common.wgsl")
+        ),
         include_str!("../kernels/core.wgsl"),
         body,
     )

@@ -242,7 +242,9 @@ impl Matrices {
     ) -> Result<[ComputePipeline; 2]> {
         let source = concat!(
             "enable f16;\nenable wgpu_cooperative_matrix;\n@group(0) @binding(0) var<storage,read> weights:array<u32>;\n",
-            include_str!("kernels/common.wgsl"),
+            concat!(include_str!("kernels/moe_layout.wgsl"), "\n", include_str!("kernels/common.wgsl")),
+            "\n",
+            include_str!("kernels/kquant.wgsl"),
             "\n",
             include_str!("kernels/moe.wgsl"),
             "\n",

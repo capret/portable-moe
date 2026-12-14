@@ -3,30 +3,6 @@
 @group(0) @binding(1) var<storage, read_write> x: array<f32>;
 @group(0) @binding(3) var<uniform> op: vec4<u32>;
 
-const STRIDE = 131072u;
-const POSITION = 256u;
-const STREAM = 512u;
-const NORM = 8704u;
-const LOW = 16896u;
-const GATES = 17156u;
-const MIX = 25600u;
-const BLOCK = 27648u;
-const QKV = 30000u;
-const BA = 42288u;
-const ATTN = 43008u;
-const PLE = 49152u;
-const KEY = 51200u;
-const HIDDEN = 60000u;
-const PARTS = 64096u;
-const SHARED_GATE = 81000u;
-const SHARED_UP = 81512u;
-const SHARED_MIX = 82024u;
-const SHARED_OUT = 82536u;
-const SHARED_SCALE = 84584u;
-// Substituted at pipeline creation. Jobs are triples of (token * 8 + rank, slot, probability).
-const JOBS = JOB_OFFSETu;
-const LOGITS = LOGIT_OFFSETu;
-
 fn sigmoid(v:f32)->f32 { return 1.0 / (1.0 + exp(-v)); }
 fn silu(v:f32)->f32 { return v*sigmoid(v); }
 fn fp(i:u32)->f32 { return bitcast<f32>(weights[i]); }

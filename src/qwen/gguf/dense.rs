@@ -9,7 +9,8 @@ use std::borrow::Cow;
 pub(crate) const Q2: usize = 84;
 pub(crate) const Q3: usize = 110;
 pub(crate) const Q4: usize = 144;
-const Q6: usize = 210;
+pub(crate) const Q5: usize = 176;
+pub(crate) const Q6: usize = 210;
 
 #[inline]
 pub(crate) fn factors<const BLOCK: usize>(block: &[u8]) -> (f32, f32) {
@@ -66,10 +67,15 @@ pub(crate) fn decode<const BLOCK: usize>(block: &[u8], i: usize) -> f32 {
             block[16 + i / 128 * 32 + i % 32] >> (2 * (i / 32 % 4)) & 3,
         )
     } else {
-        (
-            i / 32,
-            block[16 + i / 64 * 32 + i % 32] >> (4 * (i / 32 % 2)) & 15,
-        )
+        (i / 32, {
+            let start = if BLOCK == Q5 { 48 } else { 16 };
+            let lo = block[start + i / 64 * 32 + i % 32] >> (4 * (i / 32 % 2)) & 15;
+            if BLOCK == Q5 {
+                lo | ((block[16 + i % 32] >> (i / 32) & 1) << 4)
+            } else {
+                lo
+            }
+        })
     };
     let (s, m) = scales::<BLOCK>(block, group);
     code as f32 * (s * d) - m * min

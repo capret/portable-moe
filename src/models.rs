@@ -1,5 +1,5 @@
 //! Native text model profiles. GGUF metadata determines the model, never the
-//! directory name. Profiles share the 40-layer, 2048-channel MoE executor.
+//! directory name. The model selects the text executor and its supported geometry.
 use anyhow::{Result, bail, ensure};
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ pub enum Model {
     Qwen4,
     Qwen35,
     Qwen36,
+    Qwen38Dense,
 }
 
 /// Architectural choices consumed by the shared graph builder. Expert
@@ -43,14 +44,25 @@ const QWEN35_MOE: Profile = Profile {
     mixed_down: true,
 };
 
+const QWEN35_DENSE: Profile = Profile {
+    architecture: "qwen35",
+    mixed_down: false,
+    ..QWEN35_MOE
+};
+
 impl Model {
-    pub const ALL: [Self; 3] = [Self::Qwen4, Self::Qwen36, Self::Qwen35];
+    pub const ALL: [Self; 4] = [Self::Qwen4, Self::Qwen36, Self::Qwen35, Self::Qwen38Dense];
+
+    pub fn is_moe(self) -> bool {
+        !matches!(self, Self::Qwen38Dense)
+    }
 
     pub const fn default_dir(self) -> &'static str {
         match self {
             Self::Qwen4 => "artifacts/qwen4-q2k",
             Self::Qwen35 => "artifacts/qwen35-q2k",
             Self::Qwen36 => "artifacts/qwen36-q2k",
+            Self::Qwen38Dense => "artifacts/qwen38-27b",
         }
     }
 
@@ -59,6 +71,7 @@ impl Model {
             Self::Qwen4 => "Qwen4-35B-A3B",
             Self::Qwen35 => "Qwen3.5-35B-A3B",
             Self::Qwen36 => "Qwen3.6-35B-A3B",
+            Self::Qwen38Dense => "Qwen3.8-27B",
         }
     }
 
@@ -78,6 +91,7 @@ impl Model {
         match self {
             Self::Qwen4 => &QWEN4_EXP,
             Self::Qwen35 | Self::Qwen36 => &QWEN35_MOE,
+            Self::Qwen38Dense => &QWEN35_DENSE,
         }
     }
 }
@@ -113,6 +127,24 @@ const QWEN35: &[(&str, u32)] = &[
     ("rope.freq_base", 10_000_000_f32.to_bits()),
 ];
 
+const QWEN38_DENSE: &[(&str, u32)] = &[
+    ("embedding_length", 5120),
+    ("feed_forward_length", 17408),
+    ("attention.head_count", 24),
+    ("attention.head_count_kv", 4),
+    ("attention.key_length", 256),
+    ("attention.value_length", 256),
+    ("attention.layer_norm_rms_epsilon", 1e-6_f32.to_bits()),
+    ("ssm.conv_kernel", 4),
+    ("ssm.state_size", 128),
+    ("ssm.group_count", 16),
+    ("ssm.time_step_rank", 48),
+    ("ssm.inner_size", 6144),
+    ("full_attention_interval", 4),
+    ("rope.dimension_count", 64),
+    ("rope.freq_base", 10_000_000_f32.to_bits()),
+];
+
 impl Metadata {
     pub fn resolve(&self) -> Result<Model> {
         let model = match self.architecture.as_str() {
@@ -120,12 +152,19 @@ impl Metadata {
                 ensure!(self.tokenizer == "qwen4", "expected qwen4 tokenizer");
                 Model::Qwen4
             }
-            "qwen35moe" => {
+            "qwen35moe" | "qwen35" => {
+                let dense = self.architecture == "qwen35";
+                let (geometry, layers) = if dense {
+                    (QWEN38_DENSE, 64)
+                } else {
+                    (QWEN35, 40)
+                };
                 ensure!(self.tokenizer == "qwen35", "expected qwen35 tokenizer");
-                for &(name, expected) in QWEN35 {
+                for &(name, expected) in geometry {
                     ensure!(
                         self.fields.get(name) == Some(&expected),
-                        "unsupported qwen35moe.{name}"
+                        "unsupported {}.{name}",
+                        self.architecture
                     );
                 }
                 // Some GGUFs append an optional multi-token prediction block.
@@ -135,16 +174,19 @@ impl Metadata {
                     .copied()
                     .unwrap_or(0);
                 ensure!(
-                    mtp <= 1 && self.fields.get("block_count") == Some(&(40 + mtp)),
-                    "expected 40 text layers and at most one MTP layer"
+                    mtp <= 1 && self.fields.get("block_count") == Some(&(layers + mtp)),
+                    "expected {layers} text layers and at most one MTP layer"
                 );
-                match self.basename.as_str() {
-                    "Qwen3.5" => Model::Qwen35,
-                    "Qwen3.6" => Model::Qwen36,
-                    other => bail!("unsupported qwen35moe basename {other:?}"),
+                match (dense, self.basename.as_str()) {
+                    (true, "Qwen3.8" | "Qwen3.8-27B") => Model::Qwen38Dense,
+                    (false, "Qwen3.5") => Model::Qwen35,
+                    (false, "Qwen3.6") => Model::Qwen36,
+                    (_, other) => bail!("unsupported {} basename {other:?}", self.architecture),
                 }
             }
-            arch => bail!("unsupported GGUF architecture {arch:?}, expected qwen4exp or qwen35moe"),
+            arch => bail!(
+                "unsupported GGUF architecture {arch:?}, expected qwen4exp, qwen35 or qwen35moe"
+            ),
         };
         Ok(model)
     }
@@ -153,6 +195,24 @@ impl Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_profile_distinguishes_main_blocks_from_optional_mtp() {
+        let mut m = Metadata {
+            architecture: "qwen35".into(),
+            basename: "Qwen3.8".into(),
+            tokenizer: "qwen35".into(),
+            fields: QWEN38_DENSE.iter().map(|&(k, v)| (k.into(), v)).collect(),
+        };
+        m.fields.insert("block_count".into(), 64);
+        assert_eq!(m.resolve().unwrap(), Model::Qwen38Dense);
+        m.fields.insert("block_count".into(), 65);
+        assert!(m.resolve().is_err());
+        m.fields.insert("nextn_predict_layers".into(), 1);
+        assert!(!m.resolve().unwrap().is_moe());
+        m.fields.insert("ssm.time_step_rank".into(), 32);
+        assert!(m.resolve().is_err());
+    }
+
     #[test]
     fn identify_text_backbones_and_reject_incompatible_geometry() {
         let mut m = Metadata {

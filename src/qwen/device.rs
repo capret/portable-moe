@@ -739,7 +739,7 @@ impl Dispatch {
     }
 }
 
-fn binding(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
+pub(super) fn binding(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
         visibility: ShaderStages::COMPUTE,
@@ -914,13 +914,19 @@ impl DeviceGraph {
             })
         });
         let source = concat!(
-            include_str!("kernels/common.wgsl"),
+            concat!(
+                include_str!("kernels/moe_layout.wgsl"),
+                "\n",
+                include_str!("kernels/common.wgsl")
+            ),
             "\n",
             include_str!("kernels/core.wgsl"),
             "\n",
             include_str!("kernels/embedding.wgsl"),
             "\n",
             include_str!("kernels/window.wgsl"),
+            "\n",
+            include_str!("kernels/hybrid.wgsl"),
             "\n",
             include_str!("kernels/attention.wgsl"),
             "\n",
@@ -929,6 +935,8 @@ impl DeviceGraph {
             include_str!("kernels/qsa.wgsl"),
             "\n",
             include_str!("kernels/recovery.wgsl"),
+            "\n",
+            include_str!("kernels/kquant.wgsl"),
             "\n",
             include_str!("kernels/moe.wgsl"),
             "\n",

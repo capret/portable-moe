@@ -1,8 +1,9 @@
-//! Native Qwen MoE text inference on wgpu.
+//! Native Qwen text inference on wgpu.
 mod adaptive;
 #[cfg(test)]
 mod bench;
 mod budget;
+pub mod dense;
 mod tiers;
 pub use adaptive::CacheRuntime;
 pub use budget::{CachePlan, SlotCount};
@@ -74,6 +75,24 @@ use std::path::Path;
 use tokenizer::Tokenizer;
 
 pub const DEFAULT_DIR: &str = crate::models::Model::Qwen4.default_dir();
+
+/// A validated, memory-mapped GGUF. Open once, then choose the executor
+/// from the actual model metadata. The checkpoint must stay immutable.
+pub struct NativeCheckpoint(Checkpoint);
+
+impl NativeCheckpoint {
+    pub fn open(path: &Path) -> Result<Self> {
+        Checkpoint::open(path).map(Self)
+    }
+
+    pub fn model(&self) -> crate::models::Model {
+        self.0.model
+    }
+
+    pub fn load_moe(self, options: LoadOptions) -> Result<LoadedEngine> {
+        Engine::load_inner(self.0, options, false, Concurrency::Single)
+    }
+}
 
 /// Read checkpoint identity and file size without opening a GPU or
 /// uploading tensors. Mappings are released before this function returns.
@@ -184,13 +203,13 @@ impl Engine {
     /// Include the requested drafter and host-visible banks in the observed
     /// working set before spending the remaining VRAM on expert residency.
     pub fn load_configured(dir: &Path, options: LoadOptions) -> Result<LoadedEngine> {
-        Self::load_inner(dir, options, false, Concurrency::Single)
+        NativeCheckpoint::open(dir)?.load_moe(options)
     }
 
     /// Reserve two independent sets of sequence buffers for alternating chat
     /// turns. Weight storage and the physical expert cache are shared.
     pub fn load_for_chat(dir: &Path, options: LoadOptions) -> Result<LoadedEngine> {
-        Self::load_inner(dir, options, true, Concurrency::Single)
+        Self::load_inner(Checkpoint::open(dir)?, options, true, Concurrency::Single)
     }
 
     /// Two independently scheduled conversations sharing one context's worth
@@ -209,15 +228,20 @@ impl Engine {
             mode != Concurrency::Single,
             "use load_for_chat for single-request execution"
         );
-        Self::load_inner(dir, options, true, mode)
+        Self::load_inner(Checkpoint::open(dir)?, options, true, mode)
     }
 
     fn load_inner(
-        dir: &Path,
+        mut weights: Checkpoint,
         options: LoadOptions,
         multiple: bool,
         mode_slots: Concurrency,
     ) -> Result<LoadedEngine> {
+        ensure!(
+            weights.model.is_moe(),
+            "{} uses the dense executor. Run portable-moe native --dir with this checkpoint",
+            weights.model.name()
+        );
         let LoadOptions {
             context: _,
             kv_host_mib: _,
@@ -248,7 +272,6 @@ impl Engine {
         } else {
             mode.gpu()?
         };
-        let mut weights = Checkpoint::open(dir)?;
         ensure!(
             !dflash || weights.model.supports_dflash(),
             "this DFlash checkpoint requires Qwen4-35B-A3B"

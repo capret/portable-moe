@@ -54,6 +54,8 @@ fn two_token_example() -> Result<TokenTensor> {
 | `src/gpu/kernel.rs` | Packed dot products and portable workgroup reductions |
 | `src/models.rs` | Model identity, tokenizer compatibility and supported geometry |
 | `src/qwen/gguf.rs`, `gguf/dense.rs`, `tokenizer.rs` | Memory-mapped weights, K-quant conversion, embeddings and model-specific chat formatting |
+| `src/qwen/dense.rs`, `dense/plan.rs`, `dense/graph.rs` | Qwen3.8-27B memory plan, validated tensor schedule and GPU command recording |
+| `src/qwen/kernels/kquant.wgsl`, `hybrid.wgsl`, `select.wgsl` | Shared packed projections, recurrent normalization, rotary frequencies and GPU token selection |
 | `src/qwen/qwen35_tests.rs`, `kernels/full_attention.wgsl` | Full attention and mixed expert checks for Qwen3.5 and Qwen3.6 |
 | `src/qwen/device.rs`, `layer.rs`, `kernels/` | GPU resources, layer execution and WGSL compute shaders |
 | `src/qwen/prefill.rs`, `kernels/tile.wgsl`, `kernels/prefill.wgsl`, `kernels/matrix.wgsl` | Projection eligibility, shared tile loading, portable and cooperative kernels |
@@ -80,6 +82,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python -m unittest discover -s tools
 cargo test --release --locked --test vulkan -- --ignored --nocapture
+# Qwen3.8 packed rows need Vulkan. The second command also needs the pinned GGUF.
+cargo test --release --locked --lib packed_dense_rows_match_host -- --ignored
+cargo test --release --locked --lib qwen38_text -- --ignored
 # Synthetic qwen35moe checks on Vulkan, no model download required.
 cargo test --release --locked --lib -- full_attention_keeps_early_and_tail_keys mixed_down_matches_host --ignored --test-threads=1
 # Run the test matching the downloaded checkpoint, qwen36_text or qwen35_text.

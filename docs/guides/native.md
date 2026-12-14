@@ -18,6 +18,21 @@ The CLI prints a summary. `--output` saves the prompt, generated text, token IDs
 
 For long prompts and multi-turn input, use `--messages-file messages.json` in place of `--prompt`. Supply a JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay. The timestamps `first_token_ms` and `last_token_ms` measure the first and last visible generation callbacks after load. A speculative block can deliver several tokens at once. [First-request benchmark](../benchmarks/cold.md)
 
+## Qwen3.8-27B
+
+Use [bartowski’s Q3_K_S file](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/blob/87410e7b9a5c21e6ca70c0c9cc5237de909fe621/Qwen3.8-27B-Q3_K_S.gguf) (12.74 GB). Its SHA-256 is `ce7c28f98d4ae29dfa2cdb4377d436f2e9bcd9c96aa4e7efc9db203994b1dc46`.
+
+```sh
+hf download bartowski/Qwen3.8-27B-GGUF Qwen3.8-27B-Q3_K_S.gguf --revision 87410e7b9a5c21e6ca70c0c9cc5237de909fe621 --local-dir artifacts/qwen38-27b
+cargo run --release --locked -- native --dir artifacts/qwen38-27b --prompt "List the first twelve prime numbers separated by commas." --tokens 48
+```
+
+The [dense executor](../../src/qwen/dense.rs) runs a single greedy text request through 48 gated DeltaNet layers and 16 causal attention layers. It shares the Qwen tokenizer, RoPE, attention reduction, packed block readers and GPU token selection with the MoE engine. The prediction layer is skipped. Both prefill and decode process one token at a time. The CLI accepts `--prompt` or `--messages-file`, `--tokens`, `--context` and `--output`. Console sessions, batching, expert controls and speculative decoding are unavailable for this profile.
+
+The embedding table stays mapped in host memory. GPU storage includes about 10.97 GiB of packed weights, 150 MiB of recurrent state and 128 KiB of FP32 KV per position, plus scratch and temporary uploads. The CLI uses the formatted prompt length plus the requested output limit for KV allocation. The configured context is an upper bound. The memory plan checks model length, binding limits and available adapter memory when reported. The JSON `memory` fields describe payload sizes. Drivers and other applications can consume additional memory.
+
+On the RX 9070 XT the native path returned 42 for the arithmetic prompt, Paris for a one-word capital question, the first twelve primes in order and the requested word from the beginning of a 150-token prompt. These are short functional checks. Long-context accuracy remains unverified.
+
 ## Qwen3.5 and Qwen3.6
 
 The [Qwen3.6](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) and [Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) 35B-A3B text backbones share the `qwen35moe` architecture. Choose one of these 13.5 GB files. Other sizes and quantizations can have incompatible tensor types even when the filenames look similar.

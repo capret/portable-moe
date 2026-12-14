@@ -98,7 +98,7 @@ impl Native {
             Some(path) => vec![path.clone()],
             None => portable_moe::models::Model::ALL
                 .into_iter()
-                .filter(|m| !dflash || m.supports_dflash())
+                .filter(|m| m.is_moe() && (!dflash || m.supports_dflash()))
                 .map(|m| PathBuf::from(m.default_dir()))
                 .collect(),
         };
@@ -107,7 +107,8 @@ impl Native {
             let Ok((model, bytes)) = portable_moe::qwen::inspect_checkpoint(&path) else {
                 continue;
             };
-            if (dflash && !model.supports_dflash())
+            if !model.is_moe()
+                || (dflash && !model.supports_dflash())
                 || checkpoints.iter().any(|c| c.name == model.name())
             {
                 continue;

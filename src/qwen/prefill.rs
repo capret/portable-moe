@@ -89,7 +89,11 @@ impl Panel {
         let device = &graph.device;
         let source = concat!(
             "enable f16;\nenable wgpu_cooperative_matrix;\n",
-            include_str!("kernels/common.wgsl"),
+            concat!(
+                include_str!("kernels/moe_layout.wgsl"),
+                "\n",
+                include_str!("kernels/common.wgsl")
+            ),
             "\n",
             include_str!("kernels/core.wgsl"),
             "\n",
@@ -201,7 +205,11 @@ impl PrefillKernel {
             ),
         };
         let core = concat!(
-            include_str!("kernels/common.wgsl"),
+            concat!(
+                include_str!("kernels/moe_layout.wgsl"),
+                "\n",
+                include_str!("kernels/common.wgsl")
+            ),
             "\n",
             include_str!("kernels/core.wgsl")
         );
