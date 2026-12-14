@@ -581,9 +581,12 @@ def check_decode_work(report):
     reads = report["readbacks"]
     batch = report["peak_batch_dispatches"]
     paced = report["dispatch_pause_ms"] > 0
-    if not (0 < reads <= dispatches <= reads * batch and 1 <= batch <= (4 if paced else 8)
+    submits = report.get("submissions", reads)  # Older batches always mapped an output.
+    waits = report.get("host_waits", reads)
+    if not (0 < reads <= submits <= dispatches <= submits * batch and 1 <= batch <= (4 if paced else 8)
+            and waits == (submits if paced else reads)
             and 0 < report["peak_projection_terms"] <= (8 if paced else 32) * 1024**2
-            and report["readback_bytes"] >= dispatches * 4):
+            and report["readback_bytes"] >= reads * 4):
         raise ValueError("inconsistent projection batch counters")
     weights = report["weights"]
     uploaded = weights["uploaded_bytes"]
@@ -593,7 +596,7 @@ def check_decode_work(report):
             and reused >= 0 and weights["hits"] >= 0
             and bool(weights["hits"]) == bool(reused) and (resident or not reused)):
         raise ValueError("inconsistent weight cache counters")
-    print(f"{reads:,} readbacks for {dispatches:,} dispatches, "
+    print(f"{reads:,} readbacks, {waits:,} host waits, {submits:,} submissions, {dispatches:,} dispatches, "
           f"{reused / 1024**2:,.2f} MiB of weight uploads avoided "
           f"({reused / (reused + uploaded):.2%} of requested bytes)")
 

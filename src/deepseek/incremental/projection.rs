@@ -2,7 +2,7 @@
 //! Chunk only along whole output tiles, leaving every dot product intact.
 use super::super::{
     WIDTH, compression,
-    device::{CHUNK, Chunk, Device, Key},
+    device::{CHUNK, Device, Packed},
     math::{self, bf},
     weights::Weights,
 };
@@ -68,35 +68,24 @@ impl Compute<'_> {
             cols.is_multiple_of(32) && x.len() == cols * groups && rows.is_multiple_of(groups),
             "invalid grouped projection"
         );
-        let (data, scales) = w.packed_bytes(name, [rows, cols], routed)?;
-        let stride = if routed { cols / 2 } else { cols };
         let tile = if routed { 1 } else { 32 };
         let mut out = Vec::with_capacity(rows);
         if let Some(dev) = self.0 {
+            let packed = Packed::load(w, name, [rows, cols], routed)?;
             let per_group = rows / groups;
             ensure!(per_group.is_multiple_of(tile), "unaligned projection group");
             for (group, input) in x.chunks_exact(cols).enumerate() {
                 let chunks = (0..per_group).step_by(CHUNK).map(|start| {
                     let count = CHUNK.min(per_group - start);
                     let first = group * per_group + start;
-                    Chunk {
-                        key: Key {
-                            layer: Some(w.layer),
-                            name: name.into(),
-                            first,
-                            shape: [count, cols],
-                            bits: if routed { 4 } else { 8 },
-                        },
-                        data: &data[first * stride..][..count * stride],
-                        scales: Some(
-                            &scales[first / tile * (cols / 32)..][..count / tile * (cols / 32)],
-                        ),
-                    }
+                    packed.chunk(first, count)
                 });
                 out.extend(dev.project_chunks(input, chunks)?.into_iter().map(bf));
             }
             return Ok(out);
         }
+        let (data, scales) = w.packed_bytes(name, [rows, cols], routed)?;
+        let stride = if routed { cols / 2 } else { cols };
         for (row, raw) in data.chunks_exact(stride).enumerate() {
             let group = row / (rows / groups);
             let input = &x[group * cols..][..cols];

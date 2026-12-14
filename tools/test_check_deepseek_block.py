@@ -69,6 +69,13 @@ class DeepSeekReferenceTests(unittest.TestCase):
                       dispatch_pause_ms=25, weights=weights)
         with redirect_stdout(StringIO()):
             check.check_decode_work(report)
+            on_device = report | dict(readbacks=1, submissions=2, host_waits=2)
+            check.check_decode_work(on_device)
+            check.check_decode_work(on_device | dict(dispatch_pause_ms=0, host_waits=1))
+            with self.assertRaisesRegex(ValueError, "batch counters"):
+                check.check_decode_work(on_device | dict(host_waits=1))
+            with self.assertRaisesRegex(ValueError, "batch counters"):
+                check.check_decode_work(on_device | dict(submissions=1))
             for invalid in [dict(readbacks=1), dict(peak_batch_dispatches=5),
                             dict(peak_projection_terms=9 * 1024**2)]:
                 with self.assertRaisesRegex(ValueError, "batch counters"):

@@ -9,6 +9,57 @@ pub struct Chunk<'a> {
     pub scales: Option<&'a [u8]>,
 }
 
+// One checked weight view for a complete matrix. Grouped projections
+// and device-resident experts use the same global row and scale offsets.
+pub struct Packed<'a> {
+    layer: usize,
+    name: String,
+    cols: usize,
+    routed: bool,
+    data: &'a [u8],
+    scales: &'a [u8],
+}
+
+impl<'a> Packed<'a> {
+    pub fn load(
+        w: &crate::deepseek::weights::Weights<'a>,
+        name: &str,
+        shape: [usize; 2],
+        routed: bool,
+    ) -> Result<Self> {
+        let (data, scales) = w.packed_bytes(name, shape, routed)?;
+        Ok(Self {
+            layer: w.layer,
+            name: name.into(),
+            cols: shape[1],
+            routed,
+            data,
+            scales,
+        })
+    }
+
+    pub fn chunk(&self, first: usize, count: usize) -> Chunk<'_> {
+        let cols = self.cols;
+        let (stride, tile, bits) = if self.routed {
+            (cols / 2, 1, 4)
+        } else {
+            (cols, 32, 8)
+        };
+        debug_assert!(first.is_multiple_of(tile) && count.is_multiple_of(tile));
+        Chunk {
+            key: Key {
+                layer: Some(self.layer),
+                name: self.name.clone(),
+                first,
+                shape: [count, cols],
+                bits,
+            },
+            data: &self.data[first * stride..][..count * stride],
+            scales: Some(&self.scales[first / tile * (cols / 32)..][..count / tile * (cols / 32)]),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Batch {
     chunks: usize,
@@ -17,16 +68,20 @@ struct Batch {
     terms: usize,
 }
 
+pub(super) fn batch_limits(paced: bool) -> (usize, usize, usize) {
+    if paced {
+        (4, 10 << 20, 8192 * CHUNK)
+    } else {
+        (8, 32 << 20, 32 * 1024 * CHUNK)
+    }
+}
+
 impl Batch {
     fn fits(&self, rows: usize, cols: usize, bytes: usize, paced: bool) -> bool {
         // The original largest chunk has 8,192 columns (attn.wo_b).
         // Keep even a multi-dispatch paced batch within that work limit
         // and the existing 10 MiB vocabulary upload bound, cache hits included.
-        let (count, byte_limit, terms) = if paced {
-            (4, 10 << 20, 8192 * CHUNK)
-        } else {
-            (8, 32 << 20, 32 * 1024 * CHUNK)
-        };
+        let (count, byte_limit, terms) = batch_limits(paced);
         self.chunks < count
             && self.rows + rows <= MAX_VALUES
             && self.bytes + bytes <= byte_limit

@@ -85,13 +85,23 @@ cargo run --release --locked -- deepseek-decode --backend wgpu --input artifacts
 python tools/check_deepseek_block.py --decode artifacts/deepseek41/wgpu.json --cpu-reference artifacts/deepseek41/resumed.json
 ```
 
-- **Workload.** The default 25 ms pause is charged per dispatch. After each batch completes and the staging buffer is unmapped, the host sleeps for the combined pause. A four-dispatch batch sleeps for 100 ms. Paced batches handle up to 10 MiB of weights and 8,388,608 matrix elements. This limits sustained activity without enforcing a power or temperature limit. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
+- **Workload.** The default 25 ms pause is charged per dispatch. After each batch completes and any mapped output is released, the host sleeps for the combined pause. A four-dispatch batch sleeps for 100 ms. Paced batches handle up to 10 MiB of weights and 8,388,608 matrix elements. This limits sustained activity without enforcing a power or temperature limit. Using `--ids` also runs every prompt position on the selected backend and takes more work. Compare traces with matching input modes so they cover the same blocks.
 - **Persistent state.** Rust reconstructs prefix KV once on CPU from the replay and writes it to the device. Each block appends one row to its own ring and reads in chronological order after wraparound. Blocks 2, 8, 14 and 20 own separate [device buffers](../../src/deepseek/incremental/resident.rs) for packed KV, index keys and the current selection. Index refreshes update IDs in place. Unfinished pairs stay on the host. A one-prediction replay skips cache construction.
-- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs lookups, normalization, rotary transforms, compression, nonlinearities, residual mixing, expert accumulation and greedy selection. The device receives up to 1,024 rows per projection dispatch. Synchronous readbacks still occur between dependent operations.
+- **Computation.** WGSL runs the projections including Engram, mixing, routing, packed experts and both vocabulary passes. It computes attention, ranks experts and scores index keys when selection is necessary. Rust performs embedding lookups, normalization, rotary transforms, compression, residual mixing and greedy selection. Expert activations and the ordered sum stay on the GPU. The device receives up to 1,024 rows per projection dispatch. Attention and residual mixing still require intermediate readbacks.
+
+#### Expert execution
+
+The [wgpu expert path](../../src/deepseek/device/experts.rs) uploads the normalized, quantized input once per block. It processes the six routed experts in ascending ID order and the shared expert last. Each expert uses the same scratch buffers. The host maps only the final 5,120-element result.
+
+1. The gate and up projections write BF16-rounded results directly into device buffers. In paced mode each batch processes 768 rows of each matrix.
+2. The [activation shader](../../src/deepseek/block.wgsl) applies clamped SwiGLU and the route weight, rounds to BF16 and quantizes each 32-element group to FP8. A 256 KiB table generated once per decoder stores the CPU’s FP32 SiLU result for each finite BF16 gate input. This keeps the exponential and division consistent across adapters.
+3. The down projection reads that activation and adds its BF16-rounded output to a running FP32 sum. The shared expert rounds the final sum to BF16. Queue ordering keeps each addition separate.
+
+The report counts compute submissions, explicit host waits and mapped readbacks separately. Pacing waits for every submission, including batches with no mapped output. With pacing disabled, the host only requests completion for mapped results. Driver throttling and weight preparation can still block the host.
 
 #### Projection batches and weight reuse
 
-[Projection batches](../../src/deepseek/device/chunks.rs) share one activation upload and one uniform buffer across chunks of the same input group. Each dispatch copies its output to a distinct range of the staging buffer. The host submits the batch once and maps that buffer once. A short final chunk uses the same input as the full chunks. Paced batches contain up to four dispatches. `--dispatch-pause-ms 0` removes the sleep and allows up to eight dispatches and 32 MiB of matrix data per batch.
+Outside the expert path, [projection batches](../../src/deepseek/device/chunks.rs) share one activation upload and one uniform buffer across chunks of the same input group. Each dispatch copies its output to a distinct range of the staging buffer. The host submits the batch once and maps that buffer once. A short final chunk uses the same input as the full chunks. Paced batches contain up to four dispatches. `--dispatch-pause-ms 0` removes the sleep and allows up to eight dispatches and 32 MiB of matrix data per batch.
 
 The [weight cache](../../src/deepseek/device/cache.rs) lives for one generation. It samples the adapter budget at startup, subtracts the runtime reserve and uses at most a quarter of the remaining headroom. `--weight-cache-mib` can reduce this allowance. A zero cap or unavailable memory telemetry selects streaming. This is a limit on retained weight and scale bytes. Temporary uploads, KV, runtime allocations and driver overhead use additional memory.
 
@@ -106,14 +116,14 @@ The implementation follows the official [model](https://huggingface.co/deepseek-
 | Component | Work performed |
 | --- | --- |
 | [WGSL kernels](../../src/deepseek/block.wgsl) | Packed FP8 and MXFP4 projections with power-of-two scales, BF16 and FP32 projections, 64-head attention with a 128-token rolling window and a learned sink |
-| Routing | Rust computes unbiased square-root softplus scores once. WGSL ranks all 384 with the learned bias. Rust divides each of the six winning scores by their sum before multiplying by 1.5, with separate FP32 rounding. It accumulates the six outputs in ascending expert ID order in FP32, adds the shared expert last and rounds to BF16 |
-| [Rust host](../../src/deepseek/math.rs) | RMS normalization, rotary positions, activation rounding, clamped SwiGLU and four-stream mixing with 20 Sinkhorn iterations. Each sublayer passes its input mixing coefficients to the next |
+| Routing | Rust computes unbiased square-root softplus scores once. WGSL ranks all 384 with the learned bias. Rust divides each of the six winning scores by their sum before multiplying by 1.5, with separate FP32 rounding. The incremental wgpu decoder accumulates expert outputs on the GPU. The block replay and CPU decoder use Rust for the same ordered sum |
+| [Rust host](../../src/deepseek/math.rs) | RMS normalization, rotary positions, activation rounding, clamped SwiGLU in the block replay and four-stream mixing with 20 Sinkhorn iterations. Each sublayer passes its input mixing coefficients to the next |
 | [Engram](../../src/deepseek/engram.rs) | Hash two-, three- and four-token sequences in blocks 1 and 14. Read 96 rows from each 101 GB table for this replay. Compute four keys and one value in five GPU projections and gate each residual stream |
 | [Compressed attention](../../src/deepseek/compression.rs) | Blocks 2, 8 and 14 pool pairs with learned channel gates. Block 20 projects one latent per token. Rotate the normalized latent at its first token using YaRN. Pack 512 values into 256 bytes of E2M1 and 32 bytes of E4M3 scales |
 | Index selection | Score each available key with 32 query heads using FP4-rounded values. Keep at most 512 entries, sorted by position. The shader reads selected packed rows and the local window in 64-row tiles using one softmax maximum across all tiles |
 | Expert cache in `deepseek-block` | Size the cache from the adapter memory budget after loading one block. When telemetry is unavailable, allow six experts. Load on demand and evict the least recently used expert first |
 
-Both GPU paths read intermediate results back to the host between GPU passes. In `deepseek-block` the elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
+Both GPU paths read intermediate results back to the host for residual mixing. In `deepseek-block` the elapsed time covers each block’s token loop, including expert uploads. It excludes initial shader and block setup.
 
 ### Two Engram tables
 
@@ -170,14 +180,16 @@ One paced wgpu/Vulkan run resumed the four-token replay. The RX 9070 XT used a 2
 | Ordered expert IDs and routing weights | 240 IDs and 240 weights | 0 |
 | Mixing coefficients passed to the next block | 160 | 0 |
 
-| Work across both predictions | Without batching or reuse | Paced wgpu run | Reduction |
+| Work across both predictions | Host expert activation and sum | Device expert activation and sum | Change |
 | --- | ---: | ---: | ---: |
-| Compute dispatches | 5,512 | 5,512 | 0% |
-| Mapped readbacks | 5,512 | 3,112 | 43.54% |
-| Readback bytes | 29,594,560 | 25,152,448 | 15.01% |
-| Weight and scale bytes uploaded | 14,312,681,472 | 14,047,916,032 | 1.85% |
+| Compute dispatches | 5,512 | 5,792 | +5.08% |
+| Queue submissions | 3,112 | 2,832 | −9.00% |
+| Explicit host waits with pacing | 3,112 | 2,832 | −9.00% |
+| Mapped readbacks | 3,112 | 1,472 | −52.70% |
+| Readback bytes | 25,152,448 | 15,076,288 | −40.06% |
+| Weight and scale bytes uploaded | 14,047,916,032 | 14,047,916,032 | 0% |
 
-The unbatched trace recorded 5,512 dispatches with one readback each. Its byte counts are calculated from the matrix shapes, scale layouts and five-word BF16 projection results. The paced run reports actual application payloads. Its largest batch contained four dispatches and no projection batch exceeded 8,388,608 matrix elements.
+Both traces used the same replay, cache cap and pacing. Both used GPU matrix projections. The host activation path mapped one result per submission. The device path adds one activation dispatch per expert and combines the accumulation with each down projection. Per block, the seven experts now need one readback in place of 42. Across 40 blocks this saves 1,640 readbacks. The largest batch contained four dispatches and no projection batch exceeded 8,388,608 matrix elements. The unpaced schedule has only been checked offline.
 
 Only the vocabulary head repeated. Its second pass reused 26 chunks totaling 252.5 MiB, or 20% of that projection. The fixture gives no measurement of repeated expert reuse. More than 13 GiB of weights still crossed the host/device boundary in this run.
 

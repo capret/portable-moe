@@ -122,19 +122,13 @@ fn route(logits: &[f32], bias: &[f32]) -> Result<([usize; 6], [f32; 6])> {
     Ok((selected, math::routing_weights(selected.map(|i| scores[i]))))
 }
 
-fn expert(
-    compute: Compute<'_>,
-    w: &Weights<'_>,
-    id: Option<usize>,
-    x: &[f32],
-    weight: f32,
-) -> Result<Vec<f32>> {
+fn cpu_expert(w: &Weights<'_>, id: Option<usize>, x: &[f32], weight: f32) -> Result<Vec<f32>> {
     let name = id.map_or_else(
         || "ffn.shared_experts".to_owned(),
         |id| format!("ffn.experts.{id}"),
     );
     let project = |part: &str, x: &[f32], rows| {
-        compute.packed(w, &format!("{name}.{part}"), x, rows, 1, id.is_some())
+        Compute::CPU.packed(w, &format!("{name}.{part}"), x, rows, 1, id.is_some())
     };
     let mut gate = project("w1", x, 2304)?;
     let up = project("w3", x, 2304)?;
@@ -151,29 +145,34 @@ fn feed_forward(
     ids: [usize; 6],
     weights: [f32; 6],
 ) -> Result<Vec<f32>> {
+    let mut device = compute.0.map(|dev| dev.experts(x)).transpose()?;
     let mut sum = vec![0.; WIDTH];
     let mut order = std::array::from_fn::<_, 6, _>(|i| (ids[i], weights[i]));
     order.sort_by_key(|&(id, _)| id);
     for (id, weight) in order {
-        let values = if source.sliced {
+        let bytes;
+        let slice;
+        let expert = if source.sliced {
             let path = root.join(format!("expert-{}-{id}.safetensors", w.layer));
-            let bytes = weights::open(&path)
+            bytes = weights::open(&path)
                 .with_context(|| format!("missing routed expert {id} in block {}", w.layer))?;
-            expert(
-                compute,
-                &Weights::read(&bytes, true, w.layer)?,
-                Some(id),
-                x,
-                weight,
-            )?
+            slice = Weights::read(&bytes, true, w.layer)?;
+            &slice
         } else {
-            expert(compute, w, Some(id), x, weight)?
+            w
         };
-        for (acc, v) in sum.iter_mut().zip(values) {
-            *acc += v;
+        if let Some(gpu) = &mut device {
+            gpu.routed(expert, id, weight)?;
+        } else {
+            for (acc, v) in sum.iter_mut().zip(cpu_expert(expert, Some(id), x, weight)?) {
+                *acc += v;
+            }
         }
     }
-    for (acc, v) in sum.iter_mut().zip(expert(compute, w, None, x, 1.)?) {
+    if let Some(gpu) = device {
+        return gpu.finish(w);
+    }
+    for (acc, v) in sum.iter_mut().zip(cpu_expert(w, None, x, 1.)?) {
         *acc = bf(*acc + v);
     }
     Ok(sum)

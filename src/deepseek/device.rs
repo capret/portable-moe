@@ -2,15 +2,16 @@
 //! are resident. The host drives the dependency chain for this block check.
 mod cache;
 mod chunks;
+mod experts;
 use crate::gpu::{
     Gpu,
     buffer::{binding, try_storage},
 };
 use anyhow::{Result, ensure};
 pub(super) use cache::{Cache as WeightCache, Key, WeightStats};
-pub(super) use chunks::Chunk;
+pub(super) use chunks::Packed;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     time::Duration,
 };
 use wgpu::*;
@@ -30,6 +31,8 @@ struct Dispatch<'a> {
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub struct Work {
     pub dispatches: u64,
+    pub submissions: u64,
+    pub host_waits: u64,
     pub readbacks: u64,
     pub readback_bytes: u64,
     pub peak_batch_dispatches: usize,
@@ -47,6 +50,8 @@ pub struct Device {
     window: ComputePipeline,
     index: ComputePipeline,
     router: ComputePipeline,
+    activate: ComputePipeline,
+    experts: OnceCell<experts::Scratch>,
     input: Buffer,
     output: Buffer,
     params: Buffer,
@@ -115,6 +120,8 @@ impl Device {
             window: pipeline("window"),
             index: pipeline("score_index"),
             router: pipeline("route"),
+            activate: pipeline("expert_activation"),
+            experts: OnceCell::new(),
             input: try_storage(dev, "block input", MAX_VALUES * 4)?,
             output: try_storage(dev, "block output", MAX_VALUES * 4)?,
             params: buffer(
@@ -237,39 +244,68 @@ impl Device {
                 &self.output,
                 &self.params,
             ];
-            let group = dev.create_bind_group(&BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[0, 1, 2, 3, 4].map(|binding| BindGroupEntry {
-                    binding,
-                    resource: bindings[binding as usize].as_entire_binding(),
-                }),
-            });
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(job.groups as u32, 1, 1);
-            }
+            self.encode(&mut enc, pipeline, bindings, job.groups);
             let size = (job.count * 4) as u64;
             enc.copy_buffer_to_buffer(&self.output, 0, &self.readback, bytes, size);
             bytes += size;
         }
-        queue.submit([enc.finish()]);
-        let slice = self.readback.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |r| {
-            let _ = tx.send(r);
+        self.submit(enc, jobs.len(), bytes)
+    }
+
+    fn encode(
+        &self,
+        enc: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        bindings: [&Buffer; 5],
+        groups: usize,
+    ) {
+        let dev = &self.gpu.raw_device;
+        let group = dev.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[0, 1, 2, 3, 4].map(|binding| BindGroupEntry {
+                binding,
+                resource: bindings[binding as usize].as_entire_binding(),
+            }),
         });
-        dev.poll(PollType::wait_indefinitely())?;
-        rx.recv()??;
-        let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
-        self.readback.unmap();
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(groups as u32, 1, 1);
+        }
+    }
+
+    // A zero-byte submission leaves intermediates on the device. Queue
+    // ordering handles dependencies. Pacing still drains every batch
+    // before sleeping, even if there is no mapped output.
+    fn submit(&self, enc: CommandEncoder, dispatches: usize, bytes: u64) -> Result<Vec<f32>> {
+        self.gpu.queue.submit([enc.finish()]);
+        let dev = &self.gpu.raw_device;
+        let values = if bytes != 0 {
+            let slice = self.readback.slice(..bytes);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            dev.poll(PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+            self.readback.unmap();
+            values
+        } else {
+            if self.dispatch_pause_ms != 0 {
+                dev.poll(PollType::wait_indefinitely())?;
+            }
+            Vec::new()
+        };
         let mut work = self.work.get();
-        work.dispatches += jobs.len() as u64;
-        work.readbacks += 1;
+        work.dispatches += dispatches as u64;
+        work.submissions += 1;
+        work.host_waits += u64::from(bytes != 0 || self.dispatch_pause_ms != 0);
+        work.readbacks += u64::from(bytes != 0);
         work.readback_bytes += bytes;
-        work.peak_batch_dispatches = work.peak_batch_dispatches.max(jobs.len());
+        work.peak_batch_dispatches = work.peak_batch_dispatches.max(dispatches);
         self.work.set(work);
         ensure!(
             values.iter().all(|v| v.is_finite()),
@@ -279,7 +315,7 @@ impl Device {
         // is unmapped. This spaces out submissions without busy-waiting.
         if self.dispatch_pause_ms != 0 {
             std::thread::sleep(Duration::from_millis(
-                u64::from(self.dispatch_pause_ms) * jobs.len() as u64,
+                u64::from(self.dispatch_pause_ms) * dispatches as u64,
             ));
         }
         Ok(values)
