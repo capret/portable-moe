@@ -54,7 +54,7 @@ cargo run --release --locked -- native --dir artifacts/qwen35-q2k --prompt "What
 
 The loader reads GGUF metadata and validates the 40-layer text backbone. It skips the extra multi-token prediction layer. Chat uses the non-thinking template. DFlash 2 weights in this project are specific to Qwen4. Image input and tool calls are unsupported.
 
-The GPU reads routed experts in their original Q2_K and Q3_K formats. The cache reserves the same slot size as Qwen4, so a smaller file does not guarantee full residency. The loader converts dense K-quant matrices to Q8_0 in memory and converts embedding rows on demand. This introduces rounding and can change token choices. It never rewrites the checkpoint.
+The GPU reads routed experts in their original Q2_K and Q3_K formats. [Per-layer expert sizes](caching.md#moving-expert-weights) come from the GGUF tensor strides. At 64 uniform slots per layer, both pinned models use 2,650 MiB of expert storage. The loader converts dense K-quant matrices to Q8_0 in memory and converts embedding rows on demand. This introduces rounding and can change token choices. It never rewrites the checkpoint.
 
 The ten full-attention layers attend to the complete causal history. Frequency-guided KV migration uses sparse index samples and is specific to Qwen4. For requests that can reach 2,052 tokens, [tiled attention](../../src/qwen/kernels/full_attention.wgsl) accumulates the softmax over 64 rows at a time. Long prompts cost more compute than short ones. The model metadata declares 262,144 positions. Available memory, binding limits and the selected KV precision determine the [active context](context.md).
 

@@ -59,6 +59,7 @@ impl std::str::FromStr for CachePolicy {
 /// including hits whose first use is near the end of the wave.
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(super) struct Cache {
+    pub stride: usize,
     entries: Vec<Option<usize>>,
     permanent: bool,
     used: Vec<u64>,
@@ -78,6 +79,7 @@ pub(super) struct Cache {
 impl Cache {
     pub fn new(capacity: usize) -> Self {
         Self {
+            stride: EXPERT_BYTES,
             clock: 0,
             policy: CachePolicy::default(),
             heat: [0; EXPERTS],

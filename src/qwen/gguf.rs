@@ -34,6 +34,7 @@ pub(super) struct Tensor {
 #[derive(Default)]
 pub(super) struct Checkpoint {
     pub model: Model,
+    pub widths: super::tiers::Widths,
     maps: Vec<Mmap>,
     files: Vec<File>,
     tensors: HashMap<String, Tensor>,
@@ -187,7 +188,7 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Borrowed rows of the three expert projections in one GGUF layer.
-/// The file stride may vary by layer, while the GPU slot stride is fixed.
+/// The three packed row lengths determine the GPU slot stride for this layer.
 pub(super) struct Experts<'a>([(&'a [u8], usize); 3]);
 impl<'a> Experts<'a> {
     pub fn load(weights: &'a Checkpoint, index: usize) -> Result<Self> {
@@ -213,6 +214,9 @@ impl<'a> Experts<'a> {
             (tensor("up", &[2048, 512, 256], Q2K)?, GATE_BYTES),
             (down, down.len() / EXPERTS),
         ]))
+    }
+    pub fn stride(&self) -> usize {
+        self.0.iter().map(|&(_, bytes)| bytes).sum()
     }
     pub fn parts(&self, id: usize) -> [&'a [u8]; 3] {
         self.0.map(|(data, len)| &data[id * len..(id + 1) * len])
@@ -324,7 +328,7 @@ impl Checkpoint {
         // A profile must fit the entire routed layout even when the host
         // cache is disabled and expert rows will be read only on demand.
         for layer in 0..super::LAYERS {
-            Experts::load(&model, layer)?;
+            model.widths.0[layer] = Experts::load(&model, layer)?.stride();
         }
         if !model.model.profile().per_layer_embeddings {
             ensure!(model.maps.len() == 1, "expected a single qwen35moe GGUF");

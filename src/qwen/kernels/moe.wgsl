@@ -1,7 +1,15 @@
 // The resident slot holds Q2_K gate and up followed by packed down weights.
 // All offsets in weights are in u32 words. One workgroup covers one row.
 const GATE_WORDS = 86016u;
-const SLOT_WORDS = 319488u;
+// One down format per layer. 4096 blocks and four bytes per word.
+fn slot_words()->u32 {
+    if(MIXED_DOWN){return op.z;}
+    return 319488u;
+}
+fn down_bytes()->u32 {
+    if(MIXED_DOWN){return (op.z-2u*GATE_WORDS)/1024u;}
+    return 144u;
+}
 
 // The output head is idle during routing. Keep its first vocabulary row
 // separate from the indirect prompt planner's live feedback above it.
@@ -33,7 +41,7 @@ fn gate_up_partial(id:vec3u,lane:u32)->vec2f{
     let assignment=u32(x[task]);
     let token=assignment/8u*STRIDE;
     let slot=u32(x[task+1u]);
-    let row=slot*SLOT_WORDS+id.x*168u;
+    let row=slot*slot_words()+id.x*168u;
     var gate=0.0;
     var up=0.0;
     for(var k=0u;k<8u;k++){
@@ -62,19 +70,13 @@ fn expert_gate_up(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_inde
     if(lane==0u){store_gate_up(id,vec2f(g,u));}
 }
 
-// All kernels address logical 256-value blocks at the Q4_K slot stride.
-// Only the mixed model needs the per-slot format lookup.
-fn unpack_down(block:u32,c:u32)->vec4f{
+// Use byte offsets because every second Q3_K block is unaligned.
+fn unpack_down(at:u32,c:u32)->vec4f{
     if(MIXED_DOWN){
-        let slot=block/SLOT_WORDS*SLOT_WORDS;
-        let base=slot+2u*GATE_WORDS;
-        let index=(block-base)/36u;
-        if(weights[slot+SLOT_WORDS-1u]==84u){
-            return unpack_q2(base+index*21u,c);
-        }
-        return unpack_q3(4u*base+index*110u,c);
+        if(down_bytes()==84u){return unpack_q2(at/4u,c);}
+        return unpack_q3(at,c);
     }
-    return unpack_k45(block,c,false);
+    return unpack_k45(at/4u,c,false);
 }
 
 fn dot_down(block:u32,c:u32,input:vec4f)->f32{
@@ -87,11 +89,11 @@ fn down_partial(id:vec3u,lane:u32)->f32{
     let token=assignment/8u*STRIDE;
     let chosen=assignment%8u;
     let slot=u32(x[task+1u]);
-    let row=slot*SLOT_WORDS+GATE_WORDS*2u+id.x*72u;
+    let row=(slot*slot_words()+GATE_WORDS*2u)*4u+id.x*2u*down_bytes();
     var sum=0.0;
     for(var k=0u;k<2u;k++){
         let i=token+HIDDEN+chosen*512u+256u*k+lane*4u;
-        sum+=dot_down(row+k*36u,lane*4u,vec4f(x[i],x[i+1u],x[i+2u],x[i+3u]));
+        sum+=dot_down(row+k*down_bytes(),lane*4u,vec4f(x[i],x[i+1u],x[i+2u],x[i+3u]));
     }
     return sum;
 }

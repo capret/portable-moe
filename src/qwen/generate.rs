@@ -1,4 +1,4 @@
-use super::{AutoDraftStats, BATCH, DraftMode, EXPERT_BYTES, Engine, speculation::Controller};
+use super::{AutoDraftStats, BATCH, DraftMode, Engine, speculation::Controller};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::time::Instant;
@@ -232,7 +232,11 @@ impl Engine {
         r.cpu_experts = self.profiler.stats.cpu_experts;
         r.cpu_expert_ms = self.profiler.stats.cpu_expert_ms;
         r.cpu_result_bytes = self.profiler.stats.cpu_result_bytes;
-        r.uploaded_bytes = (r.misses - r.cpu_experts) * EXPERT_BYTES as u64;
+        r.uploaded_bytes = self
+            .layers
+            .iter()
+            .map(|l| (l.cache.misses - l.cache.cpu_experts) * l.cache.stride as u64)
+            .sum();
     }
 
     #[cfg(test)]
@@ -441,7 +445,7 @@ impl Engine {
             report.prepare_ms = commands.prepare_ms;
             report.decode_route_readbacks = self.profiler.stats.route_readbacks;
             report.decode_misses =
-                report.decode_uploaded_bytes / EXPERT_BYTES as u64 + report.cpu_experts;
+                self.profiler.stats.host_fills + self.profiler.stats.gpu_fills + report.cpu_experts;
             report.decode_hits = self.profiler.stats.tokens * (super::LAYERS * super::TOP) as u64
                 - report.decode_misses;
             if !progress(&report, self) {

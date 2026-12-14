@@ -6,7 +6,7 @@ The default CPU scheduler reads the router's choices before it uploads missing e
 
 ## Storage
 
-The [loader](../../src/qwen/routing.rs) packs a partially resident layer's 256 experts into a 312 MiB host-visible bank. A fully resident layer can use its GPU copy directly. [Tiered placement](caching.md#adaptive-vram-and-bounded-host-caching) fits as many GPU-routed layers as possible within the host cap. Layers outside that prefix use host scheduling.
+The [loader](../../src/qwen/routing.rs) packs a partially resident layer's 256 experts into a [252–312 MiB host-visible bank](caching.md#moving-expert-weights). A fully resident layer can use its GPU copy directly. [Tiered placement](caching.md#adaptive-vram-and-bounded-host-caching) fits as many GPU-routed layers as possible within the host cap. Layers outside that prefix use host scheduling.
 
 On a discrete GPU, automatic sizing can defer host bank allocation when the memory budget covers all experts, future KV growth and the reserve. The normal allocation probe still touches the pools and rechecks the budget. If fewer experts fit, the loader builds the missing host banks for the final plan.
 

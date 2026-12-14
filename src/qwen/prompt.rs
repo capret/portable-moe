@@ -1,7 +1,9 @@
 //! GPU scheduling of prompt chunks and verification windows that may exceed
 //! a layer's slot budget. The host checks assignments at the next readback.
+#[cfg(test)]
+use super::EXPERT_BYTES;
 use super::{
-    EXPERT_BYTES, EXPERTS, LAYERS, MAX_PREFILL, TOP,
+    EXPERTS, LAYERS, MAX_PREFILL, TOP,
     cache::{Cache, PROMPT_MAP_LEN},
     device::{Builder, DeviceGraph, Dispatch, VOCAB},
     gguf::Checkpoint,
@@ -324,7 +326,7 @@ pub fn commit(cache: &mut Cache, feedback: &[f32], profiler: &mut Profiler) -> R
     let ids = check_slots(cache, feedback, None)?;
     let fills = cache.misses - before;
     profiler.stats.gpu_fills += fills;
-    profiler.stats.uploaded_bytes += fills * EXPERT_BYTES as u64;
+    profiler.stats.uploaded_bytes += fills * cache.stride as u64;
     Ok(ids)
 }
 
@@ -390,20 +392,24 @@ pub fn finish(
     if rows >= super::prefill::MIN_ROWS && (layers.len() > 1 || mixed) {
         // Feedback for each layer is independent. Preserve all slot checks,
         // then combine the fill counts after workers finish.
-        let (fills, interleaved) = layers
+        let (fills, interleaved, bytes) = layers
             .par_iter_mut()
             .zip(feedback.par_chunks_exact(rows * TOP))
-            .map(|(layer, row)| -> Result<(u64, u64)> {
+            .map(|(layer, row)| -> Result<(u64, u64, u64)> {
                 let before = layer.cache.misses;
                 let mut interleaved = 0;
                 layer.latest =
                     check_slots(&mut layer.cache, row, mixed.then_some(&mut interleaved))?;
-                Ok((layer.cache.misses - before, interleaved))
+                let fills = layer.cache.misses - before;
+                Ok((fills, interleaved, fills * layer.cache.stride as u64))
             })
-            .try_reduce(|| (0, 0), |(a, b), (c, d)| Ok((a + c, b + d)))?;
+            .try_reduce(
+                || (0, 0, 0),
+                |(a, b, e), (c, d, f)| Ok((a + c, b + d, e + f)),
+            )?;
         profiler.stats.interleaved_fills += interleaved;
         profiler.stats.gpu_fills += fills;
-        profiler.stats.uploaded_bytes += fills * EXPERT_BYTES as u64;
+        profiler.stats.uploaded_bytes += bytes;
     } else {
         for (layer, row) in layers.iter_mut().zip(feedback.chunks_exact(rows * TOP)) {
             layer.latest = commit(&mut layer.cache, row, profiler)?;

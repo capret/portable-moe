@@ -1,6 +1,6 @@
 # portable-moe
 
-**How far can wgpu go for local LLM inference?** portable-moe is a Rust inference engine for Qwen mixture-of-experts models. It explores that question on AMD and NVIDIA GPUs. It runs the full model on a single Vulkan device, reads quantized GGUF weights directly and includes a local chat and monitoring console.
+**How far can wgpu go for local LLM inference?** portable-moe is a Rust inference engine for quantized Qwen models, both mixture-of-experts and dense. It explores that question on AMD and NVIDIA GPUs. It runs the full model on a single Vulkan device, reads quantized GGUF weights directly and includes a local chat and monitoring console.
 
 [Models](#supported-models) · [Quick start](#quick-start) · [Console](docs/guides/console.md) · [GPU kernels](docs/guides/kernels.md) · [Benchmarks](docs/benchmarks/README.md) · [Documentation](docs/README.md)
 
@@ -8,7 +8,7 @@
 
 A mixture-of-experts model makes a useful test of GPU portability. At each of Qwen4’s 40 layers, a token uses only eight of 256 routed experts. The hard part is getting the right weights to the GPU in time. On a 16 GB card, even the quantized checkpoint is larger than VRAM.
 
-Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL shaders](src/qwen/kernels/) read packed weights, route tokens and compute attention. The same implementation runs on both tested GPU families without requiring CUDA or ROCm. It selects kernels using the adapter’s features, subgroup sizes and memory limits.
+Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL shaders](src/qwen/kernels/) read packed weights, route tokens and compute attention. The MoE runtime runs on both tested GPU families without requiring CUDA or ROCm. It selects kernels using the adapter’s features, subgroup sizes and memory limits.
 
 [Burn and CubeCL](docs/guides/development.md#single-expert-burn-test) provide a smaller experiment you can run independently. Burn manages tensors and activations. A custom CubeCL kernel computes quantized projections. The full engine uses wgpu directly for control over buffer placement and dispatch order.
 
@@ -16,15 +16,17 @@ Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL s
 
 | Text model | GGUF checkpoint | Attention | Draft support |
 | --- | --- | --- | --- |
+| Qwen3.8-27B | [Q3_K_S, single file](docs/guides/native.md#qwen38-27b) | Full causal, dense FFN | Greedy CLI only |
 | Qwen4-35B-A3B | [Q2_K, three shards](docs/guides/native.md#native-qwen4-generation) | Sparse index for long inputs | DFlash 2 or prompt lookup |
 | Qwen3.6-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
 | Qwen3.5-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
 
-Pass a checkpoint file or directory to `native --dir` or `console --native --dir`. Both use the same Rust scheduler, wgpu kernels and expert cache. The CLI defaults to Qwen4. The [model guide](docs/guides/native.md#qwen35-and-qwen36) lists exact files, precision choices and validation coverage.
+Pass a checkpoint file or directory to `native --dir`. The CLI selects the executor from GGUF metadata and defaults to Qwen4. The three MoE models also support `console --native --dir`. See [native model coverage](docs/guides/models.md) for the complete Basalt list and the [checkpoint guide](docs/guides/native.md) for file revisions and validation.
 
 ## What works well
 
-- **Models larger than VRAM.** The [expert cache](docs/guides/caching.md) keeps frequently used weights on the GPU and fetches missing experts from RAM or mapped GGUF files. With enough VRAM, all 10,240 routed experts can stay on the device.
+- **Models larger than VRAM.** The [MoE expert cache](docs/guides/caching.md) keeps frequently used weights on the GPU and fetches missing experts from RAM or mapped GGUF files. With enough VRAM, all 10,240 routed experts can stay on the device.
+- **Automatic memory sizing.** Each MoE layer gets slots sized to its actual packed weights. The default planner checks GPU memory and per-buffer limits. The dense CLI reserves KV memory for the formatted prompt and requested output.
 - **Different workloads on one engine.** [Cooperative matrices](docs/guides/kernels.md#cooperative-matrices-for-routed-experts) process groups of prompt tokens together. During generation, [packed kernels](docs/guides/kernels.md#packed-expert-projections) reuse compressed weights. Optional [DFlash 2](docs/guides/native.md#optional-dflash-2-decoding) lets Qwen4 verify several proposed tokens at once.
 - **Visible performance costs.** The [React console](docs/guides/console.md) shows prompt and decode rates, expert routing, memory usage and the request queue. [Continuous batching](docs/guides/continuous.md) lets up to eight chats share the model and a paged KV cache.
 
@@ -43,7 +45,7 @@ These measurements use Qwen4-35B-A3B. The rows show how much speculation depends
 - **Performance varies by workload.** On the RTX 5090 chat request, greedy portable-moe reached 147.0 tokens/s, compared with 136.3 for llama.cpp Vulkan, 184.6 for llama.cpp CUDA and 390.7 for Basalt. On the 50K lookup, portable-moe took 10.89 seconds to produce the first token and Basalt took 2.34 seconds. Basalt uses a different model pack and drafter. [Comparison details](docs/benchmarks/rtx-5090.md)
 - **Memory placement matters.** Fetching experts from host memory can dominate generation. Larger contexts and more simultaneous chats also leave less VRAM for expert weights. [Sizing guide](docs/guides/serving.md)
 - **Portability has a tested boundary.** The backend uses native Vulkan on Windows and Linux. Browser WebGPU, Metal and DirectX are unverified. The fastest paths require optional driver features. [Check your adapter](docs/guides/kernels.md#verify-cooperative-matrix-support)
-- **Narrow model support.** The engine targets specific 35B-A3B Q2_K checkpoints, one GPU and greedy text generation with thinking disabled. It does not support sampling, images, tool calls or multi-GPU inference. Long-context accuracy depends on the task and KV precision.
+- **Narrow model support.** The engine targets specific GGUF checkpoints, one GPU and greedy text generation with thinking disabled. It does not support sampling, images, tool calls or multi-GPU inference. Long-context accuracy depends on the task and KV precision.
 
 ## Quick start
 
@@ -68,6 +70,8 @@ cargo run --release --locked -- native --prompt "What is 17 + 25? Answer with ju
 ```
 
 The first run uses the default kernels. See [accelerated Vulkan inference](docs/guides/native.md#accelerated-vulkan-inference) for the optional matrix and subgroup paths.
+
+For [dense Qwen3.8-27B](docs/guides/native.md#qwen38-27b), use `native --dir artifacts/qwen38-27b` with the Q3_K_S file. Its main weights must fit in GPU memory.
 
 For Qwen3.5 or Qwen3.6, [download one matching GGUF](docs/guides/native.md#qwen35-and-qwen36) and select it at launch.
 

@@ -16,6 +16,8 @@ cargo run --release --locked -- console --native --port 8744 --slots adaptive --
 
 ### Choose a checkpoint
 
+The console loads the three supported MoE models. [Dense Qwen3.8-27B](native.md#qwen38-27b) runs through the native CLI.
+
 At startup the console checks `artifacts/qwen4-q2k`, `artifacts/qwen36-q2k` and `artifacts/qwen35-q2k` in that order. It loads the first recognized checkpoint. Add `--start-unloaded` to choose before loading. Restart after adding a new model on disk.
 
 Open the model menu, select **Unload model** if necessary, then **Load model**. Choose a name under **Model · Q2_K**. The size shown is the file size on disk. Only one model occupies GPU memory at a time. Unloading clears its KV state and expert cache.
@@ -24,7 +26,7 @@ To pin one checkpoint, add `--dir artifacts/qwen36-q2k` or pass a supported GGUF
 
 For automation, `GET /api/state` returns `native.checkpoints` and `native.checkpoint`. Once unloaded, send `{"load":true,"checkpoint":"Qwen3.6-35B-A3B"}` to `POST /api/model`. The server accepts only a name from its startup catalog.
 
-Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads the engine. The example lets the engine [size the expert cache](caching.md#adaptive-vram-and-bounded-host-caching) and [choose concurrency](continuous.md#choosing-concurrency). Omit those two options for a fixed 64 slots per layer and one running request.
+Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads the engine. The example lets the engine [size the expert cache](caching.md#adaptive-vram-and-bounded-host-caching) and [choose concurrency](continuous.md#choosing-concurrency). Adaptive sizing is the default. Use `--slots 64 --max-running 1` for a fixed cache and one running request.
 
 ## Inspect a request
 

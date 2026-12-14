@@ -10,8 +10,8 @@ const DECODE_MISSES=JOBS+256u*3u;
 fn fill_section(job:u32, index:u32, first:u32, end:u32, step:u32) {
     let expert=x[DECODE_MISSES+job];
     if(expert<0.0){return;}
-    let src=u32(expert)*SLOT_WORDS;
-    let dst=u32(x[JOBS+job*3u+1u])*SLOT_WORDS;
+    let src=u32(expert)*slot_words();
+    let dst=u32(x[JOBS+job*3u+1u])*slot_words();
     for(var i=first+index;i<end;i+=step){expert_slots[dst+i]=weights[src+i];}
 }
 
@@ -46,7 +46,7 @@ fn overlap_gate_up(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_ind
     let group=id.x/5u;
     let kind=id.x%5u;
     if(kind==0u) {
-        fill_section(id.y,group*64u+lane,2u*GATE_WORDS,SLOT_WORDS,128u*64u);
+        fill_section(id.y,group*64u+lane,2u*GATE_WORDS,slot_words(),128u*64u);
         return;
     }
     decode_pair(vec3u(group*4u+kind-1u,id.y,0u),lane,true);
@@ -54,7 +54,7 @@ fn overlap_gate_up(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_ind
 
 fn decode_pair(id:vec3u,lane:u32,mixed:bool) {
     let job=JOBS+3u*id.y;
-    let row=u32(x[job+1u])*SLOT_WORDS+id.x*168u;
+    let row=u32(x[job+1u])*slot_words()+id.x*168u;
     let c=lane*4u;
     let src=u32(x[job])/8u*STRIDE+MIX+c;
     var pair=vec2f(0.);

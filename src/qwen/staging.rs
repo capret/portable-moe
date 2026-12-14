@@ -1,15 +1,13 @@
 //! Exact GGUF transfers into the expert pool. A routing wave only contains
 //! disjoint destinations, so copying can be reordered after slot selection.
-use super::{cache::EXPERT_BYTES, gguf::Experts};
+#[cfg(test)]
+use super::cache::EXPERT_BYTES;
+use super::gguf::Experts;
 use rayon::prelude::*;
 use wgpu::{Buffer, BufferSize, CommandEncoder, WriteOnly, util::StagingBelt};
 
 pub(super) const CHUNK: usize = 8;
 type Parts<'a> = [&'a [u8]; 3];
-
-pub(super) fn down_tag(down: &[u8]) -> [u8; 4] {
-    ((down.len() / 4096) as u32).to_le_bytes()
-}
 
 pub(super) fn pack(mut dst: WriteOnly<'_, [u8]>, parts: Parts<'_>) {
     for src in parts {
@@ -17,14 +15,7 @@ pub(super) fn pack(mut dst: WriteOnly<'_, [u8]>, parts: Parts<'_>) {
         head.copy_from_slice(src);
         dst = rest;
     }
-    // Qwen3.5/3.6 alternate Q2_K and Q3_K down projections. The slot
-    // stride stays fixed for all transfer kernels. Store the block byte
-    // count in the last unused word, leaving the packed weights untouched.
-    if !dst.is_empty() {
-        let tail_at = dst.len() - 4;
-        let (_, mut tail) = dst.split_at(tail_at);
-        tail.copy_from_slice(&down_tag(parts[2]));
-    }
+    debug_assert!(dst.is_empty());
 }
 
 // Limit the fan-out even when the machine has many CPU cores. The mapped
@@ -35,17 +26,18 @@ pub(super) fn fill_bank(
     first: usize,
     count: usize,
 ) {
-    debug_assert_eq!(dst.size().get(), (count * EXPERT_BYTES) as u64);
+    let stride = experts.stride();
+    debug_assert_eq!(dst.size().get(), (count * stride) as u64);
     let group = count.div_ceil(8).max(2);
     (0..count).into_par_iter().step_by(group).for_each(|start| {
         let end = (start + group).min(count);
         let mut view = dst
-            .slice((start * EXPERT_BYTES) as u64..(end * EXPERT_BYTES) as u64)
+            .slice((start * stride) as u64..(end * stride) as u64)
             .get_mapped_range_mut();
         for i in start..end {
-            let offset = (i - start) * EXPERT_BYTES;
+            let offset = (i - start) * stride;
             pack(
-                view.slice(offset..offset + EXPERT_BYTES),
+                view.slice(offset..offset + stride),
                 experts.parts(first + i),
             );
         }
@@ -77,17 +69,18 @@ pub(super) fn stage_wave(
     misses: &mut [(usize, usize)],
     experts: &Experts<'_>,
 ) -> u64 {
+    let stride = experts.stride();
     misses.sort_unstable_by_key(|&(_, slot)| slot);
     let mut jobs = Vec::with_capacity(misses.len());
     let mut calls = 0;
     for run in runs(misses) {
-        let start = (run[0].1 * EXPERT_BYTES) as u64;
-        let len = BufferSize::new((run.len() * EXPERT_BYTES) as u64).unwrap();
+        let start = (run[0].1 * stride) as u64;
+        let len = BufferSize::new((run.len() * stride) as u64).unwrap();
         let slice = belt.allocate(len, BufferSize::new(wgpu::MAP_ALIGNMENT).unwrap());
         encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), pool, start, len.get());
         calls += 1;
         for (i, &(id, _)) in run.iter().enumerate() {
-            let offset = slice.offset() + (i * EXPERT_BYTES) as u64;
+            let offset = slice.offset() + (i * stride) as u64;
             jobs.push((slice.buffer().clone(), offset, experts.parts(id)));
         }
     }
@@ -96,7 +89,7 @@ pub(super) fn stage_wave(
         .with_min_len(grain)
         .for_each(|(buf, offset, parts)| {
             let mut view = buf
-                .slice(offset..offset + EXPERT_BYTES as u64)
+                .slice(offset..offset + stride as u64)
                 .get_mapped_range_mut();
             pack(view.slice(..), parts);
         });

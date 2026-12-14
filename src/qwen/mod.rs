@@ -345,6 +345,7 @@ impl Engine {
         let start = Instant::now();
         // Fully resident layers use identity slots and need no host bank.
         let limits = engine.graph.device.limits();
+        let widths = engine.weights.widths;
         let bank_support = engine
             .graph
             .device
@@ -353,16 +354,17 @@ impl Engine {
             && limits
                 .max_buffer_size
                 .min(limits.max_storage_buffer_binding_size)
-                >= tiers::BANK;
+                >= (0..gpu_layers).map(|i| widths.bank(i)).max().unwrap_or(0);
         // With a bounded host tier we can stream on adapters without mapped banks.
         let requested = if expert_host_mib.is_some() && !bank_support {
             0
         } else {
             gpu_layers
         };
-        let placement = layout::Placement::new(cache_layout, requested, expert_host_mib);
+        let placement =
+            layout::Placement::new(cache_layout, requested, expert_host_mib).with_widths(widths);
         let planned = placement.capacities(slots.minimum())?;
-        let initial_routed = tiers::prefix(requested, &planned, expert_host_mib);
+        let initial_routed = widths.prefix(requested, &planned, expert_host_mib);
         // Leave room for all pages plus one layer during a grow-and-copy.
         let future = if pooled {
             context.attention_reserve_bytes
@@ -377,6 +379,7 @@ impl Engine {
                 gpu.memory_budget(),
                 reserve_mib,
                 future,
+                widths.total(),
             ) {
             Vec::new()
         } else {
@@ -386,10 +389,12 @@ impl Engine {
         // On integrated adapters, charge unallocated streaming storage against
         // the same heap as the device. The already bound banks are in the probe.
         let future = if !gpu.discrete() && expert_host_mib.is_some() {
-            let host = (u64::from(expert_host_mib.unwrap_or_default()) << 20)
-                .min(tiers::BANK * LAYERS as u64);
-            let bound =
-                banks.iter().filter(|b| **b != engine.graph.dummy).count() as u64 * tiers::BANK;
+            let host = (u64::from(expert_host_mib.unwrap_or_default()) << 20).min(widths.total());
+            let bound = banks
+                .iter()
+                .filter(|b| **b != engine.graph.dummy)
+                .map(|b| b.size())
+                .sum::<u64>();
             future + host.saturating_sub(bound)
         } else {
             future
@@ -402,7 +407,7 @@ impl Engine {
             } else {
                 0
             };
-            let experts = (slots.minimum() * LAYERS * EXPERT_BYTES) as u64;
+            let experts = widths.pool_bytes(&planned);
             engine.configure_draft_head(draft_head, experts + reserve + future)?;
         }
         let (mut cache_plan, pools) = budget::allocate(gpu, placement, slots, reserve_mib, future)?;
@@ -411,8 +416,9 @@ impl Engine {
         }
         let start = Instant::now();
         let actual = std::array::from_fn(|i| engine.layers[i].cache.capacity());
-        let gpu_layers = tiers::prefix(requested, &actual, expert_host_mib);
+        let gpu_layers = widths.prefix(requested, &actual, expert_host_mib);
         let mut banks = banks;
+        banks.truncate(gpu_layers);
         // Release redundant banks before reusing their allowance further down the stack.
         for (i, bank) in banks.iter_mut().enumerate() {
             if actual[i] == EXPERTS {
@@ -447,13 +453,13 @@ impl Engine {
         cache_plan.expert_host_mib = expert_host_mib;
         cache_plan.gpu_route_layers = gpu_layers;
         engine.tier_limit = expert_host_mib.map(|_| gpu_layers);
-        for (layer, n) in engine.layers.iter_mut().zip(tiers::split(
+        for (layer, n) in engine.layers.iter_mut().zip(widths.split(
             expert_host_mib,
             cache_plan.host_bank_bytes,
             gpu_layers,
         )) {
             layer.stream = tiers::StreamCache::new(n);
-            cache_plan.stream_cache_bytes += (n * EXPERT_BYTES) as u64;
+            cache_plan.stream_cache_bytes += (n * layer.cache.stride) as u64;
         }
         if slots == SlotCount::Adaptive {
             engine.adaptive = Some(adaptive::Controller::new(
@@ -461,6 +467,7 @@ impl Engine {
                 actual,
                 cache_layout,
                 future,
+                widths,
             )?);
         }
         let bank_ms = bank_ms + ms(start);
@@ -484,7 +491,7 @@ impl Engine {
     }
 
     /// Enable GPU routing for the first `count` layers. Each layer needs
-    /// a 312 MiB host-visible expert bank in addition to the VRAM cache.
+    /// a host-visible bank sized to that layer’s packed expert format in addition to the VRAM cache.
     pub fn set_gpu_layers(&mut self, count: usize) -> Result<()> {
         ensure!(count <= LAYERS, "expected 0 to {LAYERS} GPU routing layers");
         ensure!(

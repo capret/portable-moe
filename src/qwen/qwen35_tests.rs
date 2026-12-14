@@ -1,6 +1,6 @@
 //! Numerical checks and local checkpoint smoke tests for qwen35moe.
 use super::{
-    ContextPlan, EXPERT_BYTES, KvCache,
+    ContextPlan, KvCache,
     cache::GATE_BYTES,
     device::*,
     gguf::{
@@ -8,7 +8,6 @@ use super::{
         dense::{Q2, Q3, decode},
     },
     profile::Profiler,
-    staging,
 };
 use crate::{gpu::Gpu, models::Model};
 use anyhow::Result;
@@ -106,7 +105,6 @@ fn full_attention_keeps_early_and_tail_keys() -> Result<()> {
 fn mixed_down_matches_host() -> Result<()> {
     let g = graph(KvCache::F16);
     let mut profiler = Profiler::new(&g.device, &g.queue, false);
-    let pool = storage(&g.device, "mixed expert slots", 2 * EXPERT_BYTES);
     let mut b = Builder {
         graph: &g,
         checkpoint: &Checkpoint::default(),
@@ -114,10 +112,19 @@ fn mixed_down_matches_host() -> Result<()> {
         prefix: String::new(),
         ops: vec![],
     };
-    b.dispatch("expert_down", 2048, Some(&pool), [0; 4]);
     let input: Vec<f32> = (0..512).map(|i| (i as f32 * 0.23).sin()).collect();
     g.write(60000, &input);
-    for (slot, width) in [Q2, Q3].into_iter().enumerate() {
+    for width in [Q2, Q3] {
+        let slot = 1;
+        let stride = 2 * GATE_BYTES + 4096 * width;
+        let pool = storage(&g.device, "compact slots", 2 * stride);
+        b.ops.clear();
+        b.dispatch(
+            "expert_down",
+            2048,
+            Some(&pool),
+            [0, 0, (stride / 4) as u32, 0],
+        );
         let mut packed: Vec<u8> = (0..width * 4096).map(|i| (i * 71 + i / 29) as u8).collect();
         for block in packed.chunks_exact_mut(width) {
             let i = if width == Q2 { 80 } else { 108 };
@@ -126,13 +133,8 @@ fn mixed_down_matches_host() -> Result<()> {
                 block[82..].copy_from_slice(&f16::from_f32(0.002).to_le_bytes());
             }
         }
-        let offset = (slot * EXPERT_BYTES + 2 * GATE_BYTES) as u64;
+        let offset = (slot * stride + 2 * GATE_BYTES) as u64;
         g.queue.write_buffer(&pool, offset, &packed);
-        g.queue.write_buffer(
-            &pool,
-            ((slot + 1) * EXPERT_BYTES - 4) as u64,
-            &staging::down_tag(&packed),
-        );
         g.write(JOBS, &[0., slot as f32, 1.]);
         let mut encoder = g.encoder();
         b.ops[0].run(
@@ -166,6 +168,11 @@ fn mixed_down_matches_host() -> Result<()> {
 fn check_text_model(path: &str, expected: Model) -> Result<()> {
     let mut engine = super::Engine::load(std::path::Path::new(path), super::DEFAULT_SLOTS)?;
     assert_eq!(engine.model(), expected);
+    let widths = engine.weights.widths;
+    assert_eq!(widths.pool_bytes(&[64; 40]), 2650 << 20);
+    for layer in &engine.layers {
+        assert_eq!(layer.pool.size(), (layer.cache.stride * 64) as u64);
+    }
     assert!(
         engine
             .enable_dflash(std::path::Path::new(super::DRAFT_DIR))
@@ -198,6 +205,12 @@ fn check_text_model(path: &str, expected: Model) -> Result<()> {
         )
     );
     let report = engine.generate(&question, 8, 0, |_, _| true)?;
+    let expected_bytes: u64 = engine
+        .layers
+        .iter()
+        .map(|l| l.cache.stride as u64 * l.cache.misses)
+        .sum();
+    assert_eq!(report.uploaded_bytes, expected_bytes);
     assert_eq!(report.output.trim(), "42");
     assert!(report.eos);
     Ok(())

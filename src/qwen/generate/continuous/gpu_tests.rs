@@ -708,3 +708,58 @@ fn check_portable_kv(kv_cache: q::KvCache, kv_host_mib: u32) -> Result<()> {
     assert_eq!(y.tokens, baseline[1]);
     Ok(())
 }
+#[test]
+#[ignore = "requires the pinned Qwen3.6 checkpoint and Vulkan"]
+fn compact_expert_batch_accounting() -> Result<()> {
+    let mut e = Engine::load_continuous(
+        Path::new("artifacts/qwen36-q2k"),
+        q::LoadOptions {
+            context: q::ContextSize::Fixed(512),
+            slots: q::SlotCount::Fixed(64),
+            ..Default::default()
+        },
+    )?
+    .engine;
+    let primes = [(
+        "user",
+        "List the first eight prime numbers separated by commas.",
+    )];
+    let count = [("user", "Count from 1 to 20, separated by commas.")];
+    let turn = |messages| Admission {
+        expert_kernel: q::ExpertKernel::Standard,
+        draft_vocab: q::DraftVocab::Full,
+        verify_window: q::VerifyWindow::Full,
+        session_id: None,
+        ..request("unused", messages, 0, 12)
+    };
+    let a = e.admit(turn(&primes))?.unwrap();
+    while e.turn_report(a).unwrap().tokens.is_empty() {
+        e.tick()?;
+    }
+    let b = e.admit(turn(&count))?.unwrap();
+    while !e.turn_done(a) || !e.turn_done(b) {
+        e.tick()?;
+    }
+    let a = e.finish_turn(a, false).unwrap();
+    let b = e.finish_turn(b, false).unwrap();
+    assert!(a.output.starts_with("2, 3, 5") && b.output.starts_with("1, 2, 3"));
+    let widths = e.weights.widths.0;
+    let low = *widths.iter().min().unwrap() as u64;
+    let high = *widths.iter().max().unwrap() as u64;
+    assert!(low < high);
+    for r in [a, b] {
+        assert!(r.shared_steps > 0 && r.decode_misses > 0);
+        assert_eq!(
+            r.decode_hits + r.decode_misses,
+            r.decode_rows * (q::LAYERS * q::TOP) as u64
+        );
+        for (misses, bytes) in [
+            (r.misses, r.uploaded_bytes),
+            (r.decode_misses, r.decode_uploaded_bytes),
+        ] {
+            assert!((low * misses..=high * misses).contains(&bytes));
+            assert!((bytes - low * misses).is_multiple_of(high - low));
+        }
+    }
+    Ok(())
+}

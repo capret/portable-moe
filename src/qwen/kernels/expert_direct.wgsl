@@ -17,7 +17,7 @@
                 let up=vec4h(unpack_q2(block+GATE_WORDS,c));
                 for(var j=0u;j<4u;j++){matrix_up[dst+j]=up[j];}
             } else {
-                v=vec4h(unpack_down(slot+GATE_WORDS*2u+row*72u+k/256u*36u,c));
+                v=vec4h(unpack_down((slot+GATE_WORDS*2u)*4u+(row*2u+k/256u)*down_bytes(),c));
             }
             for(var j=0u;j<4u;j++){matrix_weights[dst+j]=v[j];}
         }

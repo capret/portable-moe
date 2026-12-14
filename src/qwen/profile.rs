@@ -19,6 +19,7 @@ pub struct Timings {
     pub uploaded_bytes: u64,
     pub upload_calls: u64,
     pub gpu_fills: u64,
+    pub host_fills: u64,
     pub interleaved_fills: u64,
     pub expert_matrix_rows: u64,
     pub expert_matrix_tiles: u64,

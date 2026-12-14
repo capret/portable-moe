@@ -1,9 +1,10 @@
 //! Rebudget at idle boundaries only. No queries or weight movement in the token loop.
-use super::{CacheLayout, CachePlan, DEFAULT_SLOTS, EXPERT_BYTES, EXPERTS, Engine, LAYERS};
+use super::{CacheLayout, CachePlan, DEFAULT_SLOTS, EXPERTS, Engine, LAYERS};
 use crate::gpu::Gpu;
 use anyhow::{Result, ensure};
 
-const UNIT: u64 = EXPERT_BYTES as u64;
+#[cfg(test)]
+const UNIT: u64 = super::EXPERT_BYTES as u64;
 const MIB: u64 = 1 << 20;
 // Require a fresh quiet interval after every change. A few optimistic
 // readings following a release are not evidence of sustained capacity.
@@ -30,6 +31,7 @@ pub struct CacheRuntime {
 pub(super) struct Controller {
     reserve: u64,
     future: u64,
+    widths: super::tiers::Widths,
     floor: [usize; LAYERS],
     ceiling: [usize; LAYERS],
     healthy: u8,
@@ -42,6 +44,7 @@ impl Controller {
         ceiling: [usize; LAYERS],
         layout: CacheLayout,
         future: u64,
+        widths: super::tiers::Widths,
     ) -> Result<Self> {
         let mut floor = layout.capacities(DEFAULT_SLOTS)?;
         for (lo, hi) in floor.iter_mut().zip(ceiling) {
@@ -54,6 +57,7 @@ impl Controller {
         Ok(Self {
             reserve: u64::from(plan.reserve_mib.unwrap()) * MIB,
             future,
+            widths,
             floor,
             ceiling,
             healthy: 0,
@@ -68,22 +72,29 @@ impl Controller {
         let mut order: [usize; LAYERS] = std::array::from_fn(|i| i);
         if free < needed {
             self.healthy = 0;
-            let mut release = (needed - free + super::budget::PAD).div_ceil(UNIT) as usize;
+            let mut release = needed - free + super::budget::PAD;
             order.sort_by_key(|&i| std::cmp::Reverse(sizes[i] - self.floor[i]));
             for i in order {
-                let cut = (sizes[i] - self.floor[i]).min(release);
+                let unit = self.widths.0[i] as u64;
+                let cut = (sizes[i] - self.floor[i]).min(release.div_ceil(unit) as usize);
                 sizes[i] -= cut;
-                release -= cut;
+                release = release.saturating_sub(cut as u64 * unit);
             }
         } else if free >= needed + 512 * MIB {
             self.healthy = self.healthy.saturating_add(1);
             if self.healthy >= RECOVERY_SAMPLES {
                 self.healthy = 0;
                 // Bound growth and leave room for a live replacement buffer.
-                let mut add = ((free - needed - EXPERTS as u64 * UNIT) / UNIT).min(128) as usize;
+                let mut bytes =
+                    free - needed - (0..LAYERS).map(|i| self.widths.bank(i)).max().unwrap();
+                let mut add = 128;
                 order.sort_by_key(|&i| std::cmp::Reverse(self.ceiling[i] - sizes[i]));
                 for i in order {
-                    let n = (self.ceiling[i] - sizes[i]).min(add);
+                    let unit = self.widths.0[i] as u64;
+                    let n = (self.ceiling[i] - sizes[i])
+                        .min(add)
+                        .min((bytes / unit) as usize);
+                    bytes -= n as u64 * unit;
                     sizes[i] += n;
                     add -= n;
                 }
@@ -151,11 +162,12 @@ impl Engine {
         let mut order: [usize; LAYERS] = std::array::from_fn(|i| i);
         order.sort_by_key(|&i| target[i]);
         for i in order {
+            let unit = self.weights.widths.0[i] as u64;
             let (old, new) = (current[i], target[i]);
             if new == old {
                 continue;
             }
-            let result = if new < old || left >= new as u64 * UNIT {
+            let result = if new < old || left >= new as u64 * unit {
                 self.resize_expert_pool(i, new)?
             } else {
                 None
@@ -169,7 +181,7 @@ impl Engine {
             stats.copied_bytes += copied;
             stats.shrink_slots += old.saturating_sub(new) as u64;
             stats.restored_slots += new.saturating_sub(old) as u64;
-            left = (left + old as u64 * UNIT).saturating_sub(new as u64 * UNIT);
+            left = (left + old as u64 * unit).saturating_sub(new as u64 * unit);
         }
         self.adaptive.as_mut().unwrap().stats.unmet_bytes = needed.saturating_sub(left);
         if elastic.is_some() {
@@ -184,6 +196,7 @@ mod tests {
     use super::*;
     fn controller() -> Controller {
         Controller {
+            widths: Default::default(),
             reserve: 1024 * MIB,
             future: 0,
             floor: [64; LAYERS],
@@ -192,6 +205,19 @@ mod tests {
             stats: CacheRuntime::default(),
         }
     }
+    #[test]
+    fn pressure_is_measured_in_bytes_across_different_expert_widths() {
+        let mut c = controller();
+        for (i, width) in c.widths.0.iter_mut().enumerate() {
+            *width = 4096 * (168 + if i % 2 == 0 { 84 } else { 110 });
+        }
+        let old = c.ceiling;
+        let new = c.target(old, 900 * MIB, 0);
+        let saved = c.widths.pool_bytes(&old) - c.widths.pool_bytes(&new);
+        let needed = c.reserve + super::super::budget::PAD - 900 * MIB;
+        assert!((needed..needed + UNIT).contains(&saved));
+    }
+
     #[test]
     #[ignore = "local Qwen4 GGUF and FP16 Vulkan matrix adapter"]
     fn tiered_pressure_replay() -> Result<()> {
@@ -231,6 +257,7 @@ mod tests {
             base,
             CacheLayout::Resident,
             0,
+            Default::default(),
         )?);
         // Use real buffers and simulate low headroom without exhausting the device.
         e.rebudget_from(0)?;

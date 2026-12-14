@@ -1,19 +1,23 @@
 //! Allocate expert pools only once all fixed model allocations are present.
-use super::{CacheLayout, DEFAULT_SLOTS, EXPERT_BYTES, EXPERTS, LAYERS, device, layout::Placement};
+#[cfg(test)]
+use super::EXPERT_BYTES;
+use super::{CacheLayout, DEFAULT_SLOTS, EXPERTS, LAYERS, device, layout::Placement};
 use crate::gpu::{Gpu, MemoryBudget};
 use anyhow::{Context, Result, ensure};
 use wgpu::{Buffer, PollType};
 
 const MIB: u64 = 1 << 20;
+#[cfg(test)]
 const STEP: u64 = (LAYERS * EXPERT_BYTES) as u64;
 pub(super) const PAD: u64 = 128 * MIB;
 pub(super) const DEFAULT_RESERVE: u32 = 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SlotCount {
     Fixed(usize),
     Auto,
     /// Scale the reserve with the adapter, then rebalance between requests.
+    #[default]
     Adaptive,
 }
 
@@ -24,12 +28,6 @@ impl serde::Serialize for SlotCount {
             Self::Adaptive => serializer.serialize_str("adaptive"),
             Self::Fixed(n) => serializer.serialize_u64(*n as u64),
         }
-    }
-}
-
-impl Default for SlotCount {
-    fn default() -> Self {
-        Self::Fixed(DEFAULT_SLOTS)
     }
 }
 
@@ -103,19 +101,30 @@ pub struct CachePlan {
 }
 
 fn choose(available: u64, reserve: u64, limit: usize, placement: Placement) -> Result<usize> {
-    let n = (available.saturating_sub(reserve + PAD) / STEP).min(EXPERTS as u64) as usize;
-    for slots in (DEFAULT_SLOTS..=n).rev() {
-        if placement.capacities(slots)?.into_iter().all(|c| c <= limit) {
+    let usable = available.saturating_sub(reserve + PAD);
+    // Tiered placement may change which layers are pinned. Check the
+    // actual per-layer byte total and each binding for every candidate.
+    for slots in (DEFAULT_SLOTS..=EXPERTS).rev() {
+        let caps = placement.capacities(slots)?;
+        if placement.widths.pool_bytes(&caps) <= usable
+            && caps
+                .iter()
+                .zip(placement.widths.0)
+                .all(|(cap, stride)| cap * stride <= limit)
+        {
             return Ok(slots);
         }
     }
     anyhow::bail!(
-        "cannot fit the minimum auto cache ({} MiB) with {} MiB reserve and {} MiB padding. Available {} MiB, binding limit {} slots. Free GPU memory or use a smaller fixed uniform cache",
-        STEP * DEFAULT_SLOTS as u64 / MIB,
+        "cannot fit the minimum auto cache ({} MiB) with {} MiB reserve and {} MiB padding. Available {} MiB, binding limit {} MiB. Free GPU memory or use a smaller fixed uniform cache",
+        placement
+            .widths
+            .pool_bytes(&placement.capacities(DEFAULT_SLOTS)?)
+            / MIB,
         reserve / MIB,
         PAD / MIB,
         available / MIB,
-        limit
+        limit as u64 / MIB
     )
 }
 
@@ -128,21 +137,22 @@ pub(super) fn defer_banks(
     budget: Option<MemoryBudget>,
     reserve_mib: Option<u32>,
     future: u64,
+    resident_bytes: u64,
 ) -> bool {
     discrete
         && request.automatic()
         && budget.is_some_and(|sample| {
             let reserve = u64::from(request.reserve(reserve_mib, budget)) * MIB;
-            sample.available().saturating_sub(future) >= reserve + PAD + STEP * EXPERTS as u64
+            sample.available().saturating_sub(future) >= reserve + PAD + resident_bytes
         })
 }
 
-fn smaller(current: usize, deficit: u64) -> Result<usize> {
+fn smaller(current: usize, deficit: u64, step: u64) -> Result<usize> {
     ensure!(
         current > DEFAULT_SLOTS,
         "insufficient VRAM at the minimum auto cache. Free GPU memory or use a smaller fixed uniform cache"
     );
-    let reduction = (deficit + PAD).div_ceil(STEP) as usize;
+    let reduction = (deficit + PAD).div_ceil(step) as usize;
     Ok(current.saturating_sub(reduction.max(8)).max(DEFAULT_SLOTS))
 }
 
@@ -204,8 +214,7 @@ fn allocate_with_probe(
     let limits = device.limits();
     let limit = limits
         .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size) as usize
-        / EXPERT_BYTES;
+        .min(limits.max_buffer_size) as usize;
     let auto = request.automatic();
     gpu.queue.submit([]);
     device.poll(PollType::wait_indefinitely())?;
@@ -230,14 +239,17 @@ fn allocate_with_probe(
     loop {
         let capacities = placement.capacities(slots)?;
         ensure!(
-            capacities.iter().all(|&c| c <= limit),
+            capacities
+                .iter()
+                .zip(placement.widths.0)
+                .all(|(c, stride)| c * stride <= limit),
             "expert pool exceeds device limit"
         );
         let mut pools = Vec::with_capacity(LAYERS);
         let mut pressure = None;
-        for capacity in capacities {
+        for (capacity, stride) in capacities.into_iter().zip(placement.widths.0) {
             let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let pool = device::storage(device, "expert slots", capacity * EXPERT_BYTES);
+            let pool = device::storage(device, "expert slots", capacity * stride);
             if let Some(err) = cubecl::future::block_on(scope.pop()) {
                 ensure!(
                     auto,
@@ -258,7 +270,7 @@ fn allocate_with_probe(
             gpu.queue.submit([encoder.finish()]);
             device.poll(PollType::wait_indefinitely())?;
             let after = probe()?;
-            let pool_bytes = slots as u64 * STEP;
+            let pool_bytes = placement.widths.pool_bytes(&capacities);
             let headroom_bytes = before.zip(after).map(|(b, a)| headroom(b, a, pool_bytes));
             let deficit = if auto && !fallback {
                 reserve.saturating_sub(headroom_bytes.context("lost VRAM budget")?)
@@ -294,7 +306,11 @@ fn allocate_with_probe(
         // retrying, including after a failure partway through the 40 layers.
         drop(pools);
         device.poll(PollType::wait_indefinitely())?;
-        slots = smaller(slots, pressure.unwrap())?;
+        slots = smaller(
+            slots,
+            pressure.unwrap(),
+            placement.widths.pool_bytes(&[1; LAYERS]),
+        )?;
         let free = probe()?.context("lost VRAM budget")?.available();
         slots = slots.min(choose(free, reserve, limit, placement)?);
         retries += 1;
@@ -304,6 +320,22 @@ fn allocate_with_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_sizing_uses_actual_formats_and_device_limits() -> Result<()> {
+        let mut widths = super::super::tiers::Widths::default();
+        for (i, width) in widths.0.iter_mut().enumerate() {
+            *width = 4096 * (84 + 84 + if i % 2 == 0 { 84 } else { 110 });
+        }
+        let layout = Placement::new(CacheLayout::Uniform, 0, None).with_widths(widths);
+        let reserve = 1024 * MIB;
+        let free = widths.pool_bytes(&[100; LAYERS]) + reserve + PAD;
+        assert_eq!(choose(free, reserve, 256 * EXPERT_BYTES, layout)?, 100);
+        assert_eq!(choose(free - 1, reserve, 256 * EXPERT_BYTES, layout)?, 99);
+        assert_eq!(choose(free, reserve, 80 * widths.0[1], layout)?, 80);
+        assert!(choose(free, reserve, 64 * widths.0[1] - 1, layout).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an idle Vulkan GPU with at least 5 GiB free"]
     fn retry_replaces_all_trial_pools() -> Result<()> {
@@ -354,17 +386,53 @@ mod tests {
             budget_bytes: STEP * EXPERTS as u64 + 4096 * MIB + PAD + future,
         });
         let adaptive = SlotCount::Adaptive;
-        assert!(defer_banks(adaptive, true, budget, None, future));
-        assert!(!defer_banks(adaptive, true, budget, None, future + 1));
-        assert!(!defer_banks(adaptive, false, budget, None, 0));
-        assert!(!defer_banks(adaptive, true, None, None, 0));
-        assert!(!defer_banks(SlotCount::Fixed(64), true, budget, None, 0));
+        assert!(defer_banks(
+            adaptive,
+            true,
+            budget,
+            None,
+            future,
+            STEP * EXPERTS as u64
+        ));
+        assert!(!defer_banks(
+            adaptive,
+            true,
+            budget,
+            None,
+            future + 1,
+            STEP * EXPERTS as u64
+        ));
+        assert!(!defer_banks(
+            adaptive,
+            false,
+            budget,
+            None,
+            0,
+            STEP * EXPERTS as u64
+        ));
+        assert!(!defer_banks(
+            adaptive,
+            true,
+            None,
+            None,
+            0,
+            STEP * EXPERTS as u64
+        ));
+        assert!(!defer_banks(
+            SlotCount::Fixed(64),
+            true,
+            budget,
+            None,
+            0,
+            STEP * EXPERTS as u64
+        ));
         assert!(!defer_banks(
             SlotCount::Auto,
             true,
             budget,
             Some(4800),
-            future
+            future,
+            STEP * EXPERTS as u64
         ));
     }
 
@@ -393,22 +461,39 @@ mod tests {
         let reserve = 1024 * MIB;
         let free = 160 * STEP + reserve + PAD;
         let layout = Placement::new(CacheLayout::Profiled, LAYERS, None);
-        assert_eq!(choose(free, reserve, 256, layout).unwrap(), 160);
-        assert_eq!(choose(free - 1, reserve, 256, layout).unwrap(), 159);
-        assert!(choose(free, reserve, 103, layout).is_err());
-        assert!(choose(free, reserve, 128, layout).unwrap() < 128);
+        assert_eq!(
+            choose(free, reserve, 256 * EXPERT_BYTES, layout).unwrap(),
+            160
+        );
+        assert_eq!(
+            choose(free - 1, reserve, 256 * EXPERT_BYTES, layout).unwrap(),
+            159
+        );
+        assert!(choose(free, reserve, 103 * EXPERT_BYTES, layout).is_err());
+        assert!(choose(free, reserve, 128 * EXPERT_BYTES, layout).unwrap() < 128);
         assert_eq!(
             choose(
                 free,
                 reserve,
-                128,
+                128 * EXPERT_BYTES,
                 Placement::new(CacheLayout::Uniform, LAYERS, None)
             )
             .unwrap(),
             128
         );
-        assert!(choose(64 * STEP + reserve + PAD - 1, reserve, 256, layout).is_err());
-        assert_eq!(choose(512 * STEP, reserve, 256, layout).unwrap(), 256);
+        assert!(
+            choose(
+                64 * STEP + reserve + PAD - 1,
+                reserve,
+                256 * EXPERT_BYTES,
+                layout
+            )
+            .is_err()
+        );
+        assert_eq!(
+            choose(512 * STEP, reserve, 256 * EXPERT_BYTES, layout).unwrap(),
+            256
+        );
     }
     #[test]
     fn adaptive_reserve_scales_with_the_heap() {
@@ -427,10 +512,10 @@ mod tests {
     }
     #[test]
     fn pressure_retries_decrease_to_a_bounded_floor() {
-        assert_eq!(smaller(160, 0).unwrap(), 152);
-        assert!(smaller(160, 16 * STEP).unwrap() < 144);
-        assert_eq!(smaller(68, 0).unwrap(), 64);
-        assert!(smaller(64, 0).is_err());
+        assert_eq!(smaller(160, 0, STEP).unwrap(), 152);
+        assert!(smaller(160, 16 * STEP, STEP).unwrap() < 144);
+        assert_eq!(smaller(68, 0, STEP).unwrap(), 64);
+        assert!(smaller(64, 0, STEP).is_err());
         assert_eq!("auto".parse::<SlotCount>().unwrap(), SlotCount::Auto);
         assert!(
             SlotCount::Auto

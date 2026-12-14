@@ -2,7 +2,7 @@
 //! The memory estimate is a planning input. Expert sizing still measures the
 //! device again after weights, sessions and routing banks have materialized.
 use super::{
-    CONTEXT, DRAFT_DIR, EXPERT_BYTES, EXPERTS, KvCache, LAYERS, LoadOptions, budget,
+    CONTEXT, DRAFT_DIR, EXPERTS, KvCache, LAYERS, LoadOptions, budget,
     device::{BATCH, JOBS, STRIDE, TARGET_ROWS, VOCAB},
     draft,
     gguf::Checkpoint,
@@ -365,24 +365,29 @@ impl ContextPlan {
             .map(|i| (layer::LIVE_WORDS + layer::journal_words(i == 1)) * 4)
             .sum::<usize>();
         let mut per_slot = recurrent as u64;
-        let mut fixed =
-            weights.dense_bytes() + (options.slots.minimum() * LAYERS * EXPERT_BYTES) as u64;
+        let capacities = super::layout::Placement::new(
+            options.cache_layout,
+            options.gpu_layers,
+            options.expert_host_mib,
+        )
+        .with_widths(weights.widths)
+        .capacities(options.slots.minimum())?;
+        let mut fixed = weights.dense_bytes() + weights.widths.pool_bytes(&capacities);
         if options.dflash {
             // Conservatively charge the entire file, including CPU codebooks.
             fixed += std::fs::metadata(Path::new(DRAFT_DIR).join("model.safetensors"))?.len();
             per_slot += (draft::TAPS.len() * options.kv_cache.draft_bytes()) as u64;
         }
         if !gpu.discrete() {
-            let capacities = options.cache_layout.capacities(options.slots.minimum())?;
-            let banks = capacities[..options.gpu_layers]
+            let banks: u64 = capacities[..options.gpu_layers]
                 .iter()
-                .filter(|&&n| n < EXPERTS)
-                .count();
+                .enumerate()
+                .filter(|(_, n)| **n < EXPERTS)
+                .map(|(i, _)| weights.widths.bank(i))
+                .sum();
             let host = options
                 .expert_host_mib
-                .map_or((banks * EXPERTS * EXPERT_BYTES) as u64, |m| {
-                    (u64::from(m) << 20).min(super::tiers::BANK * LAYERS as u64)
-                });
+                .map_or(banks, |m| (u64::from(m) << 20).min(weights.widths.total()));
             fixed += host;
         }
         let sample = gpu.memory_budget();

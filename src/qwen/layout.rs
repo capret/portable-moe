@@ -154,6 +154,7 @@ fn pin(
 
 #[derive(Clone, Copy)]
 pub(super) struct Placement {
+    pub widths: tiers::Widths,
     layout: CacheLayout,
     requested: usize,
     host_mib: Option<u32>,
@@ -162,10 +163,16 @@ pub(super) struct Placement {
 impl Placement {
     pub(super) fn new(layout: CacheLayout, requested: usize, host_mib: Option<u32>) -> Self {
         Self {
+            widths: Default::default(),
             layout,
             requested,
             host_mib,
         }
+    }
+
+    pub fn with_widths(mut self, widths: tiers::Widths) -> Self {
+        self.widths = widths;
+        self
     }
 
     pub(super) fn capacities(self, slots: usize) -> Result<[usize; LAYERS]> {
@@ -175,12 +182,22 @@ impl Placement {
         };
         // GPU routing requires a contiguous prefix. A permanent layer costs
         // no host bank. Only pin layers inside the prefix we can actually serve.
-        let banks = ((u64::from(mib) << 20) / tiers::BANK) as usize;
-        let baseline = tiers::prefix(self.requested, &pools, Some(mib));
+        let baseline = self.widths.prefix(self.requested, &pools, Some(mib));
         for end in (baseline + 1..=self.requested).rev() {
-            let need = pools[..end].iter().filter(|&&c| c < EXPERTS).count() - banks;
             let mut order = std::array::from_fn(|i| i);
             order.sort_by_key(|&i| (i >= end || pools[i] == EXPERTS, std::cmp::Reverse(LARGE[i])));
+            let mut cost: u64 = (0..end)
+                .filter(|&i| pools[i] < EXPERTS)
+                .map(|i| self.widths.bank(i))
+                .sum();
+            let mut need = 0;
+            for &i in &order {
+                if cost <= u64::from(mib) << 20 {
+                    break;
+                }
+                cost -= self.widths.bank(i);
+                need += 1;
+            }
             // Retain at least half of each donor's surplus for dynamic reuse.
             // Never displace an already complete layer.
             if let Some(plan) = pin(pools, &order, need, |i| {

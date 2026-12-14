@@ -1,7 +1,9 @@
 //! Lend unused GPU KV capacity to expert layers. Reclaim in reverse order
 //! before mapping a larger batch. Never lend host pages or resize headroom.
 use super::{Engine, PAGE, Pool, Result, device, ensure};
-use crate::qwen::{EXPERT_BYTES, EXPERTS, LAYERS, profile::ms};
+#[cfg(test)]
+use crate::qwen::EXPERT_BYTES;
+use crate::qwen::{EXPERTS, LAYERS, profile::ms, tiers::Widths};
 use std::time::Instant;
 use wgpu::{ErrorFilter, PollType};
 
@@ -36,11 +38,16 @@ pub(super) struct Elastic {
 }
 
 impl Elastic {
+    #[cfg(test)]
     fn new(base: [usize; LAYERS], limit: usize, bytes: usize) -> Self {
+        Self::plan(base, limit * EXPERT_BYTES, bytes, Widths::default())
+    }
+
+    fn plan(base: [usize; LAYERS], binding: usize, bytes: usize, widths: Widths) -> Self {
         // Grow a layer at most once. Chunking avoids rebinding every layer
         // for a small KV budget. Small pools need less copy headroom.
-        let chunk = (bytes / EXPERT_BYTES)
-            .div_ceil(LAYERS)
+        let chunk = bytes
+            .div_ceil(widths.0.iter().sum())
             .next_multiple_of(16)
             .max(16);
         let mut order: [_; LAYERS] = std::array::from_fn(|i| i);
@@ -49,13 +56,15 @@ impl Elastic {
         let mut loans = vec![];
         for layer in order {
             let base = base[layer];
+            let stride = widths.0[layer];
+            let limit = binding / stride;
             let extra = chunk.min(limit.min(EXPERTS).saturating_sub(base));
             if extra == 0 {
                 continue;
             }
-            let peak = (extra_total + base + extra) * EXPERT_BYTES;
+            let peak = extra_total + (base + extra) * stride;
             if peak > bytes {
-                break;
+                continue;
             }
             loans.push(Loan {
                 layer,
@@ -63,7 +72,7 @@ impl Elastic {
                 extra,
                 peak,
             });
-            extra_total += extra;
+            extra_total += extra * stride;
         }
         Self {
             loans,
@@ -126,12 +135,12 @@ impl Engine {
             let limits = self.graph.device.limits();
             let limit = limits
                 .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size) as usize
-                / EXPERT_BYTES;
+                .min(limits.max_buffer_size) as usize;
             let base = std::array::from_fn(|i| self.layers[i].cache.capacity());
             let bytes =
                 self.graph.context.gpu_rows * self.graph.kv_cache.attention_bytes_per_token();
-            self.graph.pages.as_mut().unwrap().elastic = Some(Elastic::new(base, limit, bytes));
+            self.graph.pages.as_mut().unwrap().elastic =
+                Some(Elastic::plan(base, limit, bytes, self.weights.widths));
         } else {
             self.resize_experts(0)?;
             self.graph.pages.as_mut().unwrap().elastic = None;
@@ -162,12 +171,9 @@ impl Engine {
         capacity: usize,
     ) -> Result<Option<(usize, u64)>> {
         let graph = &self.graph;
+        let stride = self.weights.widths.0[index];
         let scope = graph.device.push_error_scope(ErrorFilter::OutOfMemory);
-        let buffer = device::storage(
-            &graph.device,
-            "resized expert slots",
-            capacity * EXPERT_BYTES,
-        );
+        let buffer = device::storage(&graph.device, "resized expert slots", capacity * stride);
         if cubecl::future::block_on(scope.pop()).is_some() {
             return Ok(None);
         }
@@ -175,12 +181,12 @@ impl Engine {
         let mut encoder = graph.encoder();
         let mut copied = 0;
         let evicted = layer.cache.resize(capacity, |src, dst, count| {
-            let bytes = (count * EXPERT_BYTES) as u64;
+            let bytes = (count * stride) as u64;
             encoder.copy_buffer_to_buffer(
                 &layer.pool,
-                (src * EXPERT_BYTES) as u64,
+                (src * stride) as u64,
                 &buffer,
-                (dst * EXPERT_BYTES) as u64,
+                (dst * stride) as u64,
                 bytes,
             );
             copied += bytes;
@@ -224,7 +230,12 @@ impl Engine {
                 s.contractions += 1;
                 s.bonus_slots -= loan.extra;
             }
-            s.borrowed_bytes = s.bonus_slots * EXPERT_BYTES;
+            let bytes = loan.extra * self.weights.widths.0[loan.layer];
+            if grow {
+                s.borrowed_bytes += bytes;
+            } else {
+                s.borrowed_bytes -= bytes;
+            }
             s.evicted += evicted as u64;
             s.copy_bytes += copied;
             s.resize_ms += ms(start);

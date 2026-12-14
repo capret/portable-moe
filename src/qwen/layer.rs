@@ -1,6 +1,6 @@
 use super::profile::{Profiler, Stage, ms};
 use super::{
-    cache::{Cache, EXPERT_BYTES, EXPERTS, TOP, route},
+    cache::{Cache, EXPERTS, TOP, route},
     cpu::{CpuExperts, WIDTH},
     device::*,
     gguf::*,
@@ -650,7 +650,8 @@ impl Layer {
 
     pub fn bind_pool(&mut self, graph: &DeviceGraph, checkpoint: &Checkpoint, pool: Buffer) {
         debug_assert_eq!(self.cache.capacity(), 0);
-        self.cache = Cache::new(pool.size() as usize / EXPERT_BYTES);
+        self.cache = Cache::new(pool.size() as usize / checkpoint.widths.0[self.index]);
+        self.cache.stride = checkpoint.widths.0[self.index];
         self.install_pool(graph, checkpoint, pool);
         if graph.short_windows() {
             self.prepare_compact(graph);
@@ -679,7 +680,10 @@ impl Layer {
     }
 
     fn install_pool(&mut self, graph: &DeviceGraph, checkpoint: &Checkpoint, pool: Buffer) {
-        debug_assert_eq!(self.cache.capacity(), pool.size() as usize / EXPERT_BYTES);
+        debug_assert_eq!(
+            self.cache.capacity(),
+            pool.size() as usize / checkpoint.widths.0[self.index]
+        );
         let mut b = Builder {
             graph,
             checkpoint,
@@ -689,8 +693,9 @@ impl Layer {
             prefix: String::new(),
             ops: vec![],
         };
-        b.dispatch("expert_gate_up", 512, Some(&pool), [0; 4]);
-        b.dispatch("expert_down", 2048, Some(&pool), [0; 4]);
+        let params = [0, 0, (checkpoint.widths.0[self.index] / 4) as u32, 0];
+        b.dispatch("expert_gate_up", 512, Some(&pool), params);
+        b.dispatch("expert_down", 2048, Some(&pool), params);
         self.decode_experts = Dispatch::decode_experts(graph, &b.ops);
         self.after.splice(..0, b.ops);
         self.pool = pool;
@@ -988,15 +993,17 @@ impl Layer {
                 .cache
                 .lookup(&selections, |id, slot| misses.push((id, slot)))?;
             let upload = Instant::now();
-            profiler.stats.uploaded_bytes += (misses.len() * EXPERT_BYTES) as u64;
+            let stride = self.cache.stride;
+            profiler.stats.host_fills += misses.len() as u64;
+            profiler.stats.uploaded_bytes += (misses.len() * stride) as u64;
             if let Some(router) = &self.router {
                 for (id, slot) in misses {
                     next.copy_buffer_to_buffer(
                         &router.backing,
-                        (id * EXPERT_BYTES) as u64,
+                        (id * stride) as u64,
                         &self.pool,
-                        (slot * EXPERT_BYTES) as u64,
-                        EXPERT_BYTES as u64,
+                        (slot * stride) as u64,
+                        stride as u64,
                     );
                     profiler.stats.upload_calls += 1;
                 }
@@ -1157,14 +1164,15 @@ fn stage_expert(
     slot: usize,
     parts: [&[u8]; 3],
 ) -> u64 {
-    let base = (slot * EXPERT_BYTES) as u64;
+    let stride: usize = parts.iter().map(|p| p.len()).sum();
+    let base = (slot * stride) as u64;
     let mut dst = 0;
     if let Some(belt) = &mut graph.belt {
         let mut chunk = belt.write_buffer(
             encoder,
             pool,
             base,
-            wgpu::BufferSize::new(EXPERT_BYTES as u64).unwrap(),
+            wgpu::BufferSize::new(stride as u64).unwrap(),
         );
         super::staging::pack(chunk.slice(..), parts);
         1
@@ -1173,14 +1181,6 @@ fn stage_expert(
         for src in parts {
             graph.queue.write_buffer(pool, base + dst as u64, src);
             dst += src.len();
-        }
-        if dst < EXPERT_BYTES {
-            graph.queue.write_buffer(
-                pool,
-                base + EXPERT_BYTES as u64 - 4,
-                &super::staging::down_tag(parts[2]),
-            );
-            return 4;
         }
         3
     }

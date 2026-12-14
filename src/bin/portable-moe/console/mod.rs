@@ -132,7 +132,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
     let mut draft_vocab = None;
     let mut draft_head = None;
     let mut verify_window = None;
-    let mut slots = SlotCount::default();
+    let mut requested_slots = None;
     let mut reserve_mib = None;
     let mut expert_host_mib = None;
     let mut gpu_layers = 0;
@@ -218,7 +218,7 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
             "--draft-head" => draft_head = Some(value.parse::<DraftHead>()?),
             "--verify-window" => verify_window = Some(value.parse::<VerifyWindow>()?),
             "--prefill-routing" => prefill_routing = Some(value.parse::<PrefillRouting>()?),
-            "--slots" => slots = value.parse()?,
+            "--slots" => requested_slots = Some(value.parse::<SlotCount>()?),
             "--expert-host-mib" => expert_host_mib = Some(value.parse()?),
             "--vram-reserve-mib" => reserve_mib = Some(value.parse()?),
             "--port" => port = value.parse()?,
@@ -243,9 +243,13 @@ pub(super) fn serve(args: Vec<String>) -> CliResult<()> {
         return Err("use --cache-layout with --native".into());
     }
     let layout = layout.unwrap_or_default();
+    let slots = requested_slots.unwrap_or_default();
     if local {
         slots.validate(layout, reserve_mib)?;
-    } else if slots.automatic() || reserve_mib.is_some() || expert_host_mib.is_some() {
+    } else if requested_slots.is_some_and(SlotCount::automatic)
+        || reserve_mib.is_some()
+        || expert_host_mib.is_some()
+    {
         return Err("use automatic expert sizing with --native".into());
     }
     dflash |= draft_vocab.is_some() || verify_window.is_some() || draft_head.is_some();

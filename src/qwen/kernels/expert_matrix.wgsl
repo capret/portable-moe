@@ -36,7 +36,7 @@ fn fragment(slot:u32, column:u32, lane:u32, k:u32)->Fragment {
         v.lo=vec4h(unpack_q2(block,c));
         v.up=vec4h(unpack_q2(block+GATE_WORDS,c));
     }else{
-        v.lo=vec4h(unpack_down(slot+GATE_WORDS*2u+row*72u+k/256u*36u,c));
+        v.lo=vec4h(unpack_down((slot+GATE_WORDS*2u)*4u+(row*2u+k/256u)*down_bytes(),c));
     }
     return v;
 }
@@ -56,7 +56,7 @@ fn expert_tile(@builtin(workgroup_id) id:vec3u, @builtin(local_invocation_index)
     var base=select(u32(x[JOBS-1u]),0u,PAIRED)*3u;
     if(op.x!=0u){base=u32(x[op.x+select(3u,2u,PAIRED)]);}
     let start=TILE_BASE+base+id.y*M_ROWS*3u;
-    let slot=u32(x[start+1u])*SLOT_WORDS;
+    let slot=u32(x[start+1u])*slot_words();
     // Reuse a word outside the initial 16x16 zero tile. A separate u32
     // can shift the cooperative matrix arrays off their required alignment.
     if (lane==0u) { matrix_output[256u]=f32(count); }

@@ -10,10 +10,10 @@ fn prompt_fill_and_gate(@builtin(workgroup_id) grid:vec3u,
         let job = unit / 128u;
         if (job < u32(x[op.x + 4u])) {
             let i = LOGITS + MOVE_OFFSETu + 2u * (u32(x[op.x + 1u]) + job);
-            let src = u32(x[i]) * SLOT_WORDS;
-            let dst = u32(x[i + 1u]) * SLOT_WORDS;
+            let src = u32(x[i]) * slot_words();
+            let dst = u32(x[i + 1u]) * slot_words();
             let start = GATE_WORDS * 2u + (unit % 128u) * 64u + lane;
-            for (var w = start; w < SLOT_WORDS; w += 128u * 64u) {
+            for (var w = start; w < slot_words(); w += 128u * 64u) {
                 expert_slots[dst + w] = weights[src + w];
             }
         }
@@ -22,7 +22,7 @@ fn prompt_fill_and_gate(@builtin(workgroup_id) grid:vec3u,
     let id=grid+vec3u(0u,u32(x[op.x]),0u);
     let task=JOBS+id.y*3u;
     let src=u32(x[task])/8u*STRIDE+MIX+4u*lane;
-    let row=u32(x[task+1u])*SLOT_WORDS+id.x*168u;
+    let row=u32(x[task+1u])*slot_words()+id.x*168u;
     var pair=vec2f(0.0);
     for(var k=0u;k<8u;k++){
         pair+=decode_q2(row+21u*k,4u*lane,activations(src+k*256u),true);

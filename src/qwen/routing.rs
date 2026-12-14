@@ -2,7 +2,7 @@
 //! verification windows. Rust mirrors device assignments at the output readback.
 use super::{
     LAYERS,
-    cache::{Cache, EXPERT_BYTES, EXPERTS, MAP_LEN, TOP},
+    cache::{Cache, EXPERTS, MAP_LEN, TOP},
     device::{BATCH, Builder, DeviceGraph, Dispatch, JOBS, RESULT, STRIDE, TARGET_ROWS},
     gguf::{Checkpoint, Experts},
     profile::{Profiler, ms},
@@ -16,7 +16,8 @@ pub(super) const MAP_START: usize = 118000;
 const _: () = assert!(MAP_START + LAYERS * MAP_LEN <= STRIDE);
 const _: () = assert!(JOBS + TARGET_ROWS * TOP * 4 < RESULT - TARGET_ROWS * 128);
 const GROUPS: usize = 128;
-const BANK_BYTES: usize = EXPERT_BYTES * EXPERTS;
+#[cfg(test)]
+use super::EXPERT_BYTES;
 
 pub(super) struct Router {
     pub ops: Vec<Dispatch>,
@@ -43,12 +44,12 @@ impl Router {
         pool: &Buffer,
     ) -> Result<()> {
         ensure!(
-            pool.size() == BANK_BYTES as u64,
+            pool.size() == weights.widths.bank(index),
             "resident pool must fit all experts"
         );
         let experts = Experts::load(weights, index)?;
         let mut previous = None;
-        let bytes = wgpu::BufferSize::new((CHUNK * EXPERT_BYTES) as u64).unwrap();
+        let bytes = wgpu::BufferSize::new((CHUNK * experts.stride()) as u64).unwrap();
         let mut belt = wgpu::util::StagingBelt::new(graph.device.clone(), bytes.get());
         for first in (0..EXPERTS).step_by(CHUNK) {
             let mut encoder = graph.encoder();
@@ -57,7 +58,7 @@ impl Router {
                 dst.buffer(),
                 dst.offset(),
                 pool,
-                (first * EXPERT_BYTES) as u64,
+                (first * experts.stride()) as u64,
                 bytes.get(),
             );
             fill_bank(dst, &experts, first, CHUNK);
@@ -84,12 +85,13 @@ impl Router {
             "GPU routing requires mappable storage buffers"
         );
         ensure!(
-            BANK_BYTES as u64
+            checkpoint.widths.bank(index)
                 <= device
                     .limits()
                     .max_storage_buffer_binding_size
                     .min(device.limits().max_buffer_size),
-            "GPU routing requires a 312 MiB storage binding"
+            "GPU routing for layer {index} requires a {} MiB storage binding",
+            checkpoint.widths.bank(index) >> 20
         );
         // MAP_READ requests host-cached memory on wgpu's Vulkan backend.
         // Mapping at creation without MAP_WRITE would allocate and clear
@@ -97,7 +99,7 @@ impl Router {
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let backing = device.create_buffer(&BufferDescriptor {
             label: Some("Qwen host-visible expert bank"),
-            size: BANK_BYTES as u64,
+            size: checkpoint.widths.bank(index),
             usage: BufferUsages::MAP_READ
                 | BufferUsages::STORAGE
                 | BufferUsages::COPY_SRC
@@ -130,7 +132,7 @@ impl Router {
         let params = [
             (MAP_START + index * MAP_LEN) as u32,
             (RESULT + 1 + index * TOP) as u32,
-            (EXPERT_BYTES / 4) as u32,
+            (checkpoint.widths.0[index] / 4) as u32,
             GROUPS as u32,
         ];
         let (mut ops, mut window, mut wide) = if backing == graph.dummy {
@@ -160,16 +162,17 @@ impl Router {
             ops,
             window,
             wide,
-            prompt: (pool.size() as usize >= super::layout::MIN_POOL * EXPERT_BYTES).then(|| {
-                super::prompt::Planner::new(
-                    graph,
-                    checkpoint,
-                    &backing,
-                    pool,
-                    index,
-                    EXPERT_BYTES / 4,
-                )
-            }),
+            prompt: (pool.size() as usize >= super::layout::MIN_POOL * checkpoint.widths.0[index])
+                .then(|| {
+                    super::prompt::Planner::new(
+                        graph,
+                        checkpoint,
+                        &backing,
+                        pool,
+                        index,
+                        checkpoint.widths.0[index] / 4,
+                    )
+                }),
             backing,
         }
     }
@@ -214,7 +217,7 @@ pub(super) fn commit(
     }
     let fills = cache.misses - before;
     profiler.stats.gpu_fills += fills;
-    profiler.stats.uploaded_bytes += fills * EXPERT_BYTES as u64;
+    profiler.stats.uploaded_bytes += fills * cache.stride as u64;
     profiler.stats.routing_ms += ms(start);
     Ok(ids)
 }

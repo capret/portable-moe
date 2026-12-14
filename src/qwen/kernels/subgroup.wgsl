@@ -194,7 +194,7 @@ fn plane_dots(block:u32,c:u32,src:u32)->vec4f {
 }
 fn packed_gate(id:vec3u,lane:u32)->vec2f {
     let job=JOBS+3u*id.y;
-    let row=u32(x[job+1u])*SLOT_WORDS+id.x*168u;
+    let row=u32(x[job+1u])*slot_words()+id.x*168u;
     let c=lane*4u;
     let src=u32(x[job])/8u*STRIDE+MIX+c;
     var lo=vec4f(0.);
@@ -226,7 +226,7 @@ fn down_partials(row:u32,src:u32,lane:u32)->vec4f {
     let limit=vec4f(3.402823466e38);
     var accum=vec4f(0.);
     for(var k=0u;k<2u;k++){
-        let r=row+k*36u;
+        let r=row+k*down_bytes();
         let i=src+k*256u;
         let c=lane*4u;
         accum.x+=dot_down(r,c,activations(i));
@@ -244,7 +244,7 @@ fn packed_down(@builtin(workgroup_id) group:vec3u,
     let job=JOBS+id.y*3u;
     let assignment=u32(x[job]);
     let src=assignment/8u*STRIDE+HIDDEN+assignment%8u*512u+lane*4u;
-    let row=u32(x[job+1u])*SLOT_WORDS+GATE_WORDS*2u+id.x*72u;
+    let row=(u32(x[job+1u])*slot_words()+GATE_WORDS*2u)*4u+id.x*2u*down_bytes();
     let lo=down_partials(row,src,lane);
     let hi=down_partials(row,src+32u,lane+8u);
     let lim=vec2f(3.402823466e38);

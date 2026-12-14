@@ -2,33 +2,82 @@
 //! Layer-local RAM slots serve the remaining layers from the original GGUF.
 use super::{EXPERT_BYTES, EXPERTS, LAYERS, cache::GATE_BYTES};
 
+#[cfg(test)]
 pub(super) const BANK: u64 = (EXPERT_BYTES * EXPERTS) as u64;
 
-pub(super) fn prefix(requested: usize, caps: &[usize; LAYERS], limit: Option<u32>) -> usize {
-    let mut bytes = limit.map_or(u64::MAX, |m| u64::from(m) << 20);
-    for (i, &c) in caps[..requested].iter().enumerate() {
-        if c == EXPERTS {
-            continue;
-        }
-        if bytes < BANK {
-            return i;
-        }
-        bytes -= BANK;
+/// Byte stride of one expert in each layer. GGUF rows never require padding
+/// here because all three supported down formats are whole aligned blocks.
+#[derive(Clone, Copy)]
+pub(super) struct Widths(pub [usize; LAYERS]);
+
+impl Default for Widths {
+    fn default() -> Self {
+        Self([EXPERT_BYTES; LAYERS])
     }
-    requested
 }
 
-pub(super) fn split(limit: Option<u32>, banks: u64, layers: usize) -> [usize; LAYERS] {
-    let mut result = [0; LAYERS];
-    if layers == LAYERS {
-        return result;
+impl Widths {
+    pub fn pool_bytes(self, caps: &[usize; LAYERS]) -> u64 {
+        self.0
+            .iter()
+            .zip(caps)
+            .map(|(stride, cap)| (stride * cap) as u64)
+            .sum()
     }
-    let available = (u64::from(limit.unwrap_or_default()) << 20).saturating_sub(banks);
-    let n = (available / EXPERT_BYTES as u64).min(((LAYERS - layers) * EXPERTS) as u64) as usize;
-    for (i, c) in result[layers..].iter_mut().enumerate() {
-        *c = n / (LAYERS - layers) + usize::from(i < n % (LAYERS - layers));
+
+    pub fn total(self) -> u64 {
+        self.pool_bytes(&[EXPERTS; LAYERS])
     }
-    result
+
+    pub fn bank(self, i: usize) -> u64 {
+        (self.0[i] * EXPERTS) as u64
+    }
+
+    pub fn prefix(self, requested: usize, caps: &[usize; LAYERS], limit: Option<u32>) -> usize {
+        let mut bytes = limit.map_or(u64::MAX, |m| u64::from(m) << 20);
+        for (i, &c) in caps[..requested].iter().enumerate() {
+            if c == EXPERTS {
+                continue;
+            }
+            if bytes < self.bank(i) {
+                return i;
+            }
+            bytes -= self.bank(i);
+        }
+        requested
+    }
+
+    pub fn split(self, limit: Option<u32>, banks: u64, layers: usize) -> [usize; LAYERS] {
+        let mut result = [0; LAYERS];
+        if layers == LAYERS {
+            return result;
+        }
+        let mut available = (u64::from(limit.unwrap_or_default()) << 20).saturating_sub(banks);
+        // Fair rounds keep the host tier balanced across all streamed layers.
+        for _ in 0..EXPERTS {
+            let before = available;
+            for (i, c) in result.iter_mut().enumerate().skip(layers) {
+                let bytes = self.0[i] as u64;
+                if available >= bytes {
+                    *c += 1;
+                    available -= bytes;
+                }
+            }
+            if available == before {
+                break;
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+pub(super) fn prefix(requested: usize, caps: &[usize; LAYERS], limit: Option<u32>) -> usize {
+    Widths::default().prefix(requested, caps, limit)
+}
+#[cfg(test)]
+fn split(limit: Option<u32>, banks: u64, layers: usize) -> [usize; LAYERS] {
+    Widths::default().split(limit, banks, layers)
 }
 
 #[derive(Default)]
@@ -69,7 +118,7 @@ impl StreamCache {
         }
     }
     pub fn bytes(&self) -> u64 {
-        (self.entries.len() * EXPERT_BYTES) as u64
+        self.entries.iter().map(|e| e.bytes.len() as u64).sum()
     }
 
     /// Resolve hits and admissions in cache order. A miss that bypasses
@@ -99,13 +148,17 @@ impl StreamCache {
             if !decode || self.capacity == 0 {
                 return None;
             }
-            let i = if self.entries.len() < self.capacity {
+            let (i, parts) = if self.entries.len() < self.capacity {
+                let parts = source();
                 let mut bytes = Vec::new();
-                if bytes.try_reserve_exact(EXPERT_BYTES).is_err() {
+                if bytes
+                    .try_reserve_exact(parts.iter().map(|p| p.len()).sum())
+                    .is_err()
+                {
                     return None;
                 }
                 self.entries.push(Entry { id, used: 0, bytes });
-                self.entries.len() - 1
+                (self.entries.len() - 1, parts)
             } else {
                 let (i, victim) = self
                     .entries
@@ -119,12 +172,12 @@ impl StreamCache {
                     return None;
                 }
                 self.evictions += 1;
-                i
+                (i, source())
             };
             let entry = &mut self.entries[i];
             entry.id = id;
             entry.bytes.clear();
-            for part in source() {
+            for part in parts {
                 entry.bytes.extend_from_slice(part);
             }
             i
@@ -140,6 +193,21 @@ impl StreamCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_banks_and_host_rounds_obey_the_byte_limit() {
+        let mut w = Widths::default();
+        w.0[0] = 4096 * (84 + 84 + 84);
+        w.0[1] = 4096 * (84 + 84 + 110);
+        let caps = [64; LAYERS];
+        assert_eq!(w.prefix(2, &caps, Some(529)), 1);
+        assert_eq!(w.prefix(2, &caps, Some(530)), 2);
+        for limit in [1, 256, 529, 530, 4096, 12000] {
+            let slots = w.split(Some(limit), 0, 0);
+            assert!(w.pool_bytes(&slots) <= u64::from(limit) << 20);
+            assert!(slots.iter().all(|&c| c <= EXPERTS));
+        }
+    }
+
     #[test]
     fn bank_limits_count_only_real_allocations() {
         let mut caps = [112; LAYERS];

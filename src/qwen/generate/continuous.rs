@@ -335,7 +335,7 @@ impl Engine {
                 self.batch_with_progress(&t.ids, pos, n, usize::from(last), None, |_, _| true)?;
             self.prefill_progress(r, n, t.start);
             r.uploaded_bytes = self.profiler.stats.uploaded_bytes;
-            r.misses = r.uploaded_bytes / EXPERT_BYTES as u64;
+            r.misses = self.profiler.stats.gpu_fills + self.profiler.stats.host_fills;
             r.hits = r.processed as u64 * (q::LAYERS * q::TOP) as u64 - r.misses;
             if last {
                 let now = Instant::now();
@@ -590,6 +590,7 @@ impl Engine {
         self.graph.verifying = false;
         let predictions = result?;
         let mut fills = [0u64; BATCH];
+        let mut transferred = [0u64; BATCH];
         if shared {
             let pool = self.graph.pages.as_mut().unwrap();
             pool.shared_steps += 1;
@@ -602,11 +603,12 @@ impl Engine {
                 for (i, &id) in l.latest.iter().enumerate() {
                     if std::mem::take(&mut l.cache.filled[id]) {
                         fills[owners[i / q::TOP]] += 1;
+                        transferred[owners[i / q::TOP]] += l.cache.stride as u64;
                     }
                 }
             }
             debug_assert_eq!(
-                fills.iter().sum::<u64>() * EXPERT_BYTES as u64,
+                transferred.iter().sum::<u64>(),
                 self.profiler.stats.uploaded_bytes
             );
         }
@@ -635,7 +637,7 @@ impl Engine {
                 total,
                 windows.iter().map(|w| w.accepted).sum(),
                 q::ms(start),
-                fills.iter().sum::<u64>() * EXPERT_BYTES as u64,
+                transferred.iter().sum::<u64>(),
             );
         }
         for (slot, w) in windows.iter().enumerate() {
@@ -677,7 +679,7 @@ impl Engine {
             let s = &self.profiler.stats;
             let cumulative = r.profile.is_some();
             let bytes = if shared {
-                fills[slot] * EXPERT_BYTES as u64
+                transferred[slot]
             } else if cumulative {
                 s.uploaded_bytes - r.decode_uploaded_bytes
             } else {
@@ -688,7 +690,13 @@ impl Engine {
             } else {
                 s.cpu_experts
             };
-            let misses = bytes / EXPERT_BYTES as u64 + cpu;
+            let misses = if shared {
+                fills[slot] + cpu
+            } else if cumulative {
+                s.gpu_fills + s.host_fills + s.cpu_experts - r.decode_misses
+            } else {
+                s.gpu_fills + s.host_fills + cpu
+            };
             let hits = (w.rows * q::TOP * q::LAYERS) as u64 - misses;
             r.uploaded_bytes += bytes;
             r.decode_uploaded_bytes += bytes;
