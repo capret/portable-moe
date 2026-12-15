@@ -121,12 +121,28 @@ class DeepSeekReferenceTests(unittest.TestCase):
                     check.check_decode_work(report | invalid)
             for invalid in [dict(budget_bytes=96), dict(hits=0), dict(resident_bytes=0),
                             dict(expert_uploaded_bytes=513), dict(expert_reused_bytes=257),
-                            dict(expert_resident_bytes=129), dict(expert_file_skips=1)]:
+                            dict(expert_resident_bytes=129), dict(expert_file_skips=1),
+                            dict(initial_budget_bytes=255), dict(expert_evictions=-1),
+                            dict(expert_recycled_matrices=3)]:
                 with self.assertRaisesRegex(ValueError, "cache counters"):
                     check.check_decode_work(report | {"weights": weights | invalid})
             check.check_decode_work(report | {"dispatch_pause_ms": 0, "peak_batch_dispatches": 6,
                                               "readbacks": 1, "weights": weights | dict(
                                                   hits=0, reused_bytes=0, resident_bytes=0, budget_bytes=0)})
+
+    def test_only_whole_evicted_experts_can_reuse_allocations(self):
+        size = 3 * 2304 * 5120 // 32 * 17
+        weights = dict(initial_budget_bytes=2 * size, budget_bytes=size, resident_bytes=size,
+                       uploaded_bytes=4 * size, expert_uploaded_bytes=4 * size, hits=0,
+                       reused_bytes=0, expert_evictions=2, expert_recycled_matrices=3)
+        report = dict(dispatches=4, readbacks=1, readback_bytes=512, submissions=2,
+                      peak_batch_dispatches=2, peak_projection_terms=4096,
+                      dispatch_pause_ms=0, weights=weights)
+        with redirect_stdout(StringIO()):
+            check.check_decode_work(report)
+            for count in [1, 2, 9]:
+                with self.assertRaisesRegex(ValueError, "cache counters"):
+                    check.check_decode_work(report | {"weights": weights | dict(expert_recycled_matrices=count)})
 
     def test_extension_rows_preserve_previous_hashes(self):
         np = check.np

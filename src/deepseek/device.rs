@@ -1,5 +1,5 @@
-//! Portable FP32 and integer workgroups. Only the weights and their original scales
-//! are resident. The host drives the dependency chain for this block check.
+//! Portable FP32 and integer workgroups for DeepSeek replay and decoding.
+//! Queue ordering keeps dependent projections and stream updates on device.
 mod cache;
 mod chunks;
 mod experts;
@@ -12,11 +12,17 @@ use anyhow::{Result, ensure};
 pub(super) use cache::{Cache as WeightCache, Key, WeightStats};
 pub(super) use chunks::Packed;
 pub(super) use experts::{EXPERT_BYTES, Part};
+pub(super) use transform::RoutedInput;
+
 use std::{
     cell::{Cell, OnceCell, RefCell},
     time::Duration,
 };
 use wgpu::*;
+
+fn carries_streams(layer: usize) -> bool {
+    (1..super::BLOCKS).contains(&layer) && super::engram::layout(layer).is_none()
+}
 
 // The largest incremental weight chunk is 10 MiB (1,024 BF16 head rows).
 pub(super) const CHUNK: usize = 1024;
@@ -68,6 +74,7 @@ pub struct Device {
     index: ComputePipeline,
     router: ComputePipeline,
     activate: ComputePipeline,
+    expert_input: ComputePipeline,
     normalize: ComputePipeline,
     transform: ComputePipeline,
     vectors: OnceCell<transform::Vectors>,
@@ -145,6 +152,7 @@ impl Device {
             index: pipeline("score_index"),
             router: pipeline("route"),
             activate: pipeline("expert_activation"),
+            expert_input: pipeline("expert_input"),
             normalize: pipeline("normalize_stream"),
             transform: pipeline("transform_heads"),
             vectors: OnceCell::new(),
@@ -213,7 +221,7 @@ impl Device {
         let bytes = (data.len() + scales.map_or(0, <[u8]>::len)) as u64;
         let shape = key.shape;
         let bits = key.bits;
-        self.weights.borrow_mut().get_or_upload(key, bytes, |_| {
+        self.weights.borrow_mut().get_or_upload(key, bytes, |_, _| {
             self.matrix("DeepSeek weight", shape, bits, data, scales)
         })
     }
@@ -228,7 +236,8 @@ impl Device {
         let bits = key.bits;
         self.weights
             .borrow_mut()
-            .get_or_upload(key, bytes, |retain| {
+            .get_or_upload(key, bytes, |retain, recycled| {
+                debug_assert!(recycled.is_none());
                 if retain {
                     return self.matrix("DeepSeek weight", [rows, cols], bits, data, scales);
                 }
@@ -253,36 +262,40 @@ impl Device {
             })
     }
 
-    fn stage(&self, slot: &mut Option<Buffer>, data: &[u8]) -> Result<Buffer> {
+    fn streaming_slot(&self, slot: &mut Option<Buffer>, size: usize) -> Result<Buffer> {
+        ensure!(
+            size > 0 && size.is_multiple_of(4),
+            "invalid streamed weight size"
+        );
         let mut work = self.work.get();
-        let size = data.len() as u64;
-        let buf = if let Some(buf) = slot.as_ref().filter(|b| b.size() >= size) {
-            ensure!(
-                size > 0 && size.is_multiple_of(4),
-                "invalid streamed weight size"
-            );
-            let mut copies = self.copies.borrow_mut();
-            let encoder = copies.get_or_insert_with(|| {
-                self.gpu
-                    .raw_device
-                    .create_command_encoder(&Default::default())
-            });
-            let mut view = self.belt.borrow_mut().write_buffer(
-                encoder,
-                buf,
-                0,
-                BufferSize::new(size).unwrap(),
-            );
-            view.slice(..).copy_from_slice(data);
+        let buf = if let Some(buf) = slot.as_ref().filter(|b| b.size() >= size as u64) {
             work.staging_reuses += 1;
             buf.clone()
         } else {
-            let buf = self.upload("DeepSeek streamed weight", data)?;
-            work.staging_bytes += size - slot.as_ref().map_or(0, Buffer::size);
+            let buf = try_storage(&self.gpu.raw_device, "DeepSeek streamed weight", size)?;
+            work.staging_bytes += buf.size() - slot.as_ref().map_or(0, Buffer::size);
             *slot = Some(buf.clone());
             buf
         };
         self.work.set(work);
+        Ok(buf)
+    }
+
+    fn stage(&self, slot: &mut Option<Buffer>, data: &[u8]) -> Result<Buffer> {
+        let buf = self.streaming_slot(slot, data.len())?;
+        let mut copies = self.copies.borrow_mut();
+        let encoder = copies.get_or_insert_with(|| {
+            self.gpu
+                .raw_device
+                .create_command_encoder(&Default::default())
+        });
+        let mut view = self.belt.borrow_mut().write_buffer(
+            encoder,
+            &buf,
+            0,
+            BufferSize::new(data.len() as u64).unwrap(),
+        );
+        view.slice(..).copy_from_slice(data);
         Ok(buf)
     }
 
@@ -304,22 +317,25 @@ impl Device {
                 groups,
                 count,
             }],
+            (0, true),
         )
     }
 
-    // All dispatches in a batch read the same input and constants. Copy
-    // each result before the next dispatch overwrites the output scratch.
+    // Several consecutive batches can accumulate independent chunks
+    // in readback before the final map. Only the first needs to upload x.
     fn run_batch(
         &self,
         pipeline: &ComputePipeline,
         x: &[f32],
         args: [u32; 4],
         jobs: &[Dispatch<'_>],
+        (pending, flush): (usize, bool),
     ) -> Result<Vec<f32>> {
         let count: usize = jobs.iter().map(|job| job.count).sum();
         ensure!(
             x.len() <= MAX_VALUES
-                && (1..=MAX_VALUES).contains(&count)
+                && count > 0
+                && pending + count <= MAX_VALUES
                 && jobs
                     .iter()
                     .all(|j| (1..=65535).contains(&j.groups) && j.count > 0),
@@ -327,10 +343,12 @@ impl Device {
         );
         let dev = &self.gpu.raw_device;
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.input, 0, bytemuck::cast_slice(x));
+        if pending == 0 {
+            queue.write_buffer(&self.input, 0, bytemuck::cast_slice(x));
+        }
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&args));
         let mut enc = dev.create_command_encoder(&Default::default());
-        let mut bytes = 0;
+        let mut bytes = (pending * 4) as u64;
         for job in jobs {
             let bindings = [
                 &self.input,
@@ -344,7 +362,7 @@ impl Device {
             enc.copy_buffer_to_buffer(&self.output, 0, &self.readback, bytes, size);
             bytes += size;
         }
-        self.submit(enc, jobs.len(), bytes)
+        self.submit(enc, jobs.len(), if flush { bytes } else { 0 })
     }
 
     fn encode(
@@ -481,14 +499,18 @@ impl Device {
             [m.cols as u32, m.rows as u32, m.bits, 1],
             [m.rows, 5 * m.rows],
         )?;
-        Ok(values
+        Ok(Self::wide_products(&values))
+    }
+
+    fn wide_products(values: &[f32]) -> Vec<f64> {
+        values
             .chunks_exact(5)
             .map(|row| {
                 let mantissa = row[..4].iter().fold(0i64, |n, &v| n * 65536 + v as i64);
                 // Two exponent biases, 7 + 23 fraction bits, 16 alignment bits.
                 mantissa as f64 * 2f64.powi(row[4] as i32 - (254 + 30 + 16))
             })
-            .collect())
+            .collect()
     }
 
     pub fn index_scores(&self, query: &[f32], keys: &Buffer, count: usize) -> Result<Vec<f32>> {

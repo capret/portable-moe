@@ -11,15 +11,16 @@ const PART_BYTES: usize = EXPERT_BYTES / 3;
 pub(super) struct Readers {
     pool: rayon::ThreadPool,
     buffers: RefCell<[Vec<u8>; 6]>,
+    uploads: RefCell<[wgpu::util::StagingBelt; 6]>,
 }
 
 enum Pending<'a> {
     Resident(Box<[Part<'static>; 3]>),
-    Read(mpsc::Receiver<Result<[Packed<'a>; 3]>>),
+    Read(mpsc::Receiver<Result<[Part<'a>; 3]>>),
 }
 
 impl Readers {
-    pub fn new() -> Result<Self> {
+    pub fn new(dev: &Device) -> Result<Self> {
         let threads = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(6);
@@ -30,6 +31,9 @@ impl Readers {
         Ok(Self {
             pool,
             buffers: RefCell::default(),
+            uploads: RefCell::new(std::array::from_fn(|_| {
+                wgpu::util::StagingBelt::new(dev.gpu.raw_device.clone(), EXPERT_BYTES as u64)
+            })),
         })
     }
 
@@ -38,27 +42,46 @@ impl Readers {
         dev: &Device,
         (root, source): (&Path, &Source),
         w: &Weights<'_>,
-        x: &[f32],
         order: [(usize, f32); 6],
         f: &math::Coefficients,
     ) -> Result<Vec<f32>> {
-        let mut gpu = dev.experts(x)?;
+        let mut gpu = dev.experts()?;
         let mut buffers = self.buffers.borrow_mut();
+        let mut uploads = self.uploads.borrow_mut();
+        let whole = dev.dispatch_pause_ms == 0;
         // This scope executes on the calling thread. All six tasks finish
         // before buffers can be reused, including on read or GPU errors.
         self.pool.in_place_scope(|scope| -> Result<()> {
             let mut pending = Vec::with_capacity(6);
-            for ((id, weight), buffer) in order.into_iter().zip(buffers.iter_mut()) {
-                let data = if let Some(hit) = gpu.resident(w.layer, id) {
+            for (((id, weight), buffer), belt) in order
+                .into_iter()
+                .zip(buffers.iter_mut())
+                .zip(uploads.iter_mut())
+            {
+                let data = if let Some(hit) = gpu.resident(w.layer, id, weight) {
                     Pending::Resident(Box::new(hit))
                 } else {
                     let (send, recv) = mpsc::sync_channel(1);
                     let sliced = source.sliced;
                     scope.spawn(move |_| {
-                        let result = read_expert(root, sliced, w, id, buffer).with_context(|| {
+                        // The original shards are already mapped. For a
+                        // whole transfer, stage straight from the selected
+                        // ranges without an intermediate host copy.
+                        let result = if whole && !sliced {
+                            Packed::expert(w, Some(id))
+                        } else {
+                            read_expert(root, sliced, w, id, buffer)
+                        }
+                        .with_context(|| {
                             format!("reading routed expert {id} in block {}", w.layer)
                         });
-                        let _ = send.send(result);
+                        let _ = send.send(result.map(|parts| {
+                            if whole {
+                                Part::stage(belt, parts)
+                            } else {
+                                parts.map(Part::File)
+                            }
+                        }));
                     });
                     Pending::Read(recv)
                 };
@@ -66,13 +89,18 @@ impl Readers {
             }
             for (id, weight, data) in pending {
                 let parts = match data {
-                    Pending::Read(recv) => recv.recv()??.map(Part::File),
+                    Pending::Read(recv) => recv.recv()??,
                     Pending::Resident(parts) => *parts,
                 };
                 gpu.routed(id, weight, parts)?;
             }
             Ok(())
         })?;
+        if whole {
+            for belt in uploads.iter_mut() {
+                belt.recall();
+            }
+        }
         gpu.finish(w, f)
     }
 }

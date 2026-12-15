@@ -7,7 +7,7 @@ mod projection;
 mod resident;
 use super::{
     BLOCKS, MAX_REPLAY, WIDTH,
-    device::{Device, WeightCache, WeightStats, Work},
+    device::{Device, RoutedInput, WeightCache, WeightStats, Work},
     engram, head,
     math::{self, bf, collapse, norm, quantize},
     weights::{self, Source, Weights},
@@ -74,7 +74,7 @@ struct Step {
     layers: Vec<LayerOutput>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct LayerOutput {
     experts: [usize; 6],
     weights: [f32; 6],
@@ -163,20 +163,14 @@ fn cpu_expert(w: &Weights<'_>, id: Option<usize>, x: &[f32], weight: f32) -> Res
     project("w2", &gate, WIDTH)
 }
 
-fn feed_forward(
-    gpu: Option<(&Device, &prefetch::Readers)>,
+fn cpu_feed_forward(
     root: &Path,
     source: &Source,
     w: &Weights<'_>,
     x: &[f32],
-    (ids, weights): ([usize; 6], [f32; 6]),
+    order: [(usize, f32); 6],
     (f, residual): (&math::Coefficients, &[f32]),
 ) -> Result<Vec<f32>> {
-    let mut order = std::array::from_fn::<_, 6, _>(|i| (ids[i], weights[i]));
-    order.sort_by_key(|&(id, _)| id);
-    if let Some((dev, readers)) = gpu {
-        return readers.run(dev, (root, source), w, x, order, f);
-    }
     let mut sum = vec![0.; WIDTH];
     for (id, weight) in order {
         let bytes;
@@ -237,51 +231,87 @@ impl Decoder<'_> {
         Ok(())
     }
 
-    fn layer(&mut self, layer: usize, streams: &[f32], pre: [f32; 4]) -> Result<LayerOutput> {
+    fn layer(
+        &mut self,
+        layer: usize,
+        previous: &mut LayerOutput,
+        capture: bool,
+    ) -> Result<LayerOutput> {
         let start = Instant::now();
         let source = Source::open_at(self.root, layer)?;
         let w = source.weights()?;
         let pos = self.tokens.len() - 1;
+        let pre = previous.next_pre;
+        let mut host;
         let residual = if layer == 0 {
-            embedding(self.root, &source, &w, self.tokens[pos], pos)?.repeat(4)
+            host = embedding(self.root, &source, &w, self.tokens[pos], pos)?.repeat(4);
+            &mut host
+        } else if engram::layout(layer).is_some() {
+            host = apply_engram(
+                self.compute,
+                self.root,
+                &source,
+                &previous.streams,
+                &self.tokens,
+            )?;
+            &mut host
         } else {
-            apply_engram(self.compute, self.root, &source, streams, &self.tokens)?
+            &mut previous.streams
         };
-        let a = self.compute.mixing(&w, "attn", &residual)?;
-        let (attention, residual, mut x) = if let Some(dev) = self.compute.0 {
-            self.cache
-                .device_layer(dev, &w, (&residual, pre), &a, pos)?
+        // Only the CPU path materializes the FFN input. On the device
+        // it must be consumed before another operation reuses the scratch.
+        enum Prepared<'a> {
+            Cpu(Vec<f32>, Vec<f32>),
+            Gpu(&'a Device, &'a prefetch::Readers),
+        }
+        let (
+            RoutedInput {
+                attention,
+                mixing: f,
+                logits,
+            },
+            prepared,
+        ) = if let Some((dev, readers)) = self.compute.0.zip(self.readers.as_ref()) {
+            let input = self
+                .cache
+                .device_layer(dev, &w, (residual, pre), pos, capture)?;
+            (input, Prepared::Gpu(dev, readers))
         } else {
-            let input = collapse(&residual, pre);
-            let attention = self.cache.append(self.compute, &w, &input, pos, false)?;
-            let residual = a.expand(&residual, &attention);
-            let x = norm(
-                &collapse(&residual, a.pre),
+            let a = projection::cpu_mixing(&w, "attn", residual)?;
+            let input = collapse(residual, pre);
+            let attention = self.cache.append(Compute::CPU, &w, &input, pos, false)?;
+            let streams = a.expand(residual, &attention);
+            let mut x = norm(
+                &collapse(&streams, a.pre),
                 &w.norm("ffn_norm.weight", WIDTH)?,
             );
-            (attention, residual, x)
+            let mixing = projection::cpu_mixing(&w, "ffn", &streams)?;
+            let logits = Compute::CPU.dense(&w, "ffn.gate.weight", &x, 384)?;
+            quantize(&mut x);
+            (
+                RoutedInput {
+                    attention,
+                    mixing,
+                    logits,
+                },
+                Prepared::Cpu(streams, x),
+            )
         };
         self.stages.attention_ms += ms(start);
         let start = Instant::now();
-        let f = self.compute.mixing(&w, "ffn", &residual)?;
-        let logits = self.compute.dense(&w, "ffn.gate.weight", &x, 384)?;
-        let (experts, weights) = if let Some(dev) = self.compute.0 {
-            dev.route(&logits, &w.vector(dev, "ffn.gate.bias", 384)?)?
-        } else {
-            route(&logits, &w.floats("ffn.gate.bias", 384)?)?
-        };
-        quantize(&mut x);
+        // The precise softplus and score normalization already run on
+        // the host. Select here too, avoiding a round trip for six IDs.
+        let (experts, weights) = route(&logits, &w.floats("ffn.gate.bias", 384)?)?;
+        let mut order = std::array::from_fn(|i| (experts[i], weights[i]));
+        order.sort_by_key(|&(id, _)| id);
         self.stages.routing_ms += ms(start);
         let start = Instant::now();
-        let streams = feed_forward(
-            self.compute.0.zip(self.readers.as_ref()),
-            self.root,
-            &source,
-            &w,
-            &x,
-            (experts, weights),
-            (&f, &residual),
-        )?;
+        let streams = match prepared {
+            Prepared::Cpu(residual, x) => {
+                cpu_feed_forward(self.root, &source, &w, &x, order, (&f, &residual))?
+            }
+            Prepared::Gpu(dev, readers) => readers.run(dev, (self.root, &source), &w, order, &f)?,
+        };
         self.stages.experts_ms += ms(start);
         ensure!(
             streams.iter().chain(&f.pre).all(|v| v.is_finite()),
@@ -307,21 +337,30 @@ impl Decoder<'_> {
                 .next_position(dev.gpu.memory_budget());
         }
         self.tokens.push(token);
-        let mut streams = Vec::new();
-        let mut pre = [1., 0., 0., 0.];
+        // The next ordinary block reads the previous streams together
+        // with its attention mixing products. Finalize each trace then.
+        let mut previous = LayerOutput {
+            next_pre: [1., 0., 0., 0.],
+            ..Default::default()
+        };
         let mut layers = Vec::new();
         for layer in 0..BLOCKS {
-            let mut block = self
-                .layer(layer, &streams, pre)
+            let block = self
+                .layer(layer, &mut previous, capture)
                 .with_context(|| format!("position {}, block {layer}", self.tokens.len() - 1))?;
-            pre = block.next_pre;
-            if capture {
-                streams.clone_from(&block.streams);
-                layers.push(block);
-            } else {
-                streams = std::mem::take(&mut block.streams);
+            if capture && layer > 0 {
+                layers.push(previous);
             }
+            previous = block;
         }
+        let pre = previous.next_pre;
+        let streams = if capture {
+            let streams = previous.streams.clone();
+            layers.push(previous);
+            streams
+        } else {
+            previous.streams
+        };
         Ok((streams, pre, layers))
     }
 
@@ -355,7 +394,7 @@ pub fn decode(root: &Path, prompt: Prompt<'_>, limit: usize, capture: bool) -> R
     generate(root, prompt, limit, capture, Compute::CPU)
 }
 
-/// Run the same greedy loop with device projections, attention and routing.
+/// Run the greedy loop with device attention, router logits and expert projections.
 /// Replay restores KV on the CPU. Both the initial and subsequent logits
 /// use the device, even when the caller requests just one prediction.
 pub fn decode_wgpu(
@@ -419,7 +458,7 @@ fn generate(
     let start = Instant::now();
     let mut decoder = Decoder {
         stages: Stages::default(),
-        readers: compute.0.map(|_| prefetch::Readers::new()).transpose()?,
+        readers: compute.0.map(prefetch::Readers::new).transpose()?,
         compute,
         root,
         cache: attention::Cache::new(),

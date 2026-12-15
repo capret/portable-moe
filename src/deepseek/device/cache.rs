@@ -15,6 +15,9 @@ pub struct Key {
     pub bits: u32,
 }
 
+// Fixed point, with each hit worth one and the recent history worth
+// less than four. A route unused for long enough gets a fresh start.
+const HIT: u32 = 256;
 const EXPERT_BYTES: u64 = super::experts::EXPERT_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,6 +63,7 @@ impl Key {
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct WeightStats {
+    pub initial_budget_bytes: u64,
     pub budget_bytes: u64,
     pub resident_bytes: u64,
     pub uploaded_bytes: u64,
@@ -70,6 +74,7 @@ pub struct WeightStats {
     pub expert_uploaded_bytes: u64,
     pub expert_file_skips: u64,
     pub expert_evictions: u64,
+    pub expert_recycled_matrices: u64,
 }
 
 pub struct Cache<T> {
@@ -80,19 +85,23 @@ pub struct Cache<T> {
     hot: HashSet<Route>,
     scores: HashMap<Route, (u32, usize)>,
     position: usize,
+    // Whole routed matrices have identical payload and scale sizes.
+    // Evictions within one layer may satisfy its pending admissions.
+    recycled: Vec<T>,
     head_free: u64,
     block_free: u64,
     pub stats: WeightStats,
 }
 
 // Unknown headroom means streaming. A user cap can only reduce retention.
-fn budget(sample: Option<MemoryBudget>, cap_mib: Option<u32>) -> u64 {
-    let Some(sample) = sample else { return 0 };
-    let free = sample
+fn headroom(sample: MemoryBudget) -> u64 {
+    sample
         .available()
-        .saturating_sub(u64::from(sample.reserve_mib()) << 20);
-    // Leave the adapter reserve plus a quarter of the remainder for
-    // transient uploads, KV history and concurrent users of this heap.
+        .saturating_sub(u64::from(sample.reserve_mib()) << 20)
+}
+
+fn budget(sample: Option<MemoryBudget>, cap_mib: Option<u32>) -> u64 {
+    let free = sample.map_or(0, headroom);
     (free / 4 * 3).min(u64::from(cap_mib.unwrap_or(u32::MAX)) << 20)
 }
 
@@ -117,9 +126,11 @@ impl<T: Clone> Cache<T> {
             hot: HashSet::new(),
             scores: HashMap::new(),
             position: 0,
+            recycled: Vec::new(),
             head_free,
             block_free,
             stats: WeightStats {
+                initial_budget_bytes: head_free + block_free,
                 budget_bytes: head_free + block_free,
                 ..Default::default()
             },
@@ -128,42 +139,58 @@ impl<T: Clone> Cache<T> {
 
     pub fn next_position(&mut self, sample: Option<MemoryBudget>) {
         self.position += 1;
-        if self.position.is_multiple_of(16) {
-            for (score, _) in self.scores.values_mut() {
-                *score /= 2;
-            }
-        }
-        // Never grow beyond the startup ceiling. On external memory
-        // pressure, release cold experts before another position runs.
+        self.scores.retain(|route, (score, _)| {
+            *score = *score * 3 / 4;
+            *score > 0 || self.hot.contains(route)
+        });
+        // Never exceed the startup plan. Include the unfilled head
+        // reservation when checking space for the next position.
+        debug_assert!(self.recycled.is_empty());
         if let Some(sample) = sample {
+            let spare = headroom(sample).saturating_sub(self.head_free);
+            if spare < self.block_free {
+                self.stats.budget_bytes -= self.block_free - spare;
+                self.block_free = spare;
+            }
             let reserve = u64::from(sample.reserve_mib()) << 20;
-            let mut need = reserve.saturating_sub(sample.available());
-            if need > 0 {
-                self.stats.budget_bytes -= self.block_free;
-                self.block_free = 0;
-                while need > 0 && !self.hot.is_empty() {
-                    let cold = self.coldest(None).unwrap();
-                    self.evict(cold);
-                    need = need.saturating_sub(EXPERT_BYTES);
-                    self.block_free -= EXPERT_BYTES;
-                    self.stats.budget_bytes -= EXPERT_BYTES;
-                }
+            let mut need = (reserve + self.head_free).saturating_sub(sample.available());
+            while need > 0 && !self.hot.is_empty() {
+                let cold = self.coldest(None).unwrap();
+                self.evict(cold, false);
+                need = need.saturating_sub(EXPERT_BYTES);
+                self.block_free -= EXPERT_BYTES;
+                self.stats.budget_bytes -= EXPERT_BYTES;
             }
         }
     }
 
-    fn coldest(&self, except_layer: Option<usize>) -> Option<Route> {
+    fn coldest(&self, current: Option<usize>) -> Option<Route> {
         self.hot
             .iter()
             .copied()
-            .filter(|r| Some(r.layer) != except_layer)
+            .filter(|r| {
+                current.is_none_or(|layer| {
+                    // Give a resident route one complete traversal to earn
+                    // its next hit. Early blocks must not displace a later
+                    // block just before it runs. Pressure bypasses this rule.
+                    let last = self.scores[r].1;
+                    r.layer != layer
+                        && (last + 1 < self.position
+                            || (last + 1 == self.position && r.layer < layer))
+                })
+            })
             .min_by_key(|r| (self.scores[r], *r))
     }
 
-    fn evict(&mut self, victim: Route) {
+    fn evict(&mut self, victim: Route, recycle: bool) {
         for key in victim.keys() {
-            let entry = self.entries.remove(&key);
-            debug_assert!(entry.is_some());
+            let entry = self
+                .entries
+                .remove(&key)
+                .expect("incomplete resident expert");
+            if recycle {
+                self.recycled.push(entry);
+            }
         }
         self.hot.remove(&victim);
         self.block_free += EXPERT_BYTES;
@@ -174,10 +201,10 @@ impl<T: Clone> Cache<T> {
 
     // Called before the layer's I/O tasks launch. Reserve three matrices
     // together. Never evict a route already scheduled by the same layer.
-    pub fn expert(&mut self, layer: usize, id: usize) -> Option<[T; 3]> {
+    pub fn expert(&mut self, layer: usize, id: usize, preferred: bool) -> Option<[T; 3]> {
         let route = Route { layer, id };
         let rank = self.scores.entry(route).or_default();
-        rank.0 += 1;
+        rank.0 += HIT;
         rank.1 = self.position;
         let score = rank.0;
         if self.hot.contains(&route) {
@@ -187,16 +214,17 @@ impl<T: Clone> Cache<T> {
             self.stats.expert_reused_bytes += EXPERT_BYTES;
             return Some(route.keys().map(|k| self.entries[&k].clone()));
         }
-        if score < 2 {
+        // Once the dense weights have had a full pass, fill empty slots
+        // with above-average routes. Only repeat visits can evict.
+        let warm = preferred && self.position > 1 && self.block_free >= EXPERT_BYTES;
+        if score <= HIT && !warm {
             return None;
         }
         if self.block_free < EXPERT_BYTES
             && let Some(cold) = self.coldest(Some(layer))
+            && score >= self.scores[&cold].0
         {
-            let (uses, last) = self.scores[&cold];
-            if score > uses || (score == uses && last + 1 < self.position) {
-                self.evict(cold);
-            }
+            self.evict(cold, true);
         }
         if self.block_free >= EXPERT_BYTES {
             self.block_free -= EXPERT_BYTES;
@@ -209,7 +237,7 @@ impl<T: Clone> Cache<T> {
         &mut self,
         key: Key,
         bytes: u64,
-        upload: impl FnOnce(bool) -> Result<T>,
+        upload: impl FnOnce(bool, Option<T>) -> Result<T>,
     ) -> Result<T> {
         let routed = key.name.starts_with("ffn.experts.");
         if let Some(value) = self.entries.get(&key) {
@@ -233,7 +261,14 @@ impl<T: Clone> Cache<T> {
             Some(route) => self.hot.contains(&route),
             None => bytes <= *free && (!routed || self.seen_experts.contains(&key)),
         };
-        let value = upload(retain)?;
+        let slot = if retain && whole.is_some() {
+            self.recycled.pop()
+        } else {
+            None
+        };
+        let recycled = slot.is_some();
+        let value = upload(retain, slot)?;
+        self.stats.expert_recycled_matrices += u64::from(recycled);
         self.stats.uploaded_bytes += bytes;
         if routed {
             self.stats.expert_uploaded_bytes += bytes;
@@ -311,7 +346,7 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                let value = c.get_or_upload(k, MIB, |_| Ok(n + 10 * i))?;
+                let value = c.get_or_upload(k, MIB, |_, _| Ok(n + 10 * i))?;
                 assert_eq!(value, if n == 2 { n + 10 * i } else { n });
             }
         }
@@ -325,12 +360,12 @@ mod tests {
     fn replay_avoids_one_use_blocks_and_failed_uploads_are_never_cached() -> Result<()> {
         let mut c = Cache::new(Some(memory()), Some(10), true, false);
         assert!(
-            c.get_or_upload(key(None, 0), MIB, |_| anyhow::bail!("failed"))
+            c.get_or_upload(key(None, 0), MIB, |_, _| anyhow::bail!("failed"))
                 .is_err()
         );
         for i in 0..2 {
-            assert_eq!(c.get_or_upload(key(Some(0), 0), MIB, |_| Ok(i))?, i);
-            assert_eq!(c.get_or_upload(key(None, 0), MIB, |_| Ok(i))?, 0);
+            assert_eq!(c.get_or_upload(key(Some(0), 0), MIB, |_, _| Ok(i))?, i);
+            assert_eq!(c.get_or_upload(key(None, 0), MIB, |_, _| Ok(i))?, 0);
         }
         assert_eq!(c.stats.hits, 1);
         assert_eq!(c.stats.uploaded_bytes, 3 * MIB);
@@ -338,13 +373,13 @@ mod tests {
     }
 
     fn visit(c: &mut Cache<usize>, route: Route) -> Result<bool> {
-        if let Some(hit) = c.expert(route.layer, route.id) {
+        if let Some(hit) = c.expert(route.layer, route.id, false) {
             assert_eq!(hit, [1, 3, 2]);
             return Ok(true);
         }
         for (k, part) in route.keys().into_iter().zip([1, 3, 2]) {
             assert_eq!(k.whole_route(), Some(route));
-            c.get_or_upload(k, EXPERT_BYTES / 3, |_| Ok(part))?;
+            c.get_or_upload(k, EXPERT_BYTES / 3, |_, _| Ok(part))?;
         }
         Ok(false)
     }
@@ -380,6 +415,84 @@ mod tests {
     }
 
     #[test]
+    fn additional_samples_never_raise_the_startup_ceiling() -> Result<()> {
+        let mut c = Cache::new(Some(memory()), Some(2400), false, true);
+        let route = Route { layer: 2, id: 3 };
+        c.next_position(Some(memory()));
+        assert_eq!(c.stats.budget_bytes, 2304 * MIB);
+        assert!(c.expert(route.layer, route.id, true).is_none());
+        assert!(c.hot.is_empty());
+        c.next_position(None);
+        assert_eq!(c.stats.budget_bytes, c.stats.initial_budget_bytes);
+        c.next_position(Some(memory()));
+        assert_eq!(c.stats.budget_bytes, 2304 * MIB);
+        assert!(!visit(&mut c, route)?);
+        assert!(visit(&mut c, route)?);
+        assert_eq!(c.stats.budget_bytes, c.block_free + EXPERT_BYTES);
+        for cap in [Some(0), None] {
+            let mut disabled = Cache::new(cap.map(|_| memory()), cap, false, true);
+            for _ in 0..3 {
+                disabled.next_position(Some(memory()));
+                assert!(!visit(&mut disabled, route)?);
+            }
+            assert_eq!(disabled.stats.budget_bytes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_slots_do_not_evict_until_a_repeat_and_recycle_only_complete_groups() -> Result<()> {
+        let mut c = Cache::new(Some(memory()), Some(18), false, true);
+        let a = Route { layer: 1, id: 22 };
+        let b = Route { layer: 2, id: 33 };
+        c.next_position(None);
+        c.next_position(None);
+        assert!(c.expert(a.layer, a.id, true).is_none());
+        assert!(c.hot.contains(&a));
+        for (k, part) in a.keys().into_iter().zip([1, 3, 2]) {
+            c.get_or_upload(k, EXPERT_BYTES / 3, |retain, recycled| {
+                assert!(retain && recycled.is_none());
+                Ok(part)
+            })?;
+        }
+        assert!(c.expert(b.layer, b.id, true).is_none());
+        assert!(c.hot.contains(&a));
+        c.next_position(None);
+        assert!(!visit(&mut c, b)?);
+        assert_eq!(c.stats.expert_recycled_matrices, 3);
+        assert!(c.recycled.is_empty());
+        assert_eq!(c.stats.expert_evictions, 1);
+        assert!(visit(&mut c, b)?);
+        Ok(())
+    }
+
+    #[test]
+    fn early_layers_cannot_displace_a_pending_hit() -> Result<()> {
+        let mut c = Cache::new(Some(memory()), Some(18), false, true);
+        let early = Route { layer: 0, id: 4 };
+        let late = Route { layer: 39, id: 4 };
+        c.next_position(None);
+        assert!(!visit(&mut c, late)?);
+        c.next_position(None);
+        assert!(!visit(&mut c, early)?);
+        assert!(!visit(&mut c, late)?);
+        c.next_position(None);
+        assert!(!visit(&mut c, early)?);
+        assert!(visit(&mut c, late)?);
+        assert_eq!(c.stats.expert_evictions, 0);
+        for _ in 0..32 {
+            c.next_position(None);
+        }
+        assert!(!c.scores.contains_key(&early));
+        assert!(!visit(&mut c, early)?);
+        assert!(c.hot.contains(&late));
+        c.next_position(None);
+        assert!(!visit(&mut c, early)?);
+        assert!(c.hot.contains(&early));
+        Ok(())
+    }
+
+    #[test]
     fn whole_expert_is_never_partially_admitted() -> Result<()> {
         let mut c = Cache::new(Some(memory()), Some(17), false, true);
         for _ in 0..20 {
@@ -398,7 +511,7 @@ mod tests {
             for id in [9, 12] {
                 let mut k = key(Some(1), 0);
                 k.name = format!("ffn.experts.{id}.w1");
-                assert_eq!(c.get_or_upload(k, MIB, |_| Ok((id, i)))?, (id, i.min(1)));
+                assert_eq!(c.get_or_upload(k, MIB, |_, _| Ok((id, i)))?, (id, i.min(1)));
             }
         }
         assert_eq!(c.stats.hits, 2);

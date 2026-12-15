@@ -112,6 +112,23 @@ fn rotary_pairs_leave_head_prefix_intact() {
 }
 
 #[test]
+fn packed_streams_preserve_bf16_bits_and_check_both_halves() {
+    let mut pairs = vec![0.; 2 * WIDTH];
+    pairs[0] = f32::from_bits(0x0000_bf80);
+    pairs[WIDTH + 1] = f32::from_bits(0x4000_8000);
+    let s = super::unpack_streams(&pairs).unwrap();
+    assert_eq!(s[0], -1.);
+    assert_eq!(s[WIDTH].to_bits(), 0);
+    assert_eq!(s[2 * WIDTH + 1].to_bits(), (-0f32).to_bits());
+    assert_eq!(s[3 * WIDTH + 1], 2.);
+    for invalid in [0x0000_7f80, 0xff80_0000, 0x7fc0_0000, 0x0000_ffc0] {
+        pairs[1] = f32::from_bits(invalid);
+        assert!(super::unpack_streams(&pairs).is_err());
+    }
+    assert!(super::unpack_streams(&pairs[..WIDTH]).is_err());
+}
+
+#[test]
 fn packed_stream_coefficients_follow_cpu_update_order() {
     let streams: Vec<_> = (0..4 * WIDTH)
         .map(|i| bf((i % 1777) as f32 / 731. - 1.))

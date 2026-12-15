@@ -23,4 +23,4 @@ Keep raw output under `artifacts/results/`. Each published CSV contains the comp
 
 ## DeepSeek on the RX 9070 XT
 
-The [DeepSeek-V4.1-Flash report](../guides/deepseek.md#incremental-results) measures five predictions on a sliced checkpoint and checks the results against the Rust CPU decoder. It compares two portable-moe builds. Its timing includes a separate process startup and trace capture for each trial.
+The [DeepSeek-V4.1-Flash report](../guides/deepseek.md#incremental-results) measures five predictions on a sliced checkpoint and checks the results against the Rust CPU decoder. It compares four trials per build with the same adaptive memory budget. Process time includes startup and trace capture. Decode throughput covers only the four feedback steps in each trial. The report includes mapped readbacks, expert reuse and weight transfer volume.

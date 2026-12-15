@@ -3,8 +3,8 @@
 use super::super::{
     BLOCKS, WIDTH, WINDOW,
     compression::{self as c, HEAD, INDEX_HEAD, PairInput},
-    device::Device,
-    math::{Coefficients, Rotary, bf, exp32, norm, quantize},
+    device::{Device, RoutedInput},
+    math::{Rotary, bf, exp32, norm, quantize},
     shared,
     weights::Weights,
 };
@@ -36,12 +36,22 @@ impl Compressed {
         rope: &Rotary,
         pos: usize,
     ) -> Result<()> {
-        let values = compute.dense(w, "attn.compressor.wkv.weight", x, HEAD)?;
-        let (values, first) = if shared::ratio(w.layer) == 2 {
-            let pair = PairInput {
-                values,
-                logits: compute.dense(w, "attn.compressor.wgate.weight", x, HEAD)?,
+        let needs_pair = shared::ratio(w.layer) == 2;
+        let (values, logits) = if needs_pair && let Some(dev) = compute.0 {
+            let mut values = dev.compressor_projections(w, x)?;
+            let logits = values.split_off(HEAD);
+            (values, logits)
+        } else {
+            let values = compute.dense(w, "attn.compressor.wkv.weight", x, HEAD)?;
+            let logits = if needs_pair {
+                compute.dense(w, "attn.compressor.wgate.weight", x, HEAD)?
+            } else {
+                Vec::new()
             };
+            (values, logits)
+        };
+        let (values, first) = if needs_pair {
+            let pair = PairInput { values, logits };
             let Some(previous) = self.pending.take() else {
                 self.pending = Some(pair);
                 return Ok(());
@@ -50,25 +60,19 @@ impl Compressed {
         } else {
             (values.into_iter().map(bf).collect(), pos)
         };
-        let mut latent = if let Some(dev) = compute.0 {
-            dev.normalize_aux(w, "attn.compressor.norm.weight", &values)?
+        let (mut latent, mut key) = if let Some(dev) = compute.0 {
+            dev.compressed_pair(w, &values, rope, first)?
         } else {
-            norm(&values, &w.norm("attn.compressor.norm.weight", HEAD)?)
-        };
-        let key: Vec<_> = compute
-            .dense(w, "attn.indexer.wk.weight", &latent, INDEX_HEAD)?
-            .into_iter()
-            .map(bf)
-            .collect();
-        let mut key = if let Some(dev) = compute.0 {
-            let key = dev.normalize_aux(w, "attn.indexer.k_norm.weight", &key)?;
-            latent = dev.rotate_aux(&latent, HEAD, rope, first)?;
-            dev.rotate_aux(&key, INDEX_HEAD, rope, first)?
-        } else {
+            let mut latent = norm(&values, &w.norm("attn.compressor.norm.weight", HEAD)?);
+            let key: Vec<_> = compute
+                .dense(w, "attn.indexer.wk.weight", &latent, INDEX_HEAD)?
+                .into_iter()
+                .map(bf)
+                .collect();
             let mut key = norm(&key, &w.norm("attn.indexer.k_norm.weight", INDEX_HEAD)?);
-            rope.rotate::<INDEX_HEAD>(&mut key, first, false);
             rope.rotate::<HEAD>(&mut latent, first, false);
-            key
+            rope.rotate::<INDEX_HEAD>(&mut key, first, false);
+            (latent, key)
         };
         c::quantize_index(&mut key);
         let packed = c::pack_latent(&mut latent);
@@ -167,10 +171,10 @@ impl Cache {
         &mut self,
         dev: &Device,
         w: &Weights<'_>,
-        input: (&[f32], [f32; 4]),
-        a: &Coefficients,
+        input: (&mut Vec<f32>, [f32; 4]),
         pos: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        capture: bool,
+    ) -> Result<RoutedInput> {
         let owner = shared::source_for(w.layer)?;
         let rope = Rotary::new(owner.is_some());
         let refresh = shared::index_for(w.layer)? == Some(w.layer);
@@ -186,7 +190,7 @@ impl Cache {
         if state.ring.is_none() {
             state.ring = Some(dev.local_window(&w.floats("attn.attn_sink", 64)?)?);
         }
-        let (x, latent) = dev.prepare_attention(
+        let (a, x, latent) = dev.prepare_attention(
             w,
             input,
             state.ring.as_ref().unwrap(),
@@ -217,11 +221,11 @@ impl Cache {
             .map(History::selection);
         dev.finish_attention(
             w,
-            a,
+            &a,
             self.0[w.layer].ring.as_ref().unwrap(),
             pos,
             &rope,
-            selection,
+            (selection, capture),
         )
     }
 

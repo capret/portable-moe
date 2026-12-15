@@ -1,6 +1,6 @@
 //! Device intermediates for one incremental attention block. The residual
-//! remains available for the following expert pass. Only KV owners need
-//! the normalized token on the host for the compressor.
+//! stays on the GPU between ordinary layers. Both stream projections
+//! return wide products and the inputs for the ordered host RMS reduction.
 use super::{
     CHUNK, Device, Key, MAX_VALUES, Packed,
     chunks::{Batch, batch_limits},
@@ -9,13 +9,42 @@ use super::{
 use crate::deepseek::{
     WIDTH, WINDOW,
     compression::{HEAD, TOPK},
-    math::{Coefficients, Rotary},
+    math::{Coefficients, Mixing, Rotary},
     shared::Selection,
     weights::Weights,
 };
 use anyhow::{Result, ensure};
 use safetensors::Dtype;
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, ComputePipeline};
+
+const MIX_WORDS: usize = 24 * 5;
+const PACKED: usize = 2 * WIDTH;
+
+// Restore stream order before the host computes the sum of squares.
+pub(super) fn unpack_streams(words: &[f32]) -> Result<Vec<f32>> {
+    ensure!(words.len() == PACKED, "missing packed DeepSeek streams");
+    let mut values = vec![0.; 4 * WIDTH];
+    for (src, dst) in words
+        .chunks_exact(WIDTH)
+        .zip(values.chunks_exact_mut(2 * WIDTH))
+    {
+        for (i, &word) in src.iter().enumerate() {
+            dst[i] = f32::from_bits(word.to_bits() << 16);
+            dst[i + WIDTH] = f32::from_bits(word.to_bits() & 0xffff0000);
+        }
+    }
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "nonfinite residual stream"
+    );
+    Ok(values)
+}
+
+pub struct RoutedInput {
+    pub attention: Vec<f32>,
+    pub mixing: Coefficients,
+    pub logits: Vec<f32>,
+}
 
 pub(super) struct Vectors {
     residual: Buffer,
@@ -32,11 +61,15 @@ impl Vectors {
     fn new(dev: &Device) -> Result<Self> {
         let gpu = &dev.gpu.raw_device;
         Ok(Self {
-            residual: try_storage(gpu, "four input streams", 4 * WIDTH * 4)?,
+            residual: try_storage(
+                gpu,
+                "four streams and packed copy",
+                (4 * WIDTH + PACKED) * 4,
+            )?,
             coeff: try_storage(gpu, "stream coefficients and update", (24 + WIDTH) * 4)?,
             forward: try_storage(gpu, "forward rotation", 64 * 4)?,
             inverse: try_storage(gpu, "inverse rotation", 64 * 4)?,
-            a: try_storage(gpu, "attention A", MAX_VALUES * 4)?,
+            a: try_storage(gpu, "attention A", (7 * WIDTH).max(MAX_VALUES) * 4)?,
             b: try_storage(gpu, "attention B", MAX_VALUES * 4)?,
             c: try_storage(gpu, "attention latent", 1280 * 4)?,
             params: std::array::from_fn(|_| {
@@ -154,10 +187,31 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
+    fn mixing(&mut self, mix: &Mixing, out: &Buffer) {
+        let m = &mix.projection;
+        self.terms += m.cols * m.rows;
+        self.bytes += m.cols * m.rows * 4;
+        self.dispatch(
+            &self.dev.fixed,
+            [&self.v.residual, &m.data, &m.scales, out],
+            [m.cols as u32, m.rows as u32, m.bits, 1],
+            m.rows,
+        );
+    }
+
     fn read(&mut self, buf: &Buffer, count: usize) {
+        self.read_from(buf, 0, count);
+    }
+
+    fn read_from(&mut self, buf: &Buffer, start: usize, count: usize) {
         let size = (count * 4) as u64;
-        self.enc
-            .copy_buffer_to_buffer(buf, 0, &self.dev.readback, self.read, size);
+        self.enc.copy_buffer_to_buffer(
+            buf,
+            (start * 4) as u64,
+            &self.dev.readback,
+            self.read,
+            size,
+        );
         self.read += size;
     }
 
@@ -255,23 +309,28 @@ impl Device {
         Ok(())
     }
 
-    // A and B hold the normalized token and the quantized query latent
-    // respectively at the handoff to optional host-side compression.
+    // Embedding and Engram start with host streams. Other blocks consume
+    // the preceding expert output in place. Their read also completes
+    // the previous layer's diagnostic trace.
     pub fn prepare_attention(
         &self,
         w: &Weights<'_>,
-        (streams, pre): (&[f32], [f32; 4]),
+        (streams, pre): (&mut Vec<f32>, [f32; 4]),
         ring: &Buffer,
         pos: usize,
         rope: &Rotary,
         (read_shared, read_index): (bool, bool),
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
+    ) -> Result<(Coefficients, Vec<f32>, Vec<f32>)> {
+        let resident = super::carries_streams(w.layer);
         ensure!(
-            streams.len() == 4 * WIDTH && ring.size() as usize == super::SINK_OFFSET + 64 * 4,
+            streams.len() == (if resident { 0 } else { 4 * WIDTH })
+                && ring.size() as usize == super::SINK_OFFSET + 64 * 4,
             "invalid attention input"
         );
         let v = self.vectors()?;
-        self.write(&v.residual, streams);
+        if !resident {
+            self.write(&v.residual, streams);
+        }
         self.write(&v.coeff, &pre);
         self.write(&v.forward, rope.factors(pos, false).as_flattened());
         let mut pass = Pass::new(self, v);
@@ -314,19 +373,27 @@ impl Device {
 
         let mut pass = Pass::new(self, v);
         pass.transform(&v.c, &v.b, [1280, 1280], None, true, 0);
+        let mix = Mixing::load(self, w, "attn")?;
+        pass.mixing(&mix, &self.output);
+        pass.read(&self.output, MIX_WORDS);
+        if resident {
+            pass.read_from(&v.residual, 4 * WIDTH, PACKED);
+        }
         if read_shared {
             pass.read(&v.a, WIDTH);
             if read_index {
                 pass.read(&v.b, 1280);
             }
         }
-        let mut x = pass.submit()?;
-        let latent = if read_index {
-            x.split_off(WIDTH)
-        } else {
-            Vec::new()
-        };
-        Ok((x, latent))
+        let values = pass.submit()?;
+        let (dot, mut rest) = values.split_at(MIX_WORDS);
+        if resident {
+            *streams = unpack_streams(&rest[..PACKED])?;
+            rest = &rest[PACKED..];
+        }
+        let a = mix.finish(streams, &Self::wide_products(dot));
+        let (x, latent) = rest.split_at(if read_shared { WIDTH } else { 0 });
+        Ok((a, x.to_vec(), latent.to_vec()))
     }
 
     pub fn finish_attention(
@@ -336,8 +403,8 @@ impl Device {
         ring: &Buffer,
         pos: usize,
         rope: &Rotary,
-        selection: Option<Selection<'_>>,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        (selection, capture): (Option<Selection<'_>>, bool),
+    ) -> Result<RoutedInput> {
         let v = self.vectors()?;
         self.projection(w, "attn.wq_b", [64 * HEAD, 1280, 1], &v.b, &v.a)?;
         let (count, first) = window_layout(pos + 1);
@@ -392,32 +459,103 @@ impl Device {
             0,
             (WIDTH * 4 * 4) as u64,
         );
-        pass.read(&v.a, 5 * WIDTH);
-        pass.read(&self.output, WIDTH);
-        let mut x = pass.submit()?;
-        let attention = x.split_off(5 * WIDTH);
-        let streams = x.split_off(WIDTH);
-        Ok((attention, streams, x))
+        // Project from the unquantized input. The fourth dispatch leaves
+        // rounded FP8 values and integer FP4 coordinates in self.input.
+        let mix = Mixing::load(self, w, "ffn")?;
+        pass.mixing(&mix, &v.b);
+        let gate = w.unscaled(self, "ffn.gate.weight", [384, WIDTH], Dtype::BF16)?;
+        pass.terms += WIDTH * 384;
+        pass.bytes += WIDTH * 384 * 2;
+        pass.dispatch(
+            &self.fixed,
+            [&v.a, &gate.data, &gate.scales, &v.c],
+            [WIDTH as u32, 384, 16, 0],
+            384,
+        );
+        pass.dispatch(
+            &self.expert_input,
+            [&v.a, &self.empty, &self.empty, &self.input],
+            [0, WIDTH as u32, 0, 0],
+            WIDTH / 32,
+        );
+        pass.read(&v.b, MIX_WORDS);
+        pass.read_from(&v.a, 5 * WIDTH, PACKED);
+        pass.read(&v.c, 384);
+        if capture {
+            pass.read(&self.output, WIDTH);
+        }
+        let values = pass.submit()?;
+        let (dot, rest) = values.split_at(MIX_WORDS);
+        let (words, rest) = rest.split_at(PACKED);
+        let (logits, attention) = rest.split_at(384);
+        let streams = unpack_streams(words)?;
+        Ok(RoutedInput {
+            attention: attention.to_vec(),
+            mixing: mix.finish(&streams, &Self::wide_products(dot)),
+            logits: logits.to_vec(),
+        })
     }
 
-    // Small compressed KV/index vectors must return to the host for
-    // pair pooling, FP4 packing, and candidate selection. Leave B intact.
-    pub fn normalize_aux(&self, w: &Weights<'_>, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+    // Pooling uses host FP64 exponentials. The resulting 512 values
+    // stay on device through both norms, the index projection and RoPE.
+    // B still belongs to the query projection.
+    pub fn compressed_pair(
+        &self,
+        w: &Weights<'_>,
+        values: &[f32],
+        rope: &Rotary,
+        pos: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        use crate::deepseek::compression::INDEX_HEAD;
+        ensure!(values.len() == HEAD, "invalid compressed latent");
         let v = self.vectors()?;
-        ensure!(
-            matches!(x.len(), 128 | 512),
-            "invalid compressed normalization"
-        );
-        self.write(&self.input, x);
+        let m = w.unscaled(
+            self,
+            "attn.indexer.wk.weight",
+            [INDEX_HEAD, HEAD],
+            Dtype::BF16,
+        )?;
+        self.write(&self.input, values);
+        self.write(&v.forward, rope.factors(pos, false).as_flattened());
         let mut pass = Pass::new(self, v);
         pass.norm(
             &self.input,
-            &self.norm_weight(w, name, x.len())?,
-            &self.output,
+            &self.norm_weight(w, "attn.compressor.norm.weight", HEAD)?,
+            &v.a,
             0,
         );
-        pass.read(&self.output, x.len());
-        pass.submit()
+        pass.bytes += INDEX_HEAD * HEAD * 2;
+        pass.terms += INDEX_HEAD * HEAD;
+        pass.dispatch(
+            &self.fixed,
+            [&v.a, &m.data, &m.scales, &v.c],
+            [HEAD as u32, 0, 16, 2],
+            INDEX_HEAD,
+        );
+        pass.norm(
+            &v.c,
+            &self.norm_weight(w, "attn.indexer.k_norm.weight", INDEX_HEAD)?,
+            &self.input,
+            0,
+        );
+        if self.dispatch_pause_ms != 0 {
+            pass.submit()?;
+            pass = Pass::new(self, v);
+        }
+        pass.transform(&v.a, &self.output, [HEAD, HEAD], Some(&v.forward), false, 0);
+        pass.transform(
+            &self.input,
+            &v.c,
+            [INDEX_HEAD, INDEX_HEAD],
+            Some(&v.forward),
+            false,
+            0,
+        );
+        pass.read(&self.output, HEAD);
+        pass.read(&v.c, INDEX_HEAD);
+        let mut kv = pass.submit()?;
+        let key = kv.split_off(HEAD);
+        Ok((kv, key))
     }
 
     pub fn rotate_aux(
@@ -447,11 +585,15 @@ impl Device {
         pass.submit()
     }
 
-    // The last expert writes to self.output. Append stream expansion to
-    // that submission and read only the streams needed by the next block.
-    pub(super) fn expand_ffn(&self, enc: &mut CommandEncoder, f: &Coefficients) -> Result<u64> {
+    // Hand off all streams to the next block without a host round trip.
+    // Engram and the vocabulary head still require host-side values.
+    pub(super) fn expand_ffn(
+        &self,
+        enc: &mut CommandEncoder,
+        f: &Coefficients,
+        carry: bool,
+    ) -> Result<u64> {
         let v = self.vectors()?;
-        let bytes = (4 * WIDTH * 4) as u64;
         self.write(&v.coeff, &f.packed());
         enc.copy_buffer_to_buffer(&self.output, 0, &v.coeff, 24 * 4, (WIDTH * 4) as u64);
         self.gpu.queue.write_buffer(
@@ -465,8 +607,20 @@ impl Device {
             [&v.residual, &self.empty, &v.coeff, &v.a, &self.params],
             1,
         );
-        enc.copy_buffer_to_buffer(&v.a, (WIDTH * 4) as u64, &self.readback, 0, bytes);
-        Ok(bytes)
+        if carry {
+            enc.copy_buffer_to_buffer(
+                &v.a,
+                (WIDTH * 4) as u64,
+                &v.residual,
+                0,
+                ((4 * WIDTH + PACKED) * 4) as u64,
+            );
+            Ok(0)
+        } else {
+            let bytes = (PACKED * 4) as u64;
+            enc.copy_buffer_to_buffer(&v.a, (5 * WIDTH * 4) as u64, &self.readback, 0, bytes);
+            Ok(bytes)
+        }
     }
 }
 

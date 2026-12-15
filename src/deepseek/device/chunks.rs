@@ -113,6 +113,36 @@ impl Batch {
 }
 
 impl Device {
+    pub fn compressor_projections(
+        &self,
+        w: &crate::deepseek::weights::Weights<'_>,
+        x: &[f32],
+    ) -> Result<Vec<f32>> {
+        use crate::deepseek::{WIDTH, compression::HEAD};
+        let shape = [HEAD, WIDTH];
+        let load = |name: &str| -> Result<Chunk<'_>> {
+            Ok(Chunk {
+                key: Key {
+                    layer: Some(w.layer),
+                    name: name.into(),
+                    first: 0,
+                    shape,
+                    bits: 16,
+                },
+                data: w.bytes(name, &shape, safetensors::Dtype::BF16)?,
+                scales: None,
+            })
+        };
+        self.project_chunks(
+            x,
+            [
+                load("attn.compressor.wkv.weight")?,
+                load("attn.compressor.wgate.weight")?,
+            ]
+            .into_iter(),
+        )
+    }
+
     pub fn project_bf16(
         &self,
         layer: Option<usize>,
@@ -156,8 +186,11 @@ impl Device {
         );
         let mut chunks = chunks.peekable();
         let mut output = Vec::new();
+        let mut pending = 0;
+        let mut in_flight = 0;
         while let Some(first) = chunks.peek() {
             let bits = first.key.bits;
+            let previous = self.weights.borrow().stats.uploaded_bytes;
             let mut batch = Batch::default();
             let mut matrices = Vec::new();
             while let Some(chunk) = chunks.peek() {
@@ -167,7 +200,8 @@ impl Device {
                     cols == x.len() && (1..=CHUNK).contains(&rows),
                     "invalid projection chunk"
                 );
-                if bits != chunk.key.bits
+                if pending + batch.rows + rows > MAX_VALUES
+                    || bits != chunk.key.bits
                     || !batch.fits(rows, cols, bytes, self.dispatch_pause_ms != 0)
                 {
                     break;
@@ -188,12 +222,27 @@ impl Device {
             // op.y is the input group stride. Even a short final dispatch
             // uses input group zero. These outputs need FP32, so use WGSL's
             // existing ties-to-even conversion instead of copying five digits.
+            // Bound transient allocations when the head is streamed. A
+            // resident head needs only four maps for 129,280 predictions.
+            let uploaded = self.weights.borrow().stats.uploaded_bytes;
+            in_flight += uploaded - previous;
+            let flush = self.dispatch_pause_ms != 0
+                || in_flight >= 96 << 20
+                || pending + batch.rows + CHUNK > MAX_VALUES
+                || chunks.peek().is_none();
             let values = self.run_batch(
                 &self.fixed,
                 x,
                 [x.len() as u32, CHUNK as u32, bits, 0],
                 &jobs,
+                (pending, flush),
             )?;
+            if flush {
+                pending = 0;
+                in_flight = 0;
+            } else {
+                pending += batch.rows;
+            }
             let mut work = self.work.get();
             work.peak_projection_terms = work.peak_projection_terms.max(batch.terms);
             self.work.set(work);

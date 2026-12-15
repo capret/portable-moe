@@ -127,35 +127,27 @@ impl Compute<'_> {
             })
             .collect())
     }
+}
 
-    pub(super) fn mixing(
-        self,
-        w: &Weights<'_>,
-        part: &str,
-        x: &[f32],
-    ) -> Result<math::Coefficients> {
-        if let Some(dev) = self.0 {
-            return math::Mixing::load(dev, w, part)?.compute(dev, x);
-        }
-        let raw = w.bytes(&format!("hc_{part}_fn"), &[24, 4 * WIDTH], Dtype::F32)?;
-        let dot: Vec<_> = raw
-            .chunks_exact(4 * x.len())
-            .map(|row| {
-                row.chunks_exact(4)
-                    .zip(x)
-                    .map(|(bytes, &v)| {
-                        f64::from(f32::from_le_bytes(bytes.try_into().unwrap())) * f64::from(v)
-                    })
-                    .sum::<f64>()
-            })
-            .collect();
-        Ok(math::coefficients(
-            x,
-            &dot,
-            &w.floats(&format!("hc_{part}_scale"), 3)?,
-            &w.floats(&format!("hc_{part}_base"), 24)?,
-        ))
-    }
+pub(super) fn cpu_mixing(w: &Weights<'_>, part: &str, x: &[f32]) -> Result<math::Coefficients> {
+    let raw = w.bytes(&format!("hc_{part}_fn"), &[24, 4 * WIDTH], Dtype::F32)?;
+    let dot: Vec<_> = raw
+        .chunks_exact(4 * x.len())
+        .map(|row| {
+            row.chunks_exact(4)
+                .zip(x)
+                .map(|(bytes, &v)| {
+                    f64::from(f32::from_le_bytes(bytes.try_into().unwrap())) * f64::from(v)
+                })
+                .sum::<f64>()
+        })
+        .collect();
+    Ok(math::coefficients(
+        x,
+        &dot,
+        &w.floats(&format!("hc_{part}_scale"), 3)?,
+        &w.floats(&format!("hc_{part}_base"), 24)?,
+    ))
 }
 
 #[cfg(test)]

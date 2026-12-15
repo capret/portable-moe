@@ -60,6 +60,11 @@ fn product32(v:f32,c:f32)->f32 {
 
 fn coefficient(index:u32)->f32 { return bitcast<f32>(aux[index]); }
 
+// Only normalize_stream uses this integer view of binding 3. A pair of
+// BF16 streams can encode a subnormal if the high half is zero. Keep
+// these packed words out of floating point operations and conversions.
+@group(0) @binding(3) var<storage,read_write> stream_bits:array<u32>;
+
 // op.x is width. Mode 0 normalizes a projected vector, 1 collapses the
 // streams first, 2 also expands a residual update, 3 only expands.
 // aux = pre[4], post[4], combination[16], sublayer output[width].
@@ -74,6 +79,7 @@ fn normalize_stream(@builtin(local_invocation_index) lane:u32) {
         var v=x[i];
         if (op.y!=0u) {
             var collapsed=0.;
+            var low=0u;
             for(var j=0u;j<4u;j++){
                 var stream=x[j*width+i];
                 if (op.y>=2u) {
@@ -82,13 +88,18 @@ fn normalize_stream(@builtin(local_invocation_index) lane:u32) {
                         sum+=product32(x[k*width+i],coefficient(8u+4u*k+j));
                     }
                     stream=bf(sum+product32(coefficient(24u+i),coefficient(4u+j)));
-                    out[(j+1u)*width+i]=stream;
+                    let bits=bitcast<u32>(stream);
+                    stream_bits[(j+1u)*width+i]=bits;
+                    // Retain full vectors for GPU projections and a compact
+                    // copy for the ordered CPU sum of squares and trace.
+                    if (j%2u==0u) { low=bits>>16u; }
+                    else { stream_bits[(5u+j/2u)*width+i]=bits|low; }
                 }
                 collapsed+=product32(stream,coefficient(j));
             }
             v=bf(collapsed);
         }
-        out[i]=v;
+        stream_bits[i]=bitcast<u32>(v);
         peak=max(peak,exponent(bitcast<u32>(v*v)));
     }
     if (op.y==3u) { return; }
@@ -102,7 +113,8 @@ fn normalize_stream(@builtin(local_invocation_index) lane:u32) {
     peak=rms_peak[0];
     var digits_sum=vec3i(0);
     for (var i=lane; i<width; i+=128u) {
-        let square=bitcast<u32>(out[i]*out[i]);
+        let value=bitcast<f32>(stream_bits[i]);
+        let square=bitcast<u32>(value*value);
         digits_sum+=aligned(significand(square)<<8u,peak-exponent(square));
     }
     rms_digits[lane]=digits_sum;
@@ -120,7 +132,8 @@ fn normalize_stream(@builtin(local_invocation_index) lane:u32) {
     workgroupBarrier();
     for (var i=lane; i<width; i+=128u) {
         let weight=bitcast<f32>((weights[i/2u]<<(16u*(1u-i%2u)))&0xffff0000u);
-        out[i]=bf(product32(out[i],rms_inverse)*weight);
+        let value=bitcast<f32>(stream_bits[i]);
+        stream_bits[i]=bitcast<u32>(bf(product32(value,rms_inverse)*weight));
     }
 }
 

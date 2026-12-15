@@ -211,6 +211,18 @@ fn expert_activation(@builtin(global_invocation_id) id:vec3u,
     let up = clamp(bitcast<f32>(weights[i]), -10., 10.);
     let product = silu * up;
     let v = bf(product * bitcast<f32>(op.x));
+    pack_expert(v, i, lane);
+}
+
+// The router consumes the full normalized activation. The experts use
+// the rounded FP8 grid, with the same layout as their hidden activations.
+@compute @workgroup_size(32)
+fn expert_input(@builtin(global_invocation_id) id:vec3u,
+                @builtin(local_invocation_index) lane:u32) {
+    pack_expert(x[id.x], id.x, lane);
+}
+
+fn pack_expert(v:f32, i:u32, lane:u32) {
     let q = quantize32(v, lane);
     out[i] = q;
     // The reduction in quantize32 leaves the group maximum in partial[0].

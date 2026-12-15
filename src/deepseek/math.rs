@@ -125,7 +125,7 @@ impl Rotary {
 }
 
 pub struct Mixing {
-    projection: Matrix,
+    pub(super) projection: Matrix,
     scale: Vec<f32>,
     base: Vec<f32>,
 }
@@ -146,7 +146,11 @@ impl Mixing {
     }
     pub fn compute(&self, dev: &Device, streams: &[f32]) -> Result<Coefficients> {
         let dot = dev.project_control(&self.projection, streams)?;
-        Ok(coefficients(streams, &dot, &self.scale, &self.base))
+        Ok(self.finish(streams, &dot))
+    }
+
+    pub(super) fn finish(&self, streams: &[f32], dot: &[f64]) -> Coefficients {
+        coefficients(streams, dot, &self.scale, &self.base)
     }
 }
 

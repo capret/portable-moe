@@ -652,7 +652,13 @@ def check_decode_work(report):
     reused = weights["reused_bytes"]
     resident = weights["resident_bytes"]
     expert_bytes = 3 * 2304 * 5120 // 32 * 17
-    if not (0 <= resident <= min(uploaded, weights["budget_bytes"]) and uploaded > 0
+    budget = weights["budget_bytes"]
+    recycled = weights.get("expert_recycled_matrices", 0)
+    if not (0 <= resident <= min(uploaded, budget) and uploaded > 0
+            and budget <= weights.get("initial_budget_bytes", budget)
+            and 0 <= recycled <= 3 * weights.get("expert_evictions", 0)
+            and recycled % 3 == 0
+            and recycled * (expert_bytes // 3) <= weights.get("expert_uploaded_bytes", 0)
             and 0 <= weights.get("expert_resident_bytes", 0) <= resident
             and 0 <= weights.get("expert_uploaded_bytes", 0) <= uploaded
             and 0 <= weights.get("expert_file_skips", 0) * expert_bytes

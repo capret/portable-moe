@@ -1,6 +1,6 @@
 //! Incremental MoE. Keep the activation, gate/up projections and ordered
 //! expert sum on the device. The shared expert passes the sum directly to stream expansion.
-use super::{CHUNK, Device, Matrix, Packed, try_storage};
+use super::{CHUNK, Device, Key, Matrix, Packed, try_storage};
 use crate::deepseek::{WIDTH, math, weights::Weights};
 use anyhow::{Result, ensure};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder};
@@ -68,6 +68,7 @@ pub struct Experts<'a> {
 // Even at the top of the E4M3 range, a group spans at most 17 binary
 // places below its largest exponent. Append the exact integer coordinates
 // used by routed experts. The shared FP8 expert reads the original floats.
+#[cfg(test)]
 fn expert_input(input: &[f32]) -> Vec<f32> {
     let n = input.len();
     let mut values = vec![0.; 2 * n + n / 32];
@@ -85,20 +86,11 @@ fn expert_input(input: &[f32]) -> Vec<f32> {
 }
 
 impl Device {
-    pub fn experts(&self, input: &[f32]) -> Result<Experts<'_>> {
-        ensure!(
-            input.len() == WIDTH
-                && input
-                    .iter()
-                    .all(|v| v.is_finite() && v.to_bits() & 65535 == 0),
-            "invalid expert activation"
-        );
+    // finish_attention has already prepared the input on this queue.
+    pub fn experts(&self) -> Result<Experts<'_>> {
         if self.experts.get().is_none() {
             let _ = self.experts.set(Scratch::new(self)?);
         }
-        self.gpu
-            .queue
-            .write_buffer(&self.input, 0, bytemuck::cast_slice(&expert_input(input)));
         Ok(Experts {
             dev: self,
             scratch: self.experts.get().unwrap(),
@@ -111,6 +103,93 @@ impl Device {
 pub enum Part<'a> {
     File(Packed<'a>),
     Cached(Matrix),
+    Staged { key: Key, src: Buffer, offset: u64 },
+}
+
+// Each reader owns its upload arena until the six routes finish.
+// A miss takes one contiguous mapped range for all three matrices.
+impl Part<'_> {
+    pub fn stage(belt: &mut wgpu::util::StagingBelt, parts: [Packed<'_>; 3]) -> [Part<'static>; 3] {
+        use wgpu::BufferSize;
+        let src = belt.allocate(
+            BufferSize::new(EXPERT_BYTES as u64).unwrap(),
+            BufferSize::new(wgpu::MAP_ALIGNMENT).unwrap(),
+        );
+        let mut start = 0;
+        let mut view = src.get_mapped_range_mut();
+        let [gate, up, down] = parts;
+        let parts = [(gate, HIDDEN), (up, HIDDEN), (down, WIDTH)].map(|(packed, rows)| {
+            let chunk = packed.chunk(0, rows);
+            let offset = src.offset() + start as u64;
+            for data in [chunk.data, chunk.scales.unwrap()] {
+                let end = start + data.len();
+                view.slice(start..end).copy_from_slice(data);
+                start = end;
+            }
+            Part::Staged {
+                key: chunk.key,
+                src: src.buffer().clone(),
+                offset,
+            }
+        });
+        debug_assert_eq!(start, EXPERT_BYTES);
+        drop(view);
+        belt.finish();
+        parts
+    }
+}
+
+impl Device {
+    // Use a distinct slot for each projection until submission. Resident
+    // slots can be reused only after their old route has been evicted.
+    fn staged_fp4(
+        &self,
+        enc: &mut CommandEncoder,
+        job: usize,
+        key: &Key,
+        src: &Buffer,
+        offset: u64,
+    ) -> Result<Matrix> {
+        let [rows, cols] = key.shape;
+        let len = rows * cols / 2;
+        let scale_len = rows * cols / 32;
+        ensure!(
+            job < 2 && key.bits == 4 && len + scale_len == EXPERT_BYTES / 3,
+            "invalid staged FP4 matrix"
+        );
+        self.weights.borrow_mut().get_or_upload(
+            key.clone(),
+            (len + scale_len) as u64,
+            |retain, recycle| {
+                let (data, scales) = if let Some(m) = recycle {
+                    (m.data, m.scales)
+                } else if retain {
+                    let new =
+                        |bytes| try_storage(&self.gpu.raw_device, "DeepSeek resident FP4", bytes);
+                    (new(len)?, new(scale_len)?)
+                } else {
+                    let mut slots = self.staging.borrow_mut();
+                    if slots.len() <= job {
+                        slots.resize_with(job + 1, Default::default);
+                    }
+                    let [a, b] = &mut slots[job];
+                    (
+                        self.streaming_slot(a, len)?,
+                        self.streaming_slot(b, scale_len)?,
+                    )
+                };
+                enc.copy_buffer_to_buffer(src, offset, &data, 0, len as u64);
+                enc.copy_buffer_to_buffer(src, offset + len as u64, &scales, 0, scale_len as u64);
+                Ok(Matrix {
+                    data,
+                    scales,
+                    rows,
+                    cols,
+                    bits: 4,
+                })
+            },
+        )
+    }
 }
 
 impl<'a> Packed<'a> {
@@ -129,14 +208,14 @@ impl<'a> Packed<'a> {
 }
 
 impl Experts<'_> {
-    pub fn resident(&self, layer: usize, id: usize) -> Option<[Part<'static>; 3]> {
+    pub fn resident(&self, layer: usize, id: usize, weight: f32) -> Option<[Part<'static>; 3]> {
         if self.dev.dispatch_pause_ms != 0 {
             return None;
         }
         self.dev
             .weights
             .borrow_mut()
-            .expert(layer, id)
+            .expert(layer, id, weight > 1.5 / 6.)
             .map(|values| values.map(Part::Cached))
     }
 
@@ -156,13 +235,23 @@ impl Experts<'_> {
 
     pub fn finish(self, w: &Weights<'_>, f: &math::Coefficients) -> Result<Vec<f32>> {
         ensure!(self.count == 6, "missing routed expert");
-        self.run(Packed::expert(w, None)?.map(Part::File), Some(f), 1.)
+        let carry = super::carries_streams(w.layer + 1);
+        let packed = self.run(
+            Packed::expert(w, None)?.map(Part::File),
+            Some((f, carry)),
+            1.,
+        )?;
+        if carry {
+            Ok(Vec::new())
+        } else {
+            super::transform::unpack_streams(&packed)
+        }
     }
 
     fn run(
         &self,
         [gate, up, down]: [Part<'_>; 3],
-        finish: Option<&math::Coefficients>,
+        finish: Option<(&math::Coefficients, bool)>,
         weight: f32,
     ) -> Result<Vec<f32>> {
         let routed = finish.is_none();
@@ -199,7 +288,7 @@ impl Experts<'_> {
             batch.submit(None)?;
         }
         // Preserve separate projection dispatches and their scale tile
-        // boundaries. The last batch returns the four updated streams.
+        // boundaries. The last batch expands the four updated streams.
         let step = if paced { 3 * CHUNK } else { WIDTH };
         let down_rows = if whole { WIDTH } else { CHUNK };
         for base in (0..WIDTH).step_by(step) {
@@ -269,6 +358,14 @@ impl<'a> Batch<'a> {
             Part::File(packed) => self
                 .dev
                 .projection_weight(packed.chunk(first, rows), self.jobs)?,
+            Part::Staged { key, src, offset } => {
+                ensure!(
+                    first == 0 && rows == key.shape[0],
+                    "invalid staged projection range"
+                );
+                self.dev
+                    .staged_fp4(&mut self.enc, self.jobs, key, src, *offset)?
+            }
             Part::Cached(m) => {
                 ensure!(
                     first == 0 && rows == m.rows,
@@ -309,10 +406,10 @@ impl<'a> Batch<'a> {
         );
     }
 
-    fn submit(mut self, finish: Option<&math::Coefficients>) -> Result<Vec<f32>> {
-        let size = if let Some(f) = finish {
+    fn submit(mut self, finish: Option<(&math::Coefficients, bool)>) -> Result<Vec<f32>> {
+        let size = if let Some((f, carry)) = finish {
             self.jobs += 1;
-            self.dev.expand_ffn(&mut self.enc, f)?
+            self.dev.expand_ffn(&mut self.enc, f, carry)?
         } else {
             0
         };
