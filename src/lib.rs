@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-pub mod deepseek;
 mod expert;
 pub mod gpu;
 pub mod models;

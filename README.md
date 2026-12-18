@@ -21,9 +21,7 @@ Rust schedules compute passes and memory transfers through **wgpu**. The [WGSL s
 | Qwen3.6-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
 | Qwen3.5-35B-A3B | [Q2_K, single file](docs/guides/native.md#qwen35-and-qwen36) | Full causal | Prompt lookup |
 
-Pass a checkpoint file or directory to `native --dir`. The CLI selects the executor from GGUF metadata and defaults to Qwen4. The three MoE models also support `console --native --dir`. See [native model coverage](docs/guides/models.md) for the complete Basalt list and the [checkpoint guide](docs/guides/native.md) for file revisions and validation.
-
-**DeepSeek-V4.1-Flash is in development.** The [native decoder](docs/guides/deepseek.md#incremental-decoding) runs all 40 text blocks on original FP8 and FP4 weights. Its portable WGSL kernels share compressed KV across layers, run [attention and stream mixing](docs/guides/deepseek.md#attention-and-residual-streams) and evaluate [routed FP4 experts](docs/guides/deepseek.md#expert-execution). A [device cache](docs/guides/deepseek.md#projection-batches-and-weight-reuse) adapts to memory headroom and route frequency. On an RX 9070 XT, the [five-prediction check](docs/guides/deepseek.md#incremental-results) matched all 646,400 Rust CPU logits. The decoder made 68% fewer GPU readbacks and averaged 0.585 tokens/s across 16 feedback steps, up from 0.555 tokens/s with the same cache budget. The sliced checkpoint covers one fixed prompt and continuation. General DeepSeek serving remains open.
+Pass a checkpoint file or directory to `native --dir`. The CLI selects the executor from GGUF metadata and defaults to Qwen4. The three MoE models also support `console --native --dir`. See [native model coverage](docs/guides/models.md) for supported and planned models and the [checkpoint guide](docs/guides/native.md) for file revisions and validation.
 
 ## What works well
 

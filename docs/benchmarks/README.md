@@ -20,7 +20,3 @@ Each report compares single-GPU configurations on one machine with thinking disa
 Use the [Windows setup](../guides/measurements.md) and [Radeon runner](rx-9070-xt.md#reproduce) for warmed requests, or the [first-request protocol](cold.md) and [GeForce runner](rtx-5090.md#reproduce) for latency and retrieval. For individual shader timings, see [kernel profiling](../guides/kernels.md#profiling).
 
 Keep raw output under `artifacts/results/`. Each published CSV contains the complete set of timed requests for the listed configurations, including failed checks. Verify prompt identity, answer checks, output lengths, cache use and timings before replacing a report.
-
-## DeepSeek on the RX 9070 XT
-
-The [DeepSeek-V4.1-Flash report](../guides/deepseek.md#incremental-results) measures five predictions on a sliced checkpoint and checks the results against the Rust CPU decoder. It compares four trials per build with the same adaptive memory budget. Process time includes startup and trace capture. Decode throughput covers only the four feedback steps in each trial. The report includes mapped readbacks, expert reuse and weight transfer volume.
