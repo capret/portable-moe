@@ -1,12 +1,16 @@
 # Native Qwen generation and speculative decoding
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Model coverage](models.md) · [Web console](console.md) · [Serving settings](serving.md)
+
+Choose a checkpoint below and run its commands from the repository root. The download examples use the Hugging Face CLI (`hf`). If the files already exist, skip the download. Run `cargo run --release --locked -- native --help` to list generation options.
+
+[Qwen4](#native-qwen4-generation) · [Qwen3.8-27B](#qwen38-27b) · [Qwen3.5 and Qwen3.6](#qwen35-and-qwen36) · [Vulkan acceleration](#accelerated-vulkan-inference) · [DFlash 2](#optional-dflash-2-decoding)
 
 ## Native Qwen4 generation
 
-The default checkpoint consists of the three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). It uses greedy target decoding with reasoning off. The native console can [batch up to eight requests continuously](continuous.md) with `--max-running auto`. The context defaults to **8,192 tokens** including its template, history and requested answer. Use [automatic or fixed context sizing](context.md) to change that budget. The native GPU implementation uses [Qwen4 sparse attention](../../src/qwen/kernels/qsa.wgsl) for long inputs. Video, images, tool use and sampling are outside this prototype.
+The default checkpoint consists of three Q2_K shards of [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11). Keep them together in `artifacts/qwen4-q2k/` and leave them unchanged while the engine has them mapped. Unload other full models before running the CLI or GPU tests.
 
-From the project root, use the existing files under `artifacts/qwen4-q2k/` or download them once. Keep the shards immutable while the engine has them mapped. Unload other full models before running the CLI or GPU tests.
+Start with a short arithmetic prompt. The second generation command uses a fixed expert cache and prompt lookup with up to three proposals. It writes a report to a new file.
 
 ```powershell
 hf download ggml-org/Qwen4-35B-A3B-GGUF --revision a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11 --include "Qwen4-35B-A3B-Q2_K-*.gguf" --local-dir artifacts/qwen4-q2k
@@ -14,9 +18,22 @@ cargo run --release --locked -- native --prompt "What is 17 + 25? Answer with ju
 cargo run --release --locked -- native --prompt "List the first eight prime numbers in ascending order, separated by commas." --tokens 40 --slots 64 --draft 3 --output artifacts/primes.json
 ```
 
-The CLI prints a summary. `--output` saves the prompt, generated text, token IDs, timings and full per-layer routing report to a new file. Pass `--dir` to select another checkpoint at startup. Keep one model per directory. A single GGUF file can also be selected by its full path.
+The CLI prints JSON. For the arithmetic prompt, look for `"output": "42"` under `report`. Pass `--dir` to select a checkpoint file or directory. Keep one model per directory.
 
-For long prompts and multi-turn input, use `--messages-file messages.json` in place of `--prompt`. Supply a JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay. The timestamps `first_token_ms` and `last_token_ms` measure the first and last visible generation callbacks after load. A speculative block can deliver several tokens at once. [First-request benchmark](../benchmarks/cold.md)
+The target uses greedy text decoding with thinking disabled. Its [default context](context.md) is **8,192 tokens**, including the chat template, history and reserved answer. Qwen4 uses [sparse attention](../../src/qwen/kernels/qsa.wgsl) for long inputs. For multiple conversations, the [native console](continuous.md) can run up to eight requests with `--max-running auto`.
+
+### Save and inspect a run
+
+Use `--output` with a fresh filename in an existing directory. The saved JSON adds per-layer routing statistics for MoE models. The CLI refuses to overwrite an existing file.
+
+| Field | What it tells you |
+| --- | --- |
+| `report.output`, `report.tokens` | Generated text and token IDs |
+| `load_ms` | Model loading time, measured separately from generation |
+| `first_token_ms`, `last_token_ms` | Time to the first and last visible output after loading. A speculative block can deliver several tokens at once. See the [timing protocol](../benchmarks/cold.md). |
+| `report.misses`, `report.uploaded_bytes` | Expert cache misses and upload volume for the MoE request |
+
+For long prompts and multi-turn input, replace `--prompt` with `--messages-file messages.json`. Supply a nonempty JSON array such as `[{"role":"user","content":"What is 17 + 25?"}]`. The CLI accepts user, assistant and system roles. It records the formatted prompt IDs in `prompt_ids` for exact replay.
 
 ## Qwen3.8-27B
 

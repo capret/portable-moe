@@ -1,5 +1,7 @@
 # Automatic KV page migration
 
+[Documentation](../README.md) · [Host-visible KV](host-kv.md) · [Continuous batching](continuous.md) · [Context sizing](context.md)
+
 Qwen4 can use [host-visible KV](host-kv.md) to increase context capacity. When a retained prefix occupies GPU pages, the next chat may read most of its attention data from host memory. Automatic migration can move the active chat's frequently read pages back to the GPU while preserving the retained prefix.
 
 This setting applies to Qwen4. Full-attention Qwen3.5 and Qwen3.6 use fixed placement for host KV pages.

@@ -1,5 +1,7 @@
 # Native Qwen4 context sizing
 
+[Documentation](../README.md) · [Serving settings](serving.md) · [Continuous batching](continuous.md) · [Host-visible KV](host-kv.md)
+
 Context is the total number of tokens available to one conversation. It includes the template, system messages, chat history, new prompt and reserved answer. The default is 8,192 tokens. The planner uses the model and device limits.
 
 ## Choose a size

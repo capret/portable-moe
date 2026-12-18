@@ -1,8 +1,14 @@
 # GPU kernels and profiling
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Accelerated inference](native.md#accelerated-vulkan-inference) · [GPU routing](gpu-routing.md) · [Developer guide](development.md)
 
-The native model uses [WGSL compute shaders](../../src/qwen/kernels/) and a single wgpu Vulkan device. The main choices are independent. `--prefill-kernel` selects dense projections, `--expert-kernel` selects routed prompt experts and `--short-windows` enables specialized decode and verification kernels. The device’s features, subgroup limits and workload shape determine which operations qualify.
+This guide follows Qwen4 on a single wgpu Vulkan device. The [WGSL compute shaders](../../src/qwen/kernels/) use the device’s features, subgroup limits and workload shape to select eligible operations. For a first run, use the default kernels. Then test the three options independently.
+
+| Option | Work it controls |
+| --- | --- |
+| `--prefill-kernel` | Dense projections while processing the prompt |
+| `--expert-kernel` | Routed expert projections while processing the prompt |
+| `--short-windows` | Specialized kernels for decode and draft verification |
 
 [Execution](#execution-and-memory) · [Compatibility checks](#verify-cooperative-matrix-support) · [Prompt projections](#prompt-projection-kernels) · [Decode](#short-window-decode) · [Routed experts](#cooperative-matrices-for-routed-experts) · [Profiling](#profiling)
 

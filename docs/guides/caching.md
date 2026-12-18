@@ -1,6 +1,8 @@
 # Expert placement and memory budgets
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Serving settings](serving.md) · [GPU routing](gpu-routing.md) · [GPU kernels](kernels.md)
+
+Three settings control different parts of the MoE cache. `--slots` sets the capacity, `--cache-layout` distributes it across layers and `--cache-policy` decides which experts to evict. The defaults are adaptive sizing, uniform layout and least recently used (LRU) eviction.
 
 ## Adaptive expert residency
 

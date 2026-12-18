@@ -1,5 +1,7 @@
 # Elastic serving and expert storage
 
+[Documentation](../README.md) · [Serving settings](serving.md) · [Expert placement](caching.md) · [Continuous batching](continuous.md)
+
 Use [continuous batching](continuous.md) to share a context budget across chats. The following example starts unloaded so you can review memory settings first. Prepare the [model](native.md) and [console](console.md) before loading.
 
 ```powershell

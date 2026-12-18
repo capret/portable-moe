@@ -1,6 +1,6 @@
 # Reference engines on Windows
 
-[Benchmark index](../benchmarks/README.md) · [Radeon comparison](../benchmarks/rx-9070-xt.md) · [Linux first-request protocol](../benchmarks/cold.md)
+[Documentation](../README.md) · [Benchmark index](../benchmarks/README.md) · [Radeon comparison](../benchmarks/rx-9070-xt.md) · [Linux first-request protocol](../benchmarks/cold.md)
 
 The [Windows runner](../../tools/bench_windows.ps1) starts and stops one engine per invocation. Prepare the [three Q2_K shards](native.md#native-qwen4-generation) first. All engines read those weights or a local conversion. Choose a fresh run name. Keep the raw logs in `artifacts/results/`.
 

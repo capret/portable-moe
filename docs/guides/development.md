@@ -1,20 +1,26 @@
 # Build, test and extend portable-moe
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Source map](#project-structure) · [Test commands](#development) · [GPU kernels](kernels.md)
 
 ## Run
 
-Install the stable Rust toolchain and a Vulkan-capable graphics driver. On Windows, use the Rust MSVC toolchain with the Visual Studio C++ build tools. The `check` and `bench` commands generate deterministic synthetic weights locally.
+Use the [quick start](../../README.md#quick-start) to install the build prerequisites. These commands exercise the GPU without downloading a checkpoint. The synthetic expert uses Burn tensors and a custom CubeCL projection kernel.
 
 ```sh
+cargo run --release --locked -- adapters
 cargo run --release --locked -- info
 cargo run --release --locked -- check
 cargo run --release --locked -- bench
 ```
 
-`check` compares every output element to a CPU reference that accumulates in FP64. `bench` also runs an ordinary Burn FP32 implementation with the same weights expanded before timing. Both use a model width of 1024 and an expert hidden width of 1536 in the benchmark. The batches contain 1 and 32 tokens assigned to one expert.
+`adapters` lists Vulkan device indices. `info` reports the selected device, memory information when available and optional shader features. To choose a device, put the index before the command, for example `cargo run --release --locked -- --adapter 0 check`.
 
-Each timing covers one complete expert forward pass, from host dispatch through GPU synchronization. Inputs and weights are already on the device. After correctness checks and three warm-ups, the CLI reports the median and p95 over 25 calls. Weight upload, initial shader compilation, CPU verification, and output readback are outside the timed section. The unit is milliseconds per expert call.
+| Command | Model width | Expert hidden width | Tokens per batch | What it checks |
+| --- | ---: | ---: | --- | --- |
+| `check` | 319 | 513 | 1 and 7 | Compares each packed INT4 output element with an FP64 CPU reference, including partial blocks. |
+| `bench` | 1,024 | 1,536 | 1 and 32 | Checks and times both the packed kernel and a Burn FP32 implementation with weights expanded before timing. |
+
+`bench` reports median and p95 latency in milliseconds over 25 calls after three warm-ups. Each call covers one expert forward pass from host dispatch through GPU synchronization. Inputs and weights are already on the device. The timer excludes weight uploads, initial shader compilation, CPU verification and output readback. For end-to-end inference rates, see the [Qwen4 benchmarks](../benchmarks/README.md).
 
 ## Single-expert Burn test
 

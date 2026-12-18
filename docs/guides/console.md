@@ -2,31 +2,34 @@
 
 [Documentation](../README.md) · [Native model setup](native.md) · [Serving settings](serving.md)
 
-The Rust server provides the local API and serves a React and TypeScript interface built with Vite, Tailwind and shadcn/ui. Native mode runs one selected Qwen checkpoint directly. Reference mode monitors a separate llama.cpp server.
+The Rust server hosts a React interface built with TypeScript, Vite, Tailwind and shadcn/ui. Use **native mode** to run a Qwen MoE model in portable-moe. Use [reference mode](#monitor-llamacpp) to monitor a separate llama.cpp server.
 
 ## Start the native console
 
-Download the [Qwen4 shards](native.md#native-qwen4-generation) or a [Qwen3.5 or Qwen3.6 GGUF](native.md#qwen35-and-qwen36) first. From the project root, build the web app with Node.js 24 and pnpm 12. Repeat the build after changing the UI.
+Download [Qwen4](native.md#native-qwen4-generation) or one of the [Qwen3.6 and Qwen3.5 checkpoints](native.md#qwen35-and-qwen36). Dense [Qwen3.8-27B](native.md#qwen38-27b) runs through the CLI only. From the project root, use Node.js 24 and pnpm 12 to build the web app. Rebuild after changing the UI.
 
-```powershell
+```sh
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
-cargo run --release --locked -- console --native --port 8744 --slots adaptive --max-running auto
+cargo run --release --locked -- console --native --port 8744 --max-running auto --start-unloaded
 ```
+
+Open [127.0.0.1:8744](http://127.0.0.1:8744). The server listens on loopback. This example sets the port to 8744 and waits for you to select a model. Omitting `--port` uses 8742.
 
 ### Choose a checkpoint
 
-The console loads the three supported MoE models. [Dense Qwen3.8-27B](native.md#qwen38-27b) runs through the native CLI.
+1. Open the model menu and choose **Load model**. Under **Model · Q2_K**, select a checkpoint. The size shown is the file size on disk.
+2. Review the [memory settings](serving.md) and load the model. Wait for **Ready** before sending a message.
+3. To switch, choose **Unload model** first. This releases the active model and clears its KV state and expert cache.
 
-At startup the console checks `artifacts/qwen4-q2k`, `artifacts/qwen36-q2k` and `artifacts/qwen35-q2k` in that order. It loads the first recognized checkpoint. Add `--start-unloaded` to choose before loading. Restart after adding a new model on disk.
+At startup the console checks `artifacts/qwen4-q2k`, `artifacts/qwen36-q2k` and `artifacts/qwen35-q2k` in order. Restart after adding files. Omit `--start-unloaded` to load the first recognized checkpoint automatically.
 
-Open the model menu, select **Unload model** if necessary, then **Load model**. Choose a name under **Model · Q2_K**. The size shown is the file size on disk. Only one model occupies GPU memory at a time. Unloading clears its KV state and expert cache.
-
-To pin one checkpoint, add `--dir artifacts/qwen36-q2k` or pass a supported GGUF file. Starting with `--dflash` limits the catalog to Qwen4. The separate Burn expert demo always uses its own Qwen4 slice.
-
-For automation, `GET /api/state` returns `native.checkpoints` and `native.checkpoint`. Once unloaded, send `{"load":true,"checkpoint":"Qwen3.6-35B-A3B"}` to `POST /api/model`. The server accepts only a name from its startup catalog.
-
-Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads the engine. The example lets the engine [size the expert cache](caching.md#adaptive-vram-and-bounded-host-caching) and [choose concurrency](continuous.md#choosing-concurrency). Adaptive sizing is the default. Use `--slots 64 --max-running 1` for a fixed cache and one running request.
+| Goal | Startup option |
+| --- | --- |
+| Use just one checkpoint | Add `--dir artifacts/qwen36-q2k` or pass a supported GGUF path. |
+| Enable [DFlash 2](native.md#optional-dflash-2-decoding) | Add `--dflash` after downloading the draft weights. Only Qwen4 appears in the picker. |
+| Set the number of simultaneous requests | The example uses [`--max-running auto`](continuous.md#choosing-concurrency). Use `--max-running 1` for sequential requests. |
+| Set the expert cache size | The default is [`--slots adaptive`](caching.md#adaptive-vram-and-bounded-host-caching). Use `--slots 64` for a fixed budget. |
 
 ## Inspect a request
 
@@ -44,7 +47,9 @@ Open [localhost:8744](http://127.0.0.1:8744). The model menu loads or unloads th
 
 The native service accepts jobs at `POST /api/runs` and reports progress at `GET /api/state`. Use `POST /api/model` to [configure a stopped engine](context.md#api-and-diagnostics). The OpenAI-compatible endpoint requires the separate reference server.
 
-When the model shows **Ready**, use a second terminal to check an arithmetic answer and an inventory lookup.
+To automate model selection, read `native.checkpoints` and `native.checkpoint` from `GET /api/state`. When the engine is unloaded, send `{"load":true,"checkpoint":"Qwen3.6-35B-A3B"}` to `POST /api/model`. The name must match the startup catalog.
+
+With Qwen4 showing **Ready** on port 8744, use a second terminal to check an arithmetic answer and an inventory lookup.
 
 ```powershell
 python tools/smoke_qwen.py --native --port 8744 --output artifacts/results/qwen4-native-smoke.json

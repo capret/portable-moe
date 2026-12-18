@@ -1,5 +1,7 @@
 # Host-visible KV pages for native Qwen4
 
+[Documentation](../README.md) · [KV precision](serving.md#kv-cache-precision) · [Context sizing](context.md) · [Page migration](kv-migration.md)
+
 Use **Load model → Host KV budget (MiB)** to trade some attention speed for more context or more GPU space for weights. The default is **0**, which retains the single-buffer path. A larger value gives the GPU direct access to overflow pages in host-visible storage. It can also increase bus traffic, especially during prefill.
 
 ```powershell

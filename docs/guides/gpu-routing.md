@@ -1,6 +1,6 @@
 # GPU expert routing
 
-[Cache settings](caching.md#optional-gpu-routing) · [Kernel requirements](kernels.md) · [Radeon results](../benchmarks/rx-9070-xt.md#configuration)
+[Documentation](../README.md) · [Cache settings](caching.md#optional-gpu-routing) · [Kernel requirements](kernels.md) · [Radeon results](../benchmarks/rx-9070-xt.md#configuration)
 
 The default CPU scheduler reads the router's choices before it uploads missing experts. With `--gpu-route-layers N` the first N eligible layers can select experts, fill the cache and run the expert kernels without a CPU round trip at every layer.
 

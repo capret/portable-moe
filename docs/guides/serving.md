@@ -1,6 +1,16 @@
 # Serving and KV cache settings
 
-[Documentation](../README.md) / [Project](../../README.md)
+[Documentation](../README.md) · [Web console](console.md) · [Expert placement](caching.md) · [Continuous batching](continuous.md)
+
+For the native MoE console, start with the defaults and adjust the setting that matches your workload. The command in the [README](../../README.md#web-console) opts into automatic concurrency.
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `--context` | `8192` | Token budget including chat history and reply. Active chats share it in continuous mode. |
+| `--max-running` | `1` | Number of requests that can generate at once |
+| `--slots` | `adaptive` | Expert cache capacity per layer |
+| `--kv-cache` | `f32` | Precision of cached attention keys and values |
+| `--kv-host-mib` | `0` | Host memory available for overflow KV pages |
 
 ## Context capacity
 

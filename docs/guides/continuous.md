@@ -1,6 +1,6 @@
 # Qwen4 continuous batching
 
-See [elastic serving](elastic-serving.md) for optional KV lending, checkpoint copies, INT4 storage and target row limits.
+[Documentation](../README.md) · [Serving settings](serving.md) · [Context sizing](context.md) · [Elastic serving](elastic-serving.md)
 
 Use this mode when independent chats often overlap. The native console supports up to eight simultaneous requests and a FIFO queue of up to 16 more. The default remains `--max-running 1`, which uses two resident chat states and runs them one at a time.
 
